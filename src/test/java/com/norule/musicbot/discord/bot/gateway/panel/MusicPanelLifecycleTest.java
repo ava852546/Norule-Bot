@@ -1407,6 +1407,7 @@ class MusicPanelLifecycleTest {
             case "getVoiceChannelById" -> voices.get(((Number) a[0]).longValue());
             case "getThreadChannelById" -> threads.get(((Number) a[0]).longValue());
             case "getNewsChannelById" -> news.get(((Number) a[0]).longValue());
+            case "isDetached" -> false;
             case "getAudioManager" -> audio;
             case "getName" -> "Test guild";
             default -> null;

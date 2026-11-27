@@ -355,10 +355,10 @@ public class MusicCommandService extends ListenerAdapter {
 
     @Override
     public void onGuildLeave(net.dv8tion.jda.api.events.guild.GuildLeaveEvent event) {
-        musicService.cancelLoads(event.getGuild().getIdLong());
-        musicPanelRuntime.musicPanelController().guildLeft(event.getGuild().getIdLong());
-        musicPanelRuntime.musicPanelRefreshService().clearPanel(event.getGuild().getIdLong());
-        musicService.setGuildStateChangeListener(event.getGuild().getIdLong(), null);
+        long guildId = event.getGuild().getIdLong();
+        musicPanelRuntime.musicPanelController().guildLeft(guildId);
+        musicPanelRuntime.musicPanelRefreshService().clearPanel(guildId);
+        musicService.releaseGuild(guildId);
     }
 
     @Override
@@ -381,6 +381,7 @@ public class MusicCommandService extends ListenerAdapter {
     }
 
     public void shutdown() {
+        ticketOps.close();
         musicService.shutdownLoads();
         prefixCommandRouter.close();
         musicService.setDiagnosticsListener(ignored -> {});

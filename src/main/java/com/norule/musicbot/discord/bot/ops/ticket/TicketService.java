@@ -47,6 +47,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -101,11 +102,29 @@ public class TicketService {
         this.configAdapter = configAdapter;
         this.ticketService = ticketService;
         this.i18n = i18n;
-        this.worker.scheduleAtFixedRate(this::cleanupExpiredRequests, 1, 1, TimeUnit.MINUTES);
-        this.worker.scheduleAtFixedRate(this::autoCloseStaleTickets, 2, 10, TimeUnit.MINUTES);
     }
 
-        public void onReady(ReadyEvent event) {
+    private void submitWork(Runnable task) {
+        try {
+            worker.execute(task);
+        } catch (RejectedExecutionException rejected) {
+            if (!worker.isShutdown()) throw rejected;
+        }
+    }
+
+    public synchronized void close() {
+        worker.shutdownNow();
+        jda = null;
+        openRequests.clear();
+        manageRequests.clear();
+    }
+
+    public synchronized void onReady(ReadyEvent event) {
+        if (worker.isShutdown()) return;
+        if (jda == null) {
+            worker.scheduleAtFixedRate(this::cleanupExpiredRequests, 1, 1, TimeUnit.MINUTES);
+            worker.scheduleAtFixedRate(this::autoCloseStaleTickets, 2, 10, TimeUnit.MINUTES);
+        }
         this.jda = event.getJDA();
         // Existing ticket actions ensure their categories on demand. A login alone
         // must not create categories across every enabled guild.
@@ -380,7 +399,7 @@ public class TicketService {
                 return;
             }
             event.reply(i18n.t(lang, "ticket.reopening")).setEphemeral(true).queue(
-                    success -> worker.execute(() -> reopenTicketChannel(event.getGuild(), channel, record)),
+                    success -> submitWork(() -> reopenTicketChannel(event.getGuild(), channel, record)),
                     error -> {
                     }
             );
@@ -410,7 +429,7 @@ public class TicketService {
                 return;
             }
             event.reply(i18n.t(lang, "ticket.deleting")).setEphemeral(true).queue(
-                    success -> worker.execute(() -> deleteTicketChannel(event.getGuild(), channel, channelId)),
+                    success -> submitWork(() -> deleteTicketChannel(event.getGuild(), channel, channelId)),
                     error -> {
                     }
             );
@@ -831,7 +850,7 @@ public class TicketService {
             }
             String summary = event.getValue("summary") == null ? "" : event.getValue("summary").getAsString().trim();
             event.deferReply(true).queue();
-            worker.execute(() -> createTicket(
+            submitWork(() -> createTicket(
                     event.getGuild(),
                     event.getMember(),
                     request.optionId,
@@ -857,7 +876,7 @@ public class TicketService {
             }
             String reason = event.getValue("reason") == null ? "" : event.getValue("reason").getAsString().trim();
             event.reply(i18n.t(lang, "ticket.closing")).setEphemeral(true).queue();
-            worker.execute(() -> closeTicketChannel(event.getGuild(), channel, record, event.getUser().getAsTag(), event.getUser().getIdLong(), reason, false));
+            submitWork(() -> closeTicketChannel(event.getGuild(), channel, record, event.getUser().getAsTag(), event.getUser().getIdLong(), reason, false));
             return;
         }
         if (LIMIT_MODAL_ID.equals(modalId)) {
@@ -970,7 +989,7 @@ public class TicketService {
             return;
         }
         TicketConfig cfg = configAdapter.getTicket(event.getGuild().getIdLong());
-        worker.execute(() -> {
+        submitWork(() -> {
             ensureTicketCategories(event.getGuild(), lang);
             List<TicketConfig.TicketOption> options = resolveTicketOptions(cfg, lang);
             EmbedBuilder panel = new EmbedBuilder()
@@ -1174,7 +1193,7 @@ public class TicketService {
             return;
         }
         event.deferReply(true).queue();
-        worker.execute(() -> createTicket(
+        submitWork(() -> createTicket(
                 event.getGuild(),
                 event.getMember(),
                 option.getId(),
@@ -1212,7 +1231,7 @@ public class TicketService {
             return;
         }
         event.deferReply(true).queue();
-        worker.execute(() -> createTicket(
+        submitWork(() -> createTicket(
                 event.getGuild(),
                 event.getMember(),
                 option.getId(),
@@ -1539,7 +1558,8 @@ public class TicketService {
                                         Path transcriptFile,
                                         String transcriptUrl,
                                         String lang) {
-        if (record == null || jda == null) {
+        var current = jda;
+        if (record == null || current == null) {
             return;
         }
         Set<Long> targets = new HashSet<>(record.getParticipants());
@@ -1549,7 +1569,7 @@ public class TicketService {
             if (userId == null || userId <= 0) {
                 continue;
             }
-            jda.retrieveUserById(userId).queue(user -> {
+            current.retrieveUserById(userId).queue(user -> {
                         if (hasFile) {
                             user.openPrivateChannel()
                                     .flatMap(ch -> ch.sendMessage(i18n.t(lang, "ticket.transcript_dm_attached",
@@ -1663,11 +1683,12 @@ public class TicketService {
     }
 
     private void autoCloseStaleTickets() {
-        if (jda == null) {
+        var current = jda;
+        if (current == null) {
             return;
         }
         long now = System.currentTimeMillis();
-        for (Guild guild : jda.getGuilds()) {
+        for (Guild guild : current.getGuilds()) {
             TicketConfig cfg = configAdapter.getTicket(guild.getIdLong());
             if (!cfg.isEnabled()) {
                 continue;

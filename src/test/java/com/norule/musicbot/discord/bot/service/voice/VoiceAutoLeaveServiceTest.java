@@ -491,6 +491,19 @@ class VoiceAutoLeaveServiceTest {
     }
 
     @Test
+    void playbackSubscriptionStartsOnceAfterConnectionAndEndsOnClose() {
+        assertNull(player.listener);
+        service.onConnected(jda);
+        var first = player.listener;
+        assertNotNull(first);
+        service.onConnected(jda);
+        assertSame(first, player.listener);
+        service.close();
+        assertNull(player.listener);
+        assertNull(player.diagnosticLeaveTimers(1));
+    }
+
+    @Test
     void shutdownCancelsTimersAndDetachesPlaybackSubscriber() {
         Room room = room(1, 0);
         service.onConnected(jda);

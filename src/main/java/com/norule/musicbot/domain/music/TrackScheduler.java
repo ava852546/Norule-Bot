@@ -22,6 +22,7 @@ public class TrackScheduler extends AudioEventAdapter {
     private final AudioPlayer player;
     private final Queue<AudioTrack> queue = new ConcurrentLinkedQueue<>();
     private int queuedCount; // Guarded by this scheduler, alongside every queue mutation.
+    private boolean closed;
     private volatile RepeatMode repeatMode = RepeatMode.OFF;
     private volatile Consumer<MusicStateChange> stateListener;
     private volatile Consumer<AudioTrack> queueExhaustedListener;
@@ -86,6 +87,7 @@ public class TrackScheduler extends AudioEventAdapter {
 
     /** Only metadata commits belonging to a playlist job may defer their queue notification. */
     public synchronized void queue(AudioTrack track, boolean playlistEntry) {
+        if (closed) return;
         if (sourceHeld(track) || (scheduledTrack != null && player.getPlayingTrack() == null)
                 || (track instanceof PlaybackPreparation && player.getPlayingTrack() != null)) {
             queue.offer(track);
@@ -118,6 +120,20 @@ public class TrackScheduler extends AudioEventAdapter {
             notifyQueueExhausted(previous);
         }
         notifyStateChanged(MusicStateChange.QUEUE_CHANGED);
+    }
+
+    synchronized void close() {
+        closed = true;
+        stateListener = null;
+        queueExhaustedListener = null;
+        trackStartListener = null;
+        trackEndListener = null;
+        trackExceptionListener = null;
+        trackStuckListener = null;
+        diagnosticFrameListener = null;
+        diagnosticConfirmedTrack = null;
+        recoveryFrameListener = null;
+        clear();
     }
 
     public synchronized void clear() {
@@ -309,6 +325,7 @@ public class TrackScheduler extends AudioEventAdapter {
 
     @Override
     public synchronized void onTrackEnd(AudioPlayer player, AudioTrack track, AudioTrackEndReason endReason) {
+        if (closed) return;
         if (recoveryAwaitingFrame == track) recoveryAwaitingFrame = null;
         Consumer<AudioTrack> endListener = trackEndListener;
         if (endListener != null && track != null) {
@@ -373,7 +390,7 @@ public class TrackScheduler extends AudioEventAdapter {
 
     @Override
     public synchronized void onTrackException(AudioPlayer player, AudioTrack track, FriendlyException exception) {
-        if (track == failedTrackAwaitingEnd || (player.getPlayingTrack() != track && recoveringTrack != track && scheduledTrack != track)) return;
+        if (closed || track == failedTrackAwaitingEnd || (player.getPlayingTrack() != track && recoveringTrack != track && scheduledTrack != track)) return;
         BiConsumer<AudioTrack, FriendlyException> listener = trackExceptionListener;
         if (listener != null) {
             listener.accept(track, exception);
@@ -385,7 +402,7 @@ public class TrackScheduler extends AudioEventAdapter {
 
     @Override
     public synchronized void onTrackStuck(AudioPlayer player, AudioTrack track, long thresholdMs) {
-        if (track == failedTrackAwaitingEnd || (player.getPlayingTrack() != track && recoveringTrack != track)) return;
+        if (closed || track == failedTrackAwaitingEnd || (player.getPlayingTrack() != track && recoveringTrack != track)) return;
         BiConsumer<AudioTrack, Long> listener = trackStuckListener;
         if (listener != null) {
             listener.accept(track, thresholdMs);

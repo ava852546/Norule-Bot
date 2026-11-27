@@ -5,6 +5,7 @@ import com.norule.musicbot.discord.bot.service.honeypot.HoneypotEventService;
 import com.norule.musicbot.HoneypotService;
 import com.norule.musicbot.config.GuildSettingsService;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.session.ShutdownEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 
 public class HoneypotListener extends ListenerAdapter {
@@ -15,6 +16,11 @@ public class HoneypotListener extends ListenerAdapter {
     public HoneypotListener(HoneypotService honeypotService,
                             GuildSettingsService settingsService) {
         this.service = new HoneypotEventService(honeypotService, settingsService);
+    }
+
+    @Override
+    public void onShutdown(ShutdownEvent event) {
+        service.close();
     }
 
     @Override

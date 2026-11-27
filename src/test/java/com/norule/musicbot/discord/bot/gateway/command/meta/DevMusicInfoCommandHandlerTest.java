@@ -50,6 +50,7 @@ class DevMusicInfoCommandHandlerTest {
             case "getName" -> "Guild".repeat(1000);
             case "getId" -> "123";
             case "getIdLong" -> 123L;
+            case "isDetached" -> false;
             case "getAudioManager" -> audio;
             case "getTextChannelById" -> null;
             default -> throw new AssertionError("Unexpected Discord call: " + name);

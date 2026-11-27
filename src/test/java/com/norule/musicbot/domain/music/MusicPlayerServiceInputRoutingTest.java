@@ -76,6 +76,7 @@ class MusicPlayerServiceInputRoutingTest {
         guild = (Guild) Proxy.newProxyInstance(Guild.class.getClassLoader(), new Class<?>[] {Guild.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getIdLong" -> 123L;
+                    case "isDetached" -> false;
                     case "getAudioManager" -> audio;
                     default -> throw new AssertionError("Unexpected guild call: " + method.getName());
                 });

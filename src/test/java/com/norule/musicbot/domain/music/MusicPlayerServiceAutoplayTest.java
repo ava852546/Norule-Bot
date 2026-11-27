@@ -68,6 +68,9 @@ class MusicPlayerServiceAutoplayTest {
     private Guild guild;
     private GuildMusicManager manager;
     private AudioTrack current;
+    private Object sendingHandler;
+    private int playerDestructions;
+    private boolean detached;
     private boolean connected = true;
     private boolean autoplay = true;
     private final List<String> searches = new ArrayList<>();
@@ -98,6 +101,8 @@ class MusicPlayerServiceAutoplayTest {
                     }
                     case "getPlayingTrack" -> current;
                     case "stopTrack" -> { current = null; yield null; }
+                    case "destroy" -> { current = null; playerDestructions++; yield null; }
+                    case "removeListener" -> null;
                     case "isPaused" -> false;
                     case "setVolume", "setFilterFactory", "addListener", "setPaused" -> null;
                     default -> throw new AssertionError("Unexpected player call: " + method.getName());
@@ -127,16 +132,64 @@ class MusicPlayerServiceAutoplayTest {
                 new Class<?>[] {AudioManager.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "getConnectedChannel" -> connected ? voice : null;
                     case "closeAudioConnection" -> { connected = false; yield null; }
-                    case "setSendingHandler" -> null;
+                    case "setSendingHandler" -> { sendingHandler = args[0]; yield null; }
+                    case "getSendingHandler" -> sendingHandler;
                     default -> throw new AssertionError("Unexpected audio call: " + method.getName());
                 });
         guild = (Guild) Proxy.newProxyInstance(Guild.class.getClassLoader(), new Class<?>[] {Guild.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "isDetached" -> detached;
                     case "getIdLong" -> GUILD_ID;
                     case "getAudioManager" -> audio;
                     default -> throw new AssertionError("Unexpected guild call: " + method.getName());
                 });
         manager = service.getGuildMusicManager(guild);
+    }
+
+    @Test
+    void guildDepartureReleasesPlayerAndIgnoresOldLoadAfterRejoin() {
+        var messages = new ArrayList<String>();
+        var song = track("late_______", "Late song");
+        service.queueTrackByIdentifier(guild, song.getInfo().uri, "youtube", messages::add);
+        var late = loads.getLast();
+        service.rememberCommandChannel(GUILD_ID, 42L);
+        service.releaseGuild(GUILD_ID);
+        service.releaseGuild(GUILD_ID);
+        assertEquals(1, playerDestructions);
+        assertNull(sendingHandler);
+        assertNull(service.getLastCommandChannelId(GUILD_ID));
+        assertEquals("UNINITIALIZED", service.diagnosticPlayback(GUILD_ID).state());
+        detached = true;
+        org.junit.jupiter.api.Assertions.assertThrows(net.dv8tion.jda.api.exceptions.DetachedEntityException.class,
+                () -> service.getGuildMusicManager(guild));
+        detached = false;
+        var fresh = service.getGuildMusicManager(guild);
+        org.junit.jupiter.api.Assertions.assertNotSame(manager, fresh);
+        assertSame(fresh.getSendHandler(), sendingHandler);
+        late.trackLoaded(song);
+        assertTrue(messages.isEmpty());
+        assertNull(current);
+        assertTrue(fresh.getScheduler().snapshotQueue().isEmpty());
+    }
+
+    @Test
+    void playlistCacheEvictsByTotalTracksAndStillExpiresRecentEntries() {
+        String prefix = "https://www.youtube.com/playlist?list=";
+        AudioTrack song = track("fixture____", "Cached song");
+        var tracks = java.util.Collections.nCopies(1024, song);
+        service.cacheYoutubePlaylistTracks(prefix + "A", tracks);
+        service.cacheYoutubePlaylistTracks(prefix + "B", tracks);
+        var hit = service.getCachedYoutubePlaylistTracks(prefix + "A");
+        assertEquals(1024, hit.size());
+        org.junit.jupiter.api.Assertions.assertNotSame(song, hit.getFirst());
+        service.cacheYoutubePlaylistTracks(prefix + "C", List.of(song));
+        assertTrue(service.getCachedYoutubePlaylistTracks(prefix + "B").isEmpty());
+        assertEquals(1024, service.getCachedYoutubePlaylistTracks(prefix + "A").size());
+        service.cacheYoutubePlaylistTracks(prefix + "oversized", java.util.Collections.nCopies(2049, song));
+        assertTrue(service.getCachedYoutubePlaylistTracks(prefix + "oversized").isEmpty());
+        service.cleanupTransientCaches(System.currentTimeMillis() + java.time.Duration.ofHours(1).toMillis());
+        assertTrue(service.getCachedYoutubePlaylistTracks(prefix + "A").isEmpty());
+        assertTrue(service.getCachedYoutubePlaylistTracks(prefix + "C").isEmpty());
     }
 
     @AfterEach

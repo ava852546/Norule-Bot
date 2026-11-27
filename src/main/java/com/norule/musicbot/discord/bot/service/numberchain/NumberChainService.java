@@ -10,6 +10,7 @@ import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -35,6 +36,10 @@ public class NumberChainService {
         this.i18n = i18n;
         this.reactionDelayMillisSupplier = reactionDelayMillisSupplier;
     }
+    public void close() {
+        scheduler.shutdownNow();
+    }
+
     public void onMessageReceived(MessageReceivedEvent event) {
         if (!event.isFromGuild() || event.getAuthor().isBot()) {
             return;
@@ -59,15 +64,14 @@ public class NumberChainService {
         }
 
         if (result.getType() == ModerationService.NumberChainType.ACCEPTED) {
-            scheduler.schedule(
-                    () -> event.getMessage()
-                            .addReaction(Emoji.fromUnicode(acceptedEmoji(result.getExpected())))
-                            .queue(ignored -> {
-                            }, error -> {
-                            }),
-                    getAcceptedReactionDelayMs(),
-                    TimeUnit.MILLISECONDS
-            );
+            var message = event.getMessage();
+            var reaction = Emoji.fromUnicode(acceptedEmoji(result.getExpected()));
+            try {
+                scheduler.schedule(() -> message.addReaction(reaction).queue(ignored -> {}, error -> {}),
+                        getAcceptedReactionDelayMs(), TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException closed) {
+                if (!scheduler.isShutdown()) throw closed;
+            }
             return;
         }
 

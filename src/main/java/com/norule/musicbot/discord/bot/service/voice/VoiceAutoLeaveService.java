@@ -78,7 +78,8 @@ public class VoiceAutoLeaveService {
             return copy.isEmpty() ? null : Map.copyOf(copy);
         });
     }
-    private final Runnable unsubscribePlayback;
+    private Runnable unsubscribePlayback;
+    private Runnable unbindDiagnostics;
     private JDA jda;
     private boolean monitorStarted;
 
@@ -109,15 +110,19 @@ public class VoiceAutoLeaveService {
         this.i18n = i18n;
         this.scheduler = scheduler;
         this.events = events;
-        unsubscribePlayback = playerService.addStateChangeListener(this::onPlaybackStateChanged);
-        playerService.setDiagnosticLeaveTimers(this::diagnosticTimers);
-        playerService.setAutoLeaveDiagnostics(this::diagnosticState);
     }
 
     public void close() {
-        unsubscribePlayback.run();
         submit(() -> {
+            if (unsubscribePlayback != null) {
+                unsubscribePlayback.run();
+                unbindDiagnostics.run();
+                unbindDiagnostics = null;
+                unsubscribePlayback = null;
+            }
+            jda = null;
             for (long id : List.copyOf(states.keySet())) clear(id, "SHUTDOWN");
+            diagnosticStates.clear();
             scheduler.shutdownNow();
         });
     }
@@ -133,6 +138,10 @@ public class VoiceAutoLeaveService {
     public void onConnected(JDA current) {
         submit(() -> {
             jda = current;
+            if (unsubscribePlayback == null) {
+                unsubscribePlayback = playerService.addStateChangeListener(this::onPlaybackStateChanged);
+                unbindDiagnostics = playerService.bindAutoLeaveDiagnostics(this::diagnosticTimers, this::diagnosticState);
+            }
             if (!monitorStarted) {
                 try {
                     scheduler.scheduleAtFixedRate(this::evaluateAllGuilds, 20, 20, TimeUnit.SECONDS);

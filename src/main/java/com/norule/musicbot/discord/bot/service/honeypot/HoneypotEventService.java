@@ -17,7 +17,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class HoneypotEventService {
     public static final String CHANNEL_NAME = "\u8acb\u52ff\u767c\u9001\u8a0a\u606f";
@@ -27,17 +32,24 @@ public class HoneypotEventService {
 
     private final HoneypotService honeypotService;
     private final GuildSettingsService settingsService;
-    private final ExecutorService cleanupExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "HoneypotMessageCleanup");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final Logger LOGGER = LoggerFactory.getLogger(HoneypotEventService.class);
+    private static final int MAX_PENDING_CLEANUPS = 64;
+    private final ExecutorService cleanupExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(MAX_PENDING_CLEANUPS), r -> {
+                Thread thread = new Thread(r, "HoneypotMessageCleanup");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     public HoneypotEventService(HoneypotService honeypotService,
                             GuildSettingsService settingsService) {
         this.honeypotService = honeypotService;
         this.settingsService = settingsService;
     }
+    public void close() {
+        cleanupExecutor.shutdownNow();
+    }
+
     public void onMessageReceived(MessageReceivedEvent event) {
         if (!event.isFromGuild()) {
             return;
@@ -60,10 +72,16 @@ public class HoneypotEventService {
         }
         long channelId = event.getChannel().getIdLong();
         String messageId = event.getMessageId();
-        cleanupExecutor.execute(() -> {
-            int deletedMessages = deleteRecentMessages(guild, member.getIdLong(), Duration.ofHours(24));
-            kickAndNotify(guild, member, channelId, messageId, deletedMessages);
-        });
+        try {
+            cleanupExecutor.execute(() -> {
+                int deletedMessages = deleteRecentMessages(guild, member.getIdLong(), Duration.ofHours(24));
+                if (!cleanupExecutor.isShutdown()) kickAndNotify(guild, member, channelId, messageId, deletedMessages);
+            });
+        } catch (RejectedExecutionException rejected) {
+            if (cleanupExecutor.isShutdown()) return;
+            LOGGER.warn("Honeypot history cleanup queue full; moderating without history scan: guildId={}", guild.getIdLong());
+            kickAndNotify(guild, member, channelId, messageId, 0);
+        }
     }
 
     private void kickAndNotify(Guild guild, Member member, long channelId, String messageId, int deletedMessages) {
@@ -116,6 +134,7 @@ public class HoneypotEventService {
         Instant cutoff = Instant.now().minus(lookback);
         int deleted = 0;
         for (TextChannel channel : guild.getTextChannels()) {
+            if (cleanupExecutor.isShutdown()) break;
             if (!canCleanChannel(guild, channel)) {
                 continue;
             }
@@ -131,7 +150,7 @@ public class HoneypotEventService {
         int deleted = 0;
         MessageHistory history = channel.getHistory();
         List<Message> page = history.retrievePast(100).complete();
-        while (!page.isEmpty()) {
+        while (!page.isEmpty() && !cleanupExecutor.isShutdown()) {
             List<Message> matched = new ArrayList<>();
             boolean reachedCutoff = false;
             for (Message message : page) {

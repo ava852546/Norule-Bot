@@ -139,6 +139,11 @@ public class MusicCommandListener extends ListenerAdapter {
         service.clearGuildCommandsThrottled();
     }
 
+    @Override
+    public void onShutdown(net.dv8tion.jda.api.events.session.ShutdownEvent event) {
+        if (service.currentJda() == event.getJDA()) service.ticketOps().close();
+    }
+
     public void shutdown() {
         service.shutdown();
     }

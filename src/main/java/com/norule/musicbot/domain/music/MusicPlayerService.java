@@ -107,6 +107,7 @@ public class MusicPlayerService {
     private static final String STRICT_YOUTUBE_PLAYLIST_PREFIX = "https://www.youtube.com/playlist?list=";
     private static final long YOUTUBE_PLAYLIST_CACHE_TTL_MS = 30 * 60_000L;
     private static final int YOUTUBE_PLAYLIST_BATCH_SIZE = 25;
+    private static final int MAX_CACHED_PLAYLIST_TRACKS = 2048;
 
     private static final long FAILED_CANDIDATE_TTL_MS = 30 * 60_000L;
     private static final int MAX_FAILED_CANDIDATES = 2048;
@@ -162,7 +163,8 @@ public class MusicPlayerService {
     private final Map<Long, Long> spotifyRateLimitGuildCooldownUntil = new ConcurrentHashMap<>();
     private final Map<Long, Long> spotifyRateLimitUserCooldownUntil = new ConcurrentHashMap<>();
     private final Map<Long, Long> spotifyPlaylistCooldownByGuild = new ConcurrentHashMap<>();
-    private final Map<String, CachedPlaylistTracks> youtubePlaylistCache = new ConcurrentHashMap<>();
+    private final java.util.LinkedHashMap<String, CachedPlaylistTracks> youtubePlaylistCache =
+            new java.util.LinkedHashMap<>(16, 0.75f, true);
     private volatile MusicConfig.Youtube youtubeConfig;
     private volatile MusicConfig.Oauth oauthConfig;
     private final CipherPolicy cipherPolicy;
@@ -353,7 +355,9 @@ public class MusicPlayerService {
         spotifyRateLimitGuildCooldownUntil.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= now);
         spotifyRateLimitUserCooldownUntil.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= now);
         spotifyPlaylistCooldownByGuild.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= now);
-        youtubePlaylistCache.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue().expiresAtMs <= now);
+        synchronized (youtubePlaylistCache) {
+            youtubePlaylistCache.values().removeIf(entry -> entry.expiresAtMs <= now);
+        }
         youtubePrecheckService.cleanupExpired(Instant.ofEpochMilli(now));
         synchronized (failedYoutubeCandidates) {
             failedYoutubeCandidates.values().removeIf(expiresAt -> expiresAt <= now);
@@ -723,6 +727,8 @@ public class MusicPlayerService {
 
     public GuildMusicManager getGuildMusicManager(Guild guild) {
         return musicManagers.computeIfAbsent(guild.getIdLong(), id -> {
+            if (guild.isDetached()) throw new net.dv8tion.jda.api.exceptions.DetachedEntityException();
+            var audio = guild.getAudioManager();
             GuildMusicManager manager = new GuildMusicManager(
                     playerManager,
                     () -> notifyStateChanged(id),
@@ -731,7 +737,10 @@ public class MusicPlayerService {
                     finishedTrack -> handleTrackFinished(id, finishedTrack),
                     (track, exception) -> handleTrackException(id, track, exception),
                     (track, thresholdMs) -> handleTrackStuck(id, track, thresholdMs),
-                    () -> guild.getAudioManager().getConnectedChannel() != null
+                    () -> audio.getConnectedChannel() != null,
+                    handler -> {
+                        if (audio.getSendingHandler() == handler) audio.setSendingHandler(null);
+                    }
             );
             manager.getScheduler().setGuildId(id);
             manager.getScheduler().setStateChangeListener(reason -> notifyStateChanged(id, reason));
@@ -746,7 +755,7 @@ public class MusicPlayerService {
             });
             manager.getPlayer().setVolume(musicDataService.getVolume(id));
             applyPlaybackSpeedFilter(manager, musicDataService.getPlaybackSpeed(id));
-            guild.getAudioManager().setSendingHandler(manager.getSendHandler());
+            audio.setSendingHandler(manager.getSendHandler());
             return manager;
         });
     }
@@ -762,8 +771,22 @@ public class MusicPlayerService {
     public void setDiagnosticsListener(Consumer<MusicDiagnostics.Event> listener) { diagnosticsListener = listener; }
     public void setDiagnosticLeaveTimers(java.util.function.LongFunction<java.util.List<MusicDiagnostics.Timer>> timers) { leaveTimers = timers; }
     public java.util.List<MusicDiagnostics.Timer> diagnosticLeaveTimers(long guildId) { return leaveTimers.apply(guildId); }
-    private volatile java.util.function.LongFunction<MusicDiagnostics.AutoLeave> autoLeaveDiagnostics =
+
+    public synchronized Runnable bindAutoLeaveDiagnostics(
+            java.util.function.LongFunction<java.util.List<MusicDiagnostics.Timer>> timers,
+            java.util.function.LongFunction<MusicDiagnostics.AutoLeave> diagnostics) {
+        setDiagnosticLeaveTimers(timers);
+        setAutoLeaveDiagnostics(diagnostics);
+        return () -> {
+            synchronized (this) {
+                if (leaveTimers == timers) leaveTimers = ignored -> null;
+                if (autoLeaveDiagnostics == diagnostics) autoLeaveDiagnostics = NO_AUTO_LEAVE_DIAGNOSTICS;
+            }
+        };
+    }
+    private static final java.util.function.LongFunction<MusicDiagnostics.AutoLeave> NO_AUTO_LEAVE_DIAGNOSTICS =
             ignored -> new MusicDiagnostics.AutoLeave("MONITOR_NOT_INITIALIZED", null);
+    private volatile java.util.function.LongFunction<MusicDiagnostics.AutoLeave> autoLeaveDiagnostics = NO_AUTO_LEAVE_DIAGNOSTICS;
     public void setAutoLeaveDiagnostics(java.util.function.LongFunction<MusicDiagnostics.AutoLeave> diagnostics) {
         autoLeaveDiagnostics = diagnostics;
     }
@@ -926,10 +949,12 @@ public class MusicPlayerService {
                 }
                 @Override
                 public void loadFailed(FriendlyException error) {
-                    diagnosticErrors.put(guildId, new MusicDiagnostics.Error(java.time.Instant.now(), "LOAD_FAILED",
-                            FAILURE_CLASSIFIER.classify(error).name()));
                     try {
-                        deliver.accept(() -> handler.loadFailed(error));
+                        deliver.accept(() -> {
+                            diagnosticErrors.put(guildId, new MusicDiagnostics.Error(java.time.Instant.now(), "LOAD_FAILED",
+                                    FAILURE_CLASSIFIER.classify(error).name()));
+                            handler.loadFailed(error);
+                        });
                     } finally {
                         endPlaybackLoad(guildId, token, progress != null && progress.context != null);
                     }
@@ -1768,6 +1793,17 @@ public class MusicPlayerService {
         bilibiliLoads.cancelGuild(guildId);
     }
 
+    public void releaseGuild(long guildId) {
+        guildStateListeners.remove(guildId);
+        cancelLoads(guildId);
+        GuildMusicManager manager = musicManagers.remove(guildId);
+        if (manager != null) manager.close();
+        lastCommandChannelByGuild.remove(guildId);
+        autoplayNoticeByGuild.remove(guildId);
+        diagnosticErrors.remove(guildId);
+        musicDataService.reload(guildId);
+    }
+
     public void shutdownLoads() {
         deferredAutoplaySeeds.clear();
         playlistLoads.close();
@@ -2148,7 +2184,10 @@ public class MusicPlayerService {
 
     public PlaylistLoadCoordinator.Submission loadPlaylistAsync(Guild guild, String playlistName,
                             Long requesterId, String requesterName, String sourceLabelOverride) {
-        List<MusicDataService.PlaybackEntry> entries = musicDataService.getPlaylistTracks(guild.getIdLong(), playlistName);
+        long guildId = guild.getIdLong();
+        List<MusicDataService.PlaybackEntry> entries = musicDataService.getPlaylistTracks(guildId, playlistName);
+        if (entries.isEmpty()) return playlistLoads.submit(guildId, requesterId, playlistName, List.of());
+        GuildMusicManager manager = getGuildMusicManager(guild);
         List<Function<PlaylistLoadCoordinator.EntryContext, CompletionStage<PlaylistLoadCoordinator.TrackResult>>> tasks = new ArrayList<>();
         for (MusicDataService.PlaybackEntry entry : entries) {
             tasks.add(context -> {
@@ -2159,9 +2198,8 @@ public class MusicPlayerService {
                         new PlaylistLoadCoordinator.TrackResult(0, 0, false, true));
                 var completed = new CompletableFuture<PlaylistLoadCoordinator.TrackResult>();
                 var progress = new LoadProgress(context);
-                GuildMusicManager manager = getGuildMusicManager(guild);
-                clearAutoplayNotice(guild.getIdLong());
-                load(guild.getIdLong(), manager, message -> completed.complete(new PlaylistLoadCoordinator.TrackResult(
+                clearAutoplayNotice(guildId);
+                load(guildId, manager, message -> completed.complete(new PlaylistLoadCoordinator.TrackResult(
                                 progress.loaded, progress.queued, progress.queued == 0, false)),
                         identifier, identifier,
                         sourceLabelOverride == null || sourceLabelOverride.isBlank() ? entry.source() : sourceLabelOverride,
@@ -2169,15 +2207,15 @@ public class MusicPlayerService {
                 return completed;
             });
         }
-        var submission = playlistLoads.submit(guild.getIdLong(), requesterId, playlistName, tasks);
+        var submission = playlistLoads.submit(guildId, requesterId, playlistName, tasks);
         if (submission.status() == PlaylistLoadCoordinator.Status.ACCEPTED) {
-            GuildMusicManager manager = getGuildMusicManager(guild);
-            resumeIfPaused(manager.getPlayer(), guild.getIdLong());
+            resumeIfPaused(manager.getPlayer(), guildId);
             submission.completion().thenAccept(result -> {
-                notifyStateChanged(guild.getIdLong(), MusicStateChange.BATCH_COMPLETE);
-                if (playlistLoads.hasPending(guild.getIdLong())) return;
-                AudioTrack seed = deferredAutoplaySeeds.remove(guild.getIdLong());
-                if (seed != null) handleQueueExhausted(guild.getIdLong(), seed);
+                if (musicManagers.get(guildId) != manager) return;
+                notifyStateChanged(guildId, MusicStateChange.BATCH_COMPLETE);
+                if (playlistLoads.hasPending(guildId)) return;
+                AudioTrack seed = deferredAutoplaySeeds.remove(guildId);
+                if (seed != null) handleQueueExhausted(guildId, seed);
             });
         }
         return submission;
@@ -3529,29 +3567,36 @@ public class MusicPlayerService {
         return youtubePlaybackTrackFactory.prepare(videoId, track);
     }
 
-    private void cacheYoutubePlaylistTracks(String sourceUrl, List<AudioTrack> tracks) {
+    void cacheYoutubePlaylistTracks(String sourceUrl, List<AudioTrack> tracks) {
         String key = normalizeYouTubePlaylistCacheKey(sourceUrl);
-        if (key == null || tracks == null || tracks.isEmpty()) {
+        if (key == null || tracks == null || tracks.isEmpty() || tracks.size() > MAX_CACHED_PLAYLIST_TRACKS) {
             return;
         }
         List<AudioTrack> clones = tracks.stream()
                 .map(AudioTrack::makeClone)
                 .toList();
-        youtubePlaylistCache.put(key, new CachedPlaylistTracks(System.currentTimeMillis() + YOUTUBE_PLAYLIST_CACHE_TTL_MS, clones));
+        synchronized (youtubePlaylistCache) {
+            youtubePlaylistCache.put(key, new CachedPlaylistTracks(System.currentTimeMillis() + YOUTUBE_PLAYLIST_CACHE_TTL_MS, clones));
+            int retained = youtubePlaylistCache.values().stream().mapToInt(entry -> entry.tracks.size()).sum();
+            while (retained > MAX_CACHED_PLAYLIST_TRACKS) {
+                retained -= youtubePlaylistCache.pollFirstEntry().getValue().tracks.size();
+            }
+        }
     }
 
-    private List<AudioTrack> getCachedYoutubePlaylistTracks(String sourceUrl) {
+    List<AudioTrack> getCachedYoutubePlaylistTracks(String sourceUrl) {
         String key = normalizeYouTubePlaylistCacheKey(sourceUrl);
         if (key == null) {
             return List.of();
         }
-        CachedPlaylistTracks cached = youtubePlaylistCache.get(key);
-        if (cached == null) {
-            return List.of();
-        }
-        if (cached.expiresAtMs < System.currentTimeMillis()) {
-            youtubePlaylistCache.remove(key);
-            return List.of();
+        CachedPlaylistTracks cached;
+        synchronized (youtubePlaylistCache) {
+            cached = youtubePlaylistCache.get(key);
+            if (cached == null) return List.of();
+            if (cached.expiresAtMs <= System.currentTimeMillis()) {
+                youtubePlaylistCache.remove(key);
+                return List.of();
+            }
         }
         return cached.tracks.stream().map(AudioTrack::makeClone).toList();
     }

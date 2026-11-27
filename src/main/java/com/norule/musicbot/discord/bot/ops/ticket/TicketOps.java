@@ -23,6 +23,10 @@ public final class TicketOps {
         this.modalHandler = new TicketModalHandler(ticketService);
     }
 
+    public void close() {
+        ticketService.close();
+    }
+
     public void onReady(ReadyEvent event) {
         ticketService.onReady(event);
     }

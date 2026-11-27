@@ -14,6 +14,7 @@ public class GuildMusicManager {
     private final TrackScheduler scheduler;
     private final AudioPlayerSendHandler sendHandler;
     private final BooleanSupplier connectedChecker;
+    private final Consumer<AudioPlayerSendHandler> detachHandler;
 
     public GuildMusicManager(AudioPlayerManager manager,
                              Runnable stateListener,
@@ -23,6 +24,16 @@ public class GuildMusicManager {
                              BiConsumer<AudioTrack, FriendlyException> trackExceptionListener,
                              BiConsumer<AudioTrack, Long> trackStuckListener,
                              BooleanSupplier connectedChecker) {
+        this(manager, stateListener, queueExhaustedListener, trackStartListener, trackEndListener,
+                trackExceptionListener, trackStuckListener, connectedChecker, ignored -> {});
+    }
+
+    GuildMusicManager(AudioPlayerManager manager, Runnable stateListener,
+                      Consumer<AudioTrack> queueExhaustedListener, Consumer<AudioTrack> trackStartListener,
+                      Consumer<AudioTrack> trackEndListener, BiConsumer<AudioTrack, FriendlyException> trackExceptionListener,
+                      BiConsumer<AudioTrack, Long> trackStuckListener, BooleanSupplier connectedChecker,
+                      Consumer<AudioPlayerSendHandler> detachHandler) {
+        this.detachHandler = detachHandler;
         this.player = manager.createPlayer();
         this.scheduler = new TrackScheduler(player);
         this.scheduler.setStateListener(stateListener);
@@ -34,6 +45,16 @@ public class GuildMusicManager {
         this.sendHandler = new AudioPlayerSendHandler(player, scheduler);
         this.connectedChecker = connectedChecker == null ? () -> true : connectedChecker;
         player.addListener(scheduler);
+    }
+
+    void close() {
+        try {
+            detachHandler.accept(sendHandler);
+        } finally {
+            player.removeListener(scheduler);
+            scheduler.close();
+            player.destroy();
+        }
     }
 
     public AudioPlayer getPlayer() {

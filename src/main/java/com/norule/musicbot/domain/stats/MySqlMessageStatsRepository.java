@@ -69,7 +69,12 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
         config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
         config.addDataSourceProperty("rewriteBatchedStatements", "true");
         this.dataSource = new HikariDataSource(config);
-        initializeSchema(this.dataSource);
+        try {
+            initializeSchema(dataSource);
+        } catch (RuntimeException | Error failure) {
+            dataSource.close();
+            throw failure;
+        }
     }
 
     private static void initializeSchema(DataSource dataSource) {

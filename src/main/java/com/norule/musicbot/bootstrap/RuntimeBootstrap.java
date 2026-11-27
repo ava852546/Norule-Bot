@@ -151,6 +151,7 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<I18nService> I18N_SERVICE = new AtomicReference<>();
     private static final AtomicReference<TicketService> TICKET_SERVICE = new AtomicReference<>();
     private static final AtomicReference<ShortUrlService> SHORT_URL_SERVICE = new AtomicReference<>();
+    private static final AtomicReference<MySqlMessageStatsRepository> MYSQL_STATS_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<MessageLogCacheRepository> MESSAGE_LOG_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<DuplicateMessageCacheRepository> DUPLICATE_MESSAGE_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<PrivateRoomCacheRepository> PRIVATE_ROOM_CACHE_REPOSITORY = new AtomicReference<>();
@@ -336,11 +337,15 @@ public final class RuntimeBootstrap {
                 return builder.build();
             }, config.getDiscord().getLoginRetry());
         } catch (InterruptedException interrupted) {
+            musicCommandListener.shutdown();
+            closeStatsRepositories();
             monitoring.close();
             Thread.currentThread().interrupt();
             LOGGER.warn("[NoRule] Discord login retry interrupted; startup aborted.");
             return;
         } catch (RuntimeException | Error failure) {
+            musicCommandListener.shutdown();
+            closeStatsRepositories();
             monitoring.close();
             throw failure;
         }
@@ -806,9 +811,7 @@ public final class RuntimeBootstrap {
         if (rotation != null) {
             rotation.shutdownNow();
         }
-        closeQuietly(MESSAGE_LOG_CACHE_REPOSITORY.getAndSet(null), "message-log cache repository");
-        closeQuietly(DUPLICATE_MESSAGE_CACHE_REPOSITORY.getAndSet(null), "duplicate-message cache repository");
-        closeQuietly(PRIVATE_ROOM_CACHE_REPOSITORY.getAndSet(null), "private-room cache repository");
+        closeStatsRepositories();
         closeQuietly(CONSOLE_FILE_STREAM.getAndSet(null), "console-file stream");
         jda.shutdown();
 
@@ -967,6 +970,7 @@ public final class RuntimeBootstrap {
                 String password = getEnvOrDefault(ENV_MYSQL_PASSWORD, mysql.getPassword());
                 int poolSize = parseIntEnv(ENV_MYSQL_POOL_SIZE, mysql.getPoolSize());
                 MySqlMessageStatsRepository repository = new MySqlMessageStatsRepository(jdbcUrl, username, password, poolSize);
+                MYSQL_STATS_REPOSITORY.set(repository);
                 service = new MessageStatsService(repository);
                 logInfo("[NoRule] Message stats storage: mysql");
             }
@@ -1063,6 +1067,13 @@ public final class RuntimeBootstrap {
                 Duration.ofSeconds(cache.getTemporaryFailureTtlSeconds()),
                 cache.getMaxEntries()
         );
+    }
+
+    private static void closeStatsRepositories() {
+        closeQuietly(MYSQL_STATS_REPOSITORY.getAndSet(null), "message-stats repository");
+        closeQuietly(MESSAGE_LOG_CACHE_REPOSITORY.getAndSet(null), "message-log cache repository");
+        closeQuietly(DUPLICATE_MESSAGE_CACHE_REPOSITORY.getAndSet(null), "duplicate-message cache repository");
+        closeQuietly(PRIVATE_ROOM_CACHE_REPOSITORY.getAndSet(null), "private-room cache repository");
     }
 
     private static void closeQuietly(AutoCloseable closeable, String name) {
