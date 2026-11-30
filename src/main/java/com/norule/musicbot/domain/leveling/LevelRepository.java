@@ -24,6 +24,17 @@ public interface LevelRepository {
     record Job(long guildId, long userId, String key, JobKind kind, long generation, int attempts,
                long channelId, int oldLevel, int level, long xp) {}
 
+    enum NoticeStatus { QUEUED, SENT, SKIPPED, FAILED, RETRY }
+
+    enum NoticeReason {
+        LEVEL_UP, DISABLED, CONDITION, NO_REWARD, MEMBER_MISSING, LEVEL_CHANGED, PROFILE_RESET,
+        GUILD_UNAVAILABLE, CHANNEL_MISSING, UNSUPPORTED_CHANNEL, CANNOT_SEND, MISSING_EMBED_PERMISSION,
+        DISCORD_PERMISSION, DM_CLOSED, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, SENT
+    }
+
+    record NoticeResult(long guildId, String eventId, long userId, long channelId, int oldLevel, int newLevel, Instant at,
+                        NoticeStatus status, NoticeReason reason) {}
+
     record Audit(long id, long actorId, String action, Instant at, String detail) {}
 
     record ImportedProfile(long userId, long textXp, long voiceXp, long manualXp) {
@@ -111,9 +122,15 @@ public interface LevelRepository {
 
     void roleGrant(long guildId, long userId, long roleId, boolean granted);
 
+    String recordRewardGrant(Job job, long roleId);
+
+    Set<Long> notificationRewards(Job job);
+
+    List<NoticeResult> recentNotices(long guildId);
+
     List<Job> pendingJobs(Instant now, int limit);
 
     boolean jobCurrent(Job job);
 
-    void finishJob(Job job, Instant retryAt);
+    boolean finishJob(Job job, Instant retryAt, NoticeResult result);
 }

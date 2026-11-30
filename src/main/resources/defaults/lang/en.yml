@@ -978,7 +978,13 @@ self_role:
   clear: "Clear panel roles"
 
 leveling:
-  notification: "Congratulations {user}! You reached **Lv. {level}**."
+  notification: "Congratulations {user}! **Lv. {old_level} → Lv. {level}**."
+  notification_xp: "Total XP"
+  notification_rank: "Server rank"
+  notification_progress: "Next level"
+  notification_reward: "Role rewards"
+  notification_sample_role: "Sample reward"
+  notification_test: "Level-up test notification"
   level_up: "Level up"
   enabled: "Leveling enabled."
   disabled: "Leveling disabled."

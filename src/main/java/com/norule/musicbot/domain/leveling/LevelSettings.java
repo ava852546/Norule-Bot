@@ -11,7 +11,7 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
     public static final LevelSettings DEFAULT = new LevelSettings(false, ZoneId.of("UTC"), LevelFormula.DEFAULT,
             new Text(15, 25, 60, 3, 3_000, 600, false),
             new Voice(5, 2, 3_000, true, false, false, false, true), Set.of(), Set.of(), RewardMode.STACK,
-            new Notification(Destination.OFF, 0, true, NoticeWhen.EVERY_LEVEL, 1, 0x2B9D8F, "", false, ""), LevelOptions.DEFAULT);
+            Notification.DEFAULT, LevelOptions.DEFAULT);
 
     public LevelSettings {
         Objects.requireNonNull(zone);
@@ -63,17 +63,33 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
 
     public enum RewardMode { STACK, REPLACE }
     public enum Destination { OFF, ORIGINAL, CHANNEL, DIRECT }
-    public enum NoticeWhen { EVERY_LEVEL, MILESTONE, REWARD }
+    public enum NoticeWhen { EVERY_LEVEL, MILESTONE, SPECIFIC, REWARD }
 
     public record Notification(Destination destination, long channelId, boolean embed, NoticeWhen when,
-                               int milestone, int color, String image, boolean mention, String template) {
+                               int milestone, int color, String image, boolean mention, String template,
+                               String title, boolean showAvatar, boolean showXp, boolean showRank,
+                               boolean showProgress, boolean showRewards, int deleteAfterSeconds, Set<Integer> specificLevels) {
+        public static final Notification DEFAULT = new Notification(Destination.ORIGINAL, 0, true,
+                NoticeWhen.EVERY_LEVEL, 1, 0x2B9D8F, "", false, "");
+
+        public Notification(Destination destination, long channelId, boolean embed, NoticeWhen when,
+                            int milestone, int color, String image, boolean mention, String template) {
+            this(destination, channelId, embed, when, milestone, color, image, mention, template,
+                    "", false, false, false, false, true, 0, Set.of());
+        }
+
         public Notification {
             Objects.requireNonNull(destination);
             Objects.requireNonNull(when);
             Objects.requireNonNull(image);
             Objects.requireNonNull(template);
+            Objects.requireNonNull(title);
+            specificLevels = Set.copyOf(specificLevels);
             if (channelId < 0 || (destination == Destination.CHANNEL && channelId == 0) || milestone < 1
-                    || milestone > 1_000 || color < 0 || color > 0xffffff || template.length() > 1_500 || image.length() > 1_024) {
+                    || milestone > 1_000 || color < 0 || color > 0xffffff || template.length() > 1_500 || image.length() > 1_024
+                    || title.length() > 256 || deleteAfterSeconds < 0 || deleteAfterSeconds > 86_400
+                    || (when == NoticeWhen.SPECIFIC && specificLevels.isEmpty())
+                    || specificLevels.stream().anyMatch(level -> level < 1 || level > 1_000)) {
                 throw new IllegalArgumentException("Invalid notification settings");
             }
             if (!image.isEmpty()) {
@@ -82,6 +98,14 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
                     throw new IllegalArgumentException("Invalid notification image URL");
                 }
             }
+        }
+
+        public boolean matchesLevels(int oldLevel, int newLevel) {
+            return switch (when) {
+                case MILESTONE -> newLevel / milestone > oldLevel / milestone;
+                case SPECIFIC -> specificLevels.stream().anyMatch(level -> oldLevel < level && level <= newLevel);
+                case EVERY_LEVEL, REWARD -> true;
+            };
         }
     }
 }

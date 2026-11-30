@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public final class LevelingSqliteRepository implements LevelRepository {
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(LevelingSqliteRepository.class);
     private static final int PROFILE_BATCH_SIZE = 256;
     private final SqliteDatabase database;
 
@@ -86,6 +87,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                             mention INTEGER NOT NULL, template TEXT NOT NULL
                         )
                         """);
+                migrateNoticeSettings(connection, schema);
                 schema.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS level_rewards (
                             guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, level INTEGER NOT NULL,
@@ -107,6 +109,25 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         )
                         """);
                 schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_outbox_due ON level_notification_outbox(due_at)");
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_notice_rewards (
+                            guild_id INTEGER NOT NULL, job_key TEXT NOT NULL, role_id INTEGER NOT NULL,
+                            PRIMARY KEY (guild_id, job_key, role_id),
+                            FOREIGN KEY (guild_id, job_key) REFERENCES level_notification_outbox ON DELETE CASCADE
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_notice_results (
+                            id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, event_id TEXT NOT NULL,
+                            user_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, old_level INTEGER NOT NULL,
+                            new_level INTEGER NOT NULL, updated_at INTEGER NOT NULL, status TEXT NOT NULL,
+                            reason TEXT NOT NULL, UNIQUE (guild_id, event_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE INDEX IF NOT EXISTS idx_level_notice_results
+                        ON level_notice_results(guild_id, updated_at DESC, id DESC)
+                        """);
                 schema.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS level_extra_settings (
                             guild_id INTEGER PRIMARY KEY, voice_seconds INTEGER NOT NULL, multiplier_cap REAL NOT NULL,
@@ -145,6 +166,22 @@ public final class LevelingSqliteRepository implements LevelRepository {
             }
             return null;
         });
+    }
+
+    private static void migrateNoticeSettings(Connection connection, Statement schema) throws SQLException {
+        Set<String> existing = new HashSet<>();
+        try (PreparedStatement query = prepare(connection, "PRAGMA table_info(level_delivery_settings)");
+             ResultSet rows = query.executeQuery()) {
+            while (rows.next()) existing.add(rows.getString("name"));
+        }
+        for (String column : List.of("title TEXT NOT NULL DEFAULT ''", "show_avatar INTEGER NOT NULL DEFAULT 0",
+                "show_xp INTEGER NOT NULL DEFAULT 0", "show_rank INTEGER NOT NULL DEFAULT 0",
+                "show_progress INTEGER NOT NULL DEFAULT 0", "show_rewards INTEGER NOT NULL DEFAULT 1",
+                "delete_after INTEGER NOT NULL DEFAULT 0", "specific_levels TEXT NOT NULL DEFAULT ''")) {
+            if (!existing.contains(column.split(" ", 2)[0])) {
+                schema.executeUpdate("ALTER TABLE level_delivery_settings ADD COLUMN " + column);
+            }
+        }
     }
 
     @Override
@@ -188,7 +225,10 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     : new Notification(LevelSettings.Destination.valueOf(row.getString("destination")), row.getLong("channel_id"),
                             row.getBoolean("embed"), LevelSettings.NoticeWhen.valueOf(row.getString("notice_when")),
                             row.getInt("milestone"), row.getInt("color"), row.getString("image"), row.getBoolean("mention"),
-                            row.getString("template"));
+                            row.getString("template"), row.getString("title"), row.getBoolean("show_avatar"),
+                            row.getBoolean("show_xp"), row.getBoolean("show_rank"), row.getBoolean("show_progress"),
+                            row.getBoolean("show_rewards"), row.getInt("delete_after"),
+                            ids(row.getString("specific_levels")).stream().map(Math::toIntExact).collect(Collectors.toUnmodifiableSet()));
             var settings = new LevelSettings(row.getBoolean("enabled"), ZoneId.of(row.getString("zone")), formula, text, voice,
                     ids(row.getString("excluded_channels")), ids(row.getString("excluded_roles")), mode, notification,
                     options(connection, guildId));
@@ -273,13 +313,22 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     joinIds(value.excludedChannels()), joinIds(value.excludedRoles()));
             Notification notice = value.notification();
             execute(connection, """
-                    INSERT INTO level_delivery_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO level_delivery_settings (guild_id, reward_mode, destination, channel_id, embed,
+                        notice_when, milestone, color, image, mention, template, title, show_avatar, show_xp,
+                        show_rank, show_progress, show_rewards, delete_after, specific_levels)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(guild_id) DO UPDATE SET reward_mode=excluded.reward_mode, destination=excluded.destination,
                         channel_id=excluded.channel_id, embed=excluded.embed, notice_when=excluded.notice_when,
                         milestone=excluded.milestone, color=excluded.color, image=excluded.image,
-                        mention=excluded.mention, template=excluded.template
+                        mention=excluded.mention, template=excluded.template, title=excluded.title,
+                        show_avatar=excluded.show_avatar, show_xp=excluded.show_xp, show_rank=excluded.show_rank,
+                        show_progress=excluded.show_progress, show_rewards=excluded.show_rewards,
+                        delete_after=excluded.delete_after, specific_levels=excluded.specific_levels
                     """, guildId, value.rewardMode().name(), notice.destination().name(), notice.channelId(), notice.embed(),
-                    notice.when().name(), notice.milestone(), notice.color(), notice.image(), notice.mention(), notice.template());
+                    notice.when().name(), notice.milestone(), notice.color(), notice.image(), notice.mention(), notice.template(),
+                    notice.title(), notice.showAvatar(), notice.showXp(), notice.showRank(), notice.showProgress(),
+                    notice.showRewards(), notice.deleteAfterSeconds(),
+                    notice.specificLevels().stream().sorted().map(String::valueOf).collect(Collectors.joining(",")));
             if (!previous.settings().options().equals(value.options())) saveOptions(connection, guildId, value.options());
             boolean formulaChanged = !previous.settings().formula().equals(formula);
             if (formulaChanged) {
@@ -289,6 +338,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                 enqueueGuildRoles(connection, guildId, now.toEpochMilli());
             }
             if (!value.enabled()) {
+                cancelNotices(connection, guildId, null, now, NoticeReason.DISABLED);
                 execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ?", guildId);
             }
             audit(connection, guildId, actorId, "settings", now, Long.toString(revision + 1));
@@ -336,7 +386,9 @@ public final class LevelingSqliteRepository implements LevelRepository {
 
     @Override
     public List<Award> award(List<Award> awards) {
-        return write(connection -> {
+        var levelUps = new ArrayList<NoticeResult>();
+        List<Award> committed = write(connection -> {
+            levelUps.clear();
             List<Award> granted = new ArrayList<>(awards.size());
             var settings = new java.util.HashMap<Long, SettingsVersion>();
             for (Award award : awards) {
@@ -346,12 +398,14 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     settings.put(award.guildId(), current);
                 }
                 if (current.settings().enabled() && current.revision() == award.settingsRevision()
-                        && award(connection, award, current.settings())) {
+                        && award(connection, award, current.settings(), levelUps)) {
                     granted.add(award);
                 }
             }
             return List.copyOf(granted);
         });
+        levelUps.forEach(LevelingSqliteRepository::logLevelUp);
+        return committed;
     }
 
     @Override
@@ -374,7 +428,9 @@ public final class LevelingSqliteRepository implements LevelRepository {
 
     @Override
     public void checkpointVoice(List<VoiceCheckpoint> checkpoints, Instant expireBefore) {
+        var levelUps = new ArrayList<NoticeResult>();
         write(connection -> {
+            levelUps.clear();
             var guildSettings = new java.util.HashMap<Long, SettingsVersion>();
             for (VoiceCheckpoint checkpoint : checkpoints) {
                 VoiceProgress progress = checkpoint.progress();
@@ -391,7 +447,9 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         WHERE revision != excluded.revision OR observed_at < excluded.observed_at
                         """, progress.guildId(), progress.userId(), progress.day().toString(), progress.revision(),
                         progress.at().toEpochMilli(), progress.millis(), progress.weightedXp());
-                if (updated != 0 && checkpoint.award() != null) award(connection, checkpoint.award(), current.settings());
+                if (updated != 0 && checkpoint.award() != null) {
+                    award(connection, checkpoint.award(), current.settings(), levelUps);
+                }
             }
             execute(connection, """
                     DELETE FROM level_voice_sessions WHERE rowid IN (SELECT rowid FROM level_voice_sessions
@@ -399,9 +457,11 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     """, expireBefore.toEpochMilli());
             return null;
         });
+        levelUps.forEach(LevelingSqliteRepository::logLevelUp);
     }
 
-    private static boolean award(Connection connection, Award award, LevelSettings rules) throws SQLException {
+    private static boolean award(Connection connection, Award award, LevelSettings rules, List<NoticeResult> levelUps)
+            throws SQLException {
         long guild = award.guildId();
         long user = award.userId();
         long at = award.occurredAt().toEpochMilli();
@@ -464,19 +524,35 @@ public final class LevelingSqliteRepository implements LevelRepository {
             audit(connection, guild, 0, "xp_cap_reached", award.occurredAt(), user + " · " + award.source().name() + " · " + day);
         }
         if (level > previousLevel) {
-            if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_rewards WHERE guild_id = ? AND level <= ?)", guild, level) != 0) {
-                enqueueRoles(connection, guild, user, at);
+            long total = previousXp + amount;
+            if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_rewards WHERE guild_id = ? AND level <= ?)",
+                    guild, level) != 0) {
+                enqueueRoles(connection, guild, user, at, award.channelId(), previousLevel, level, total);
             }
             Notification notice = rules.notification();
-            if (notice.destination() != LevelSettings.Destination.OFF
-                    && (notice.when() != LevelSettings.NoticeWhen.MILESTONE || level / notice.milestone() > previousLevel / notice.milestone())) {
+            NoticeReason reason = NoticeReason.LEVEL_UP;
+            if (notice.destination() == LevelSettings.Destination.OFF) reason = NoticeReason.DISABLED;
+            else if (!notice.matchesLevels(previousLevel, level)) reason = NoticeReason.CONDITION;
+            String eventId = "notice:" + award.eventKey();
+            if (reason == NoticeReason.LEVEL_UP) {
                 execute(connection, """
                         INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'NOTIFICATION', 1, 0, ?, ?, ?, ?, ?)
                         ON CONFLICT(guild_id, job_key) DO NOTHING
-                        """, guild, "notice:" + award.eventKey(), user, at, award.channelId(), previousLevel, level, previousXp + amount);
+                        """, guild, eventId, user, at, award.channelId(), previousLevel, level, total);
             }
+            var result = new NoticeResult(guild, eventId, user, award.channelId(), previousLevel, level, award.occurredAt(),
+                    reason == NoticeReason.LEVEL_UP ? NoticeStatus.QUEUED : NoticeStatus.SKIPPED, reason);
+            saveNoticeResult(connection, result);
+            levelUps.add(result);
         }
         return true;
+    }
+
+    private static void logLevelUp(NoticeResult result) {
+        LOGGER.info("LEVEL_UP guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} reason={}",
+                result.guildId(), result.userId(), result.channelId(), result.oldLevel(), result.newLevel(),
+                result.eventId(), NoticeReason.LEVEL_UP);
+        logNotice(result);
     }
 
     @Override
@@ -495,6 +571,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     if (settings(connection, guildId).settings().enabled()) enqueueRoles(connection, guildId, userId, at);
                 } else {
                     execute(connection, "DELETE FROM level_reward_grants WHERE guild_id = ? AND user_id = ?", guildId, userId);
+                    cancelNotices(connection, guildId, userId, observedAt, NoticeReason.MEMBER_MISSING);
                     execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ?", guildId, userId);
                 }
             }
@@ -630,6 +707,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     """, guildId, userId, text, voice, manual, level, at, at);
             if (operation == Adjustment.RESET) {
                 execute(connection, "DELETE FROM level_daily_stats WHERE guild_id = ? AND user_id = ?", guildId, userId);
+                cancelNotices(connection, guildId, userId, now, NoticeReason.PROFILE_RESET);
                 execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ? AND kind = 'NOTIFICATION'", guildId, userId);
             }
             if (rules.enabled() && previous.present() && (previous.level() != level || operation == Adjustment.RESET)) {
@@ -658,6 +736,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         last_text_xp_at = NULL, last_activity_at = NULL, updated_at = ? WHERE guild_id = ?
                     """, now.toEpochMilli(), guildId);
             execute(connection, "DELETE FROM level_daily_stats WHERE guild_id = ?", guildId);
+            cancelNotices(connection, guildId, null, now, NoticeReason.PROFILE_RESET);
             execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ?", guildId);
             execute(connection, "UPDATE level_settings SET revision = revision + 1 WHERE guild_id = ?", guildId);
             if (version.settings().enabled()) enqueueGuildRoles(connection, guildId, now.toEpochMilli());
@@ -696,6 +775,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                             present = CASE WHEN excluded.present = 1 AND membership_at < excluded.membership_at THEN 1 ELSE present END,
                             membership_at = CASE WHEN excluded.present = 1 THEN MAX(membership_at, excluded.membership_at) ELSE membership_at END
                         """, guildId, profile.userId(), profile.textXp(), profile.voiceXp(), profile.manualXp(), level, present, at, at, at);
+                cancelNotices(connection, guildId, profile.userId(), now, NoticeReason.PROFILE_RESET);
                 execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ? AND kind = 'NOTIFICATION'", guildId, profile.userId());
                 if (present && version.settings().enabled()) enqueueRoles(connection, guildId, profile.userId(), at);
             }
@@ -801,13 +881,66 @@ public final class LevelingSqliteRepository implements LevelRepository {
 
     @Override
     public void roleGrant(long guildId, long userId, long roleId, boolean granted) {
-        write(connection -> granted ? execute(connection, """
+        write(connection -> granted ? insertRoleGrant(connection, guildId, userId, roleId) : execute(connection, """
+                DELETE FROM level_reward_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                """, guildId, userId, roleId));
+    }
+
+    private static int insertRoleGrant(Connection connection, long guildId, long userId, long roleId) throws SQLException {
+        return execute(connection, """
                 INSERT INTO level_reward_grants SELECT ?, ?, ? WHERE EXISTS (
                     SELECT 1 FROM level_profiles WHERE guild_id = ? AND user_id = ? AND present = 1)
                 ON CONFLICT DO NOTHING
-                """, guildId, userId, roleId, guildId, userId) : execute(connection, """
-                DELETE FROM level_reward_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?
-                """, guildId, userId, roleId));
+                """, guildId, userId, roleId, guildId, userId);
+    }
+
+    @Override
+    public String recordRewardGrant(Job job, long roleId) {
+        return write(connection -> {
+            if (insertRoleGrant(connection, job.guildId(), job.userId(), roleId) == 0) return null;
+            try (PreparedStatement query = prepare(connection, """
+                    INSERT INTO level_notice_rewards (guild_id, job_key, role_id)
+                    SELECT notice.guild_id, notice.job_key, reward.role_id
+                    FROM level_notification_outbox notice JOIN level_rewards reward USING(guild_id)
+                    WHERE notice.guild_id = ? AND notice.user_id = ? AND notice.kind = 'NOTIFICATION'
+                        AND reward.role_id = ? AND reward.level > notice.old_level AND reward.level <= notice.level
+                    ORDER BY notice.level, notice.due_at, notice.job_key LIMIT 1
+                    ON CONFLICT DO NOTHING RETURNING job_key
+                    """, job.guildId(), job.userId(), roleId); ResultSet row = query.executeQuery()) {
+                return row.next() ? row.getString(1) : null;
+            }
+        });
+    }
+
+    @Override
+    public Set<Long> notificationRewards(Job job) {
+        return read(connection -> {
+            Set<Long> result = new HashSet<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT role_id FROM level_notice_rewards WHERE guild_id = ? AND job_key = ?
+                    """, job.guildId(), job.key()); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) result.add(rows.getLong(1));
+            }
+            return Set.copyOf(result);
+        });
+    }
+
+    @Override
+    public List<NoticeResult> recentNotices(long guildId) {
+        return read(connection -> {
+            List<NoticeResult> result = new ArrayList<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT * FROM level_notice_results WHERE guild_id = ? ORDER BY updated_at DESC, id DESC LIMIT 20
+                    """, guildId); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new NoticeResult(guildId, rows.getString("event_id"), rows.getLong("user_id"),
+                            rows.getLong("channel_id"), rows.getInt("old_level"), rows.getInt("new_level"),
+                            Instant.ofEpochMilli(rows.getLong("updated_at")), NoticeStatus.valueOf(rows.getString("status")),
+                            NoticeReason.valueOf(rows.getString("reason"))));
+                }
+            }
+            return List.copyOf(result);
+        });
     }
 
     @Override
@@ -817,7 +950,13 @@ public final class LevelingSqliteRepository implements LevelRepository {
             try (PreparedStatement query = prepare(connection, """
                     SELECT * FROM level_notification_outbox pending WHERE due_at <= ? AND (pending.kind = 'ROLES' OR NOT EXISTS (
                         SELECT 1 FROM level_notification_outbox roles WHERE roles.guild_id = pending.guild_id
-                            AND roles.job_key = 'roles:' || pending.user_id))
+                            AND roles.job_key = 'roles:' || pending.user_id
+                            AND (roles.attempts = 0 OR (EXISTS (
+                                SELECT 1 FROM level_delivery_settings settings WHERE settings.guild_id = pending.guild_id
+                                    AND settings.notice_when = 'REWARD' AND settings.destination != 'OFF')
+                            AND NOT EXISTS (SELECT 1 FROM level_notice_rewards grant
+                                WHERE grant.guild_id = pending.guild_id AND grant.job_key = pending.job_key))))
+                        )
                     ORDER BY due_at, kind DESC, guild_id, job_key LIMIT ?
                     """, now.toEpochMilli(), limit); ResultSet rows = query.executeQuery()) {
                 while (rows.next()) {
@@ -833,26 +972,72 @@ public final class LevelingSqliteRepository implements LevelRepository {
     @Override
     public boolean jobCurrent(Job job) {
         return read(connection -> scalar(connection, """
-                SELECT EXISTS(SELECT 1 FROM level_notification_outbox WHERE guild_id = ? AND job_key = ? AND generation = ?)
-                """, job.guildId(), job.key(), job.generation()) != 0);
+                SELECT EXISTS(SELECT 1 FROM level_notification_outbox
+                    WHERE guild_id = ? AND job_key = ? AND generation = ? AND attempts = ?)
+                """, job.guildId(), job.key(), job.generation(), job.attempts()) != 0);
     }
 
     @Override
-    public void finishJob(Job job, Instant retryAt) {
-        write(connection -> retryAt == null ? execute(connection, """
-                DELETE FROM level_notification_outbox WHERE guild_id = ? AND job_key = ? AND generation = ?
-                """, job.guildId(), job.key(), job.generation()) : execute(connection, """
-                UPDATE level_notification_outbox SET attempts = attempts + 1, due_at = ?
-                WHERE guild_id = ? AND job_key = ? AND generation = ?
-                """, retryAt.toEpochMilli(), job.guildId(), job.key(), job.generation()));
+    public boolean finishJob(Job job, Instant retryAt, NoticeResult result) {
+        boolean changed = write(connection -> {
+            int updated = retryAt == null ? execute(connection, """
+                    DELETE FROM level_notification_outbox
+                    WHERE guild_id = ? AND job_key = ? AND generation = ? AND attempts = ?
+                    """, job.guildId(), job.key(), job.generation(), job.attempts()) : execute(connection, """
+                    UPDATE level_notification_outbox SET attempts = attempts + 1, due_at = ?
+                    WHERE guild_id = ? AND job_key = ? AND generation = ? AND attempts = ?
+                    """, retryAt.toEpochMilli(), job.guildId(), job.key(), job.generation(), job.attempts());
+            if (updated != 0 && result != null) saveNoticeResult(connection, result);
+            return updated != 0;
+        });
+        if (changed && result != null) logNotice(result);
+        return changed;
+    }
+
+    private static void saveNoticeResult(Connection connection, NoticeResult result) throws SQLException {
+        execute(connection, """
+                INSERT INTO level_notice_results (guild_id, event_id, user_id, channel_id, old_level, new_level,
+                    updated_at, status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, event_id) DO UPDATE SET channel_id=excluded.channel_id,
+                    updated_at=excluded.updated_at, status=excluded.status, reason=excluded.reason
+                """, result.guildId(), result.eventId(), result.userId(), result.channelId(), result.oldLevel(),
+                result.newLevel(), result.at().toEpochMilli(), result.status().name(), result.reason().name());
+        execute(connection, """
+                DELETE FROM level_notice_results WHERE id IN (
+                    SELECT id FROM level_notice_results WHERE guild_id = ?
+                    ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET 40)
+                """, result.guildId());
+    }
+
+    private static void cancelNotices(Connection connection, long guildId, Long userId, Instant now, NoticeReason reason)
+            throws SQLException {
+        execute(connection, """
+                UPDATE level_notice_results SET status = 'SKIPPED', reason = ?, updated_at = ?
+                WHERE guild_id = ? AND (? IS NULL OR user_id = ?)
+                    AND status IN ('QUEUED', 'RETRY')
+                """, reason.name(), now.toEpochMilli(), guildId, userId, userId);
+    }
+
+    private static void logNotice(NoticeResult result) {
+        var log = result.status() == NoticeStatus.FAILED || result.status() == NoticeStatus.RETRY
+                ? LOGGER.atWarn() : LOGGER.atInfo();
+        log.log("LEVEL_NOTIFICATION_{} guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} reason={}",
+                result.status(), result.guildId(), result.userId(), result.channelId(), result.oldLevel(), result.newLevel(),
+                result.eventId(), result.reason());
     }
 
     private static void enqueueRoles(Connection connection, long guildId, long userId, long at) throws SQLException {
+        enqueueRoles(connection, guildId, userId, at, 0, 0, 0, 0);
+    }
+
+    private static void enqueueRoles(Connection connection, long guildId, long userId, long at, long channelId,
+                                     int oldLevel, int level, long xp) throws SQLException {
         execute(connection, """
-                INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'ROLES', random(), 0, ?, 0, 0, 0, 0)
+                INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'ROLES', random(), 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(guild_id, job_key) DO UPDATE SET generation = excluded.generation, attempts = 0,
-                    due_at = MIN(due_at, excluded.due_at)
-                """, guildId, "roles:" + userId, userId, at);
+                    due_at = MIN(due_at, excluded.due_at), channel_id = excluded.channel_id,
+                    old_level = excluded.old_level, level = excluded.level, xp = excluded.xp
+                """, guildId, "roles:" + userId, userId, at, channelId, oldLevel, level, xp);
     }
 
     private static void enqueueGuildRoles(Connection connection, long guildId, long at) throws SQLException {
@@ -954,6 +1139,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
     private <T> T transaction(String begin, SqlWork<T> work) {
         try (Connection connection = database.open(); Statement transaction = connection.createStatement()) {
             transaction.execute("PRAGMA busy_timeout=1500");
+            transaction.execute("PRAGMA foreign_keys=ON");
             transaction.execute(begin);
             try {
                 T result = work.run(connection);

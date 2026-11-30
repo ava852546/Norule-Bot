@@ -220,7 +220,25 @@ public final class LevelingService implements AutoCloseable {
     }
 
     public void finishJob(LevelRepository.Job job, Instant retryAt) {
-        repository.finishJob(job, retryAt);
+        repository.finishJob(job, retryAt, null);
+    }
+
+    public void finishNotice(LevelRepository.Job job, Instant retryAt, long channelId,
+                             LevelRepository.NoticeStatus status, LevelRepository.NoticeReason reason) {
+        repository.finishJob(job, retryAt, new LevelRepository.NoticeResult(job.guildId(), job.key(), job.userId(),
+                channelId, job.oldLevel(), job.level(), clock.instant(), status, reason));
+    }
+
+    public List<LevelRepository.NoticeResult> recentNotices(long guildId) {
+        return repository.recentNotices(guildId);
+    }
+
+    public Set<Long> notificationRewards(LevelRepository.Job job) {
+        return repository.notificationRewards(job);
+    }
+
+    public String recordRewardGrant(LevelRepository.Job job, long roleId) {
+        return repository.recordRewardGrant(job, roleId);
     }
 
     public LevelRepository.Leaderboard leaderboard(long guildId, LevelRepository.Ranking ranking, Period period,

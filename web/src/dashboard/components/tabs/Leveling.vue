@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DashboardApiError, dashboardApi } from '../../composables/useDashboardApi'
 import { useDashboard } from '../../composables/useDashboard'
-import type { LevelingAudit, LevelingBoard, LevelingMember, LevelingReward, LevelingSettings, LevelingSummary } from '../../types/leveling'
+import type { LevelingAudit, LevelingBoard, LevelingMember, LevelingReward, LevelingSettings, LevelingSummary, LevelNoticePreview, LevelNoticeStatus, LevelNotificationSettings } from '../../types/leveling'
+import LevelNotificationPreview from './LevelNotificationPreview.vue'
 
 const dashboard = useDashboard()
 const { t } = dashboard.i18n
@@ -31,6 +32,13 @@ const rewardLevel = ref(1)
 const importFile = ref<File>()
 const importRevision = ref('')
 const savedFormula = ref('')
+const noticePreview = ref<LevelNoticePreview>()
+const previewState = ref<'loading' | 'error'>()
+const noticeDefaults = ref<LevelNotificationSettings>()
+const noticeStatuses = ref<LevelNoticeStatus[]>([])
+const noticeChannels = ref<Array<{ id: string; name: string }>>([])
+const testChannelId = ref('0')
+const specificLevelsInput = ref('')
 let currentRequest: AbortController | undefined
 
 const base = computed(() => `/api/guild/${encodeURIComponent(dashboard.state.selectedGuildId)}/leveling`)
@@ -39,15 +47,10 @@ const today = computed(() => summary.value?.days.find(day => day.day === summary
 const dailyPeak = computed(() => Math.max(1, ...(summary.value?.days ?? []).map(day => Math.max(day.textXp, day.voiceXp))))
 const channels = computed(() => [...dashboard.state.textChannels, ...dashboard.state.voiceChannels])
 const boardPages = computed(() => board.value ? Math.max(1, Math.ceil(board.value.total / board.value.pageSize)) : 1)
-const noticePreview = computed(() => {
-  const template = form.value?.notification.template || t('leveling_notice_default', '恭喜 {user}！你已升到 Lv. {level}。')
-  const values: Record<string, string> = {
-    user: dashboard.state.user?.username ?? 'Discord', username: dashboard.state.user?.username ?? 'Discord',
-    level: '10', old_level: '9', xp: '4,925', rank: '3', role: '—', server: dashboard.selectedGuild.value?.name ?? 'Discord',
-  }
-  return template.replace(/\{([a-z_]+)\}/g, (match, key: string) => values[key] ?? match)
-})
-const noticeColor = computed(() => `#${(form.value?.notification.color ?? 0x2b9d8f).toString(16).padStart(6, '0')}`)
+const specificLevels = computed(() => [...new Set(specificLevelsInput.value.trim().split(/[,，\s]+/).filter(Boolean).map(Number))])
+const invalidLevels = computed(() => specificLevels.value.some(level => !Number.isInteger(level) || level < 1 || level > 1000)
+  || (form.value?.notification.when === 'SPECIFIC' && specificLevels.value.length === 0))
+const variables = ['user', 'username', 'level', 'old_level', 'xp', 'rank', 'role', 'server']
 const excludedMembers = computed({
   get: () => form.value?.options.leaderboardExcludedMembers.join('\n') ?? '',
   set: (value: string) => {
@@ -78,6 +81,7 @@ function color(event: Event) { return Number.parseInt((event.target as HTMLInput
 function setForm(settings: LevelingSettings) {
   form.value = settings
   savedFormula.value = JSON.stringify(settings.formula)
+  specificLevelsInput.value = settings.notification.specificLevels.join(', ')
 }
 
 function payload(method: string, data: object): RequestInit {
@@ -131,7 +135,70 @@ async function loadView(request: Request) {
   if (view.value === 'overview') summary.value = await request<LevelingSummary>('/stats')
   if (view.value === 'leaderboard') await loadBoard(request)
   if (view.value === 'rewards') rewards.value = (await request<{ rewards: LevelingReward[] }>('/rewards')).rewards
+  if (view.value === 'notifications') await loadNotices(request)
   if (view.value === 'data') audits.value = (await request<{ entries: LevelingAudit[] }>('/audit-logs')).entries
+}
+
+async function loadNotices(request: Request) {
+  const result = await request<{
+    entries: LevelNoticeStatus[]; defaults: LevelNotificationSettings; channels: Array<{ id: string; name: string }>
+  }>('/notifications')
+  noticeStatuses.value = result.entries
+  noticeDefaults.value = result.defaults
+  noticeChannels.value = result.channels
+}
+
+watch(() => view.value === 'notifications' && form.value
+  ? [base.value, JSON.stringify({ notification: { ...form.value.notification, specificLevels: [] }, formula: form.value.formula })]
+  : undefined, (preview, _old, onCleanup) => {
+  noticePreview.value = undefined
+  if (!preview) return
+  const [origin, body] = preview
+  if (!origin || !body) return
+  previewState.value = 'loading'
+  const controller = new AbortController()
+  const timer = setTimeout(async () => {
+    try {
+      const message = await dashboardApi<LevelNoticePreview>(`${origin}/notifications/preview`, {
+        ...payload('POST', JSON.parse(body)), signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+      noticePreview.value = message
+      previewState.value = undefined
+    } catch {
+      if (!controller.signal.aborted) previewState.value = 'error'
+    }
+  }, 650)
+  onCleanup(() => {
+    clearTimeout(timer)
+    controller.abort()
+  })
+})
+
+function restoreNoticeDefaults() {
+  if (!form.value || !noticeDefaults.value) return
+  form.value.notification = { ...noticeDefaults.value }
+  specificLevelsInput.value = noticeDefaults.value.specificLevels.join(', ')
+  failed.value = false
+  status.value = label('notice_defaults_pending', '已還原通知預設值。儲存設定後生效。')
+}
+
+function noticeReason(reason: string) {
+  return label(`notice_reason_${reason.toLowerCase()}`, reason)
+}
+
+function testNotice() {
+  void run(async request => {
+    if (!form.value || invalidLevels.value) return
+    const result = await request<{ sent: boolean; reason?: string }>('/notifications/test', payload('POST', {
+      notification: { ...form.value.notification, specificLevels: specificLevels.value },
+      formula: form.value.formula,
+      originalChannelId: testChannelId.value,
+    }))
+    failed.value = !result.sent
+    status.value = result.sent ? label('notice_test_sent', '已發送測試通知。')
+      : noticeReason(result.reason ?? 'DISCORD_ERROR')
+  })
 }
 
 function open(section: View) {
@@ -149,6 +216,10 @@ watch(base, () => {
   boardSearch.value = ''
   rewards.value = []
   audits.value = []
+  noticeDefaults.value = undefined
+  noticeStatuses.value = []
+  noticeChannels.value = []
+  testChannelId.value = '0'
   members.value = []
   selected.value = undefined
   rewardRole.value = ''
@@ -163,6 +234,11 @@ function save() {
   void run(async request => {
     const settings = form.value
     if (!settings) return
+    if (invalidLevels.value) {
+      failed.value = true
+      status.value = label('notice_levels_invalid', '請輸入 1 到 1000 的整數等級。')
+      return
+    }
     let confirmation = ''
     if (JSON.stringify(settings.formula) !== savedFormula.value) {
       const impact = await request<{ token: string; members: number; increases: number; decreases: number }>('/settings/preview',
@@ -172,7 +248,9 @@ function save() {
       }))) return
       confirmation = impact.token
     }
-    setForm(await request<LevelingSettings>('/settings', payload('PATCH', { ...settings, confirmation })))
+    setForm(await request<LevelingSettings>('/settings', payload('PATCH', {
+      ...settings, notification: { ...settings.notification, specificLevels: specificLevels.value }, confirmation,
+    })))
     status.value = label('saved', '已儲存。')
   })
 }
@@ -396,17 +474,80 @@ function olderAudits() {
         <DashboardSection :title="viewLabels.notifications">
           <div class="leveling-fields">
             <label class="nr-field"><span>{{ label('destination', '通知位置') }}</span><select v-model="form.notification.destination"><option value="OFF">{{ label('off', '關閉') }}</option><option value="ORIGINAL">{{ label('original', '原頻道') }}</option><option value="CHANNEL">{{ label('channel', '指定頻道') }}</option><option value="DIRECT">{{ label('direct', '私訊') }}</option></select></label>
-            <label v-if="form.notification.destination === 'CHANNEL'" class="nr-field"><span>{{ label('channel', '指定頻道') }}</span><select v-model="form.notification.channelId" required><option value="0" disabled>—</option><option v-for="channel in dashboard.state.textChannels" :key="channel.id" :value="channel.id">{{ channel.name }}</option></select></label>
-            <label class="nr-field"><span>{{ label('condition', '通知條件') }}</span><select v-model="form.notification.when"><option value="EVERY_LEVEL">{{ label('every_level', '每次升級') }}</option><option value="MILESTONE">{{ label('milestone', '每隔指定等級') }}</option><option value="REWARD">{{ label('on_reward', '獲得獎勵') }}</option></select></label>
+            <label v-if="form.notification.destination === 'CHANNEL'" class="nr-field">
+              <span>{{ label('channel', '指定頻道') }}</span>
+              <select v-model="form.notification.channelId" required>
+                <option value="" disabled>—</option>
+                <option v-if="form.notification.channelId === '0'" value="0" disabled>—</option>
+                <option v-else-if="!noticeChannels.some(channel => channel.id === form?.notification.channelId)" :value="form.notification.channelId">{{ form.notification.channelId }}</option>
+                <option v-for="channel in noticeChannels" :key="channel.id" :value="channel.id">{{ channel.name }}</option>
+              </select>
+            </label>
+            <label class="nr-field"><span>{{ label('condition', '通知條件') }}</span><select v-model="form.notification.when"><option value="EVERY_LEVEL">{{ label('every_level', '每次升級') }}</option><option value="SPECIFIC">{{ label('notice_specific', '指定等級') }}</option><option value="MILESTONE">{{ label('milestone', '每隔指定等級') }}</option><option value="REWARD">{{ label('on_reward', '獲得獎勵') }}</option></select></label>
             <label v-if="form.notification.when === 'MILESTONE'" class="nr-field"><span>{{ label('milestone_interval', '等級間隔') }}</span><input v-model.number="form.notification.milestone" type="number" min="1" max="1000" required></label>
-            <label class="nr-field"><span>{{ label('color', 'Embed 顏色') }}</span><input type="color" :value="noticeColor" @input="form.notification.color = Number.parseInt(($event.target as HTMLInputElement).value.slice(1), 16)"></label>
-            <label class="nr-field"><span>{{ label('image', 'Embed 圖片 HTTPS 網址') }}</span><input v-model.trim="form.notification.image" type="url" maxlength="1024"></label>
-            <label class="nr-field is-full"><span>{{ label('template', '訊息模板') }}</span><textarea v-model="form.notification.template" maxlength="1500" /><small v-pre>{user}, {username}, {level}, {old_level}, {xp}, {rank}, {role}, {server}</small></label>
+            <label v-if="form.notification.when === 'SPECIFIC'" class="nr-field">
+              <span>{{ label('notice_specific', '指定等級') }}</span>
+              <input v-model="specificLevelsInput" placeholder="5, 10, 25" maxlength="5000" required :aria-invalid="invalidLevels">
+              <small>{{ label('notice_levels_invalid', '請輸入 1 到 1000 的整數等級。') }}</small>
+            </label>
+            <label class="nr-field">
+              <span>{{ label('notice_format', '通知格式') }}</span>
+              <select v-model="form.notification.embed"><option :value="true">Embed</option><option :value="false">{{ label('notice_plain', '純文字') }}</option></select>
+            </label>
+            <label class="nr-field"><span>{{ label('notice_delete_after', '自動刪除秒數（0 為保留）') }}</span><input v-model.number="form.notification.deleteAfterSeconds" type="number" min="0" max="86400" required></label>
+            <label v-if="form.notification.embed" class="nr-field"><span>{{ label('color', 'Embed 顏色') }}</span><input type="color" :value="hex(form.notification.color)" @input="form.notification.color = color($event)"></label>
+            <label v-if="form.notification.embed" class="nr-field"><span>{{ label('image', 'Embed 圖片 HTTPS 網址') }}</span><input v-model.trim="form.notification.image" type="url" maxlength="1024"></label>
+            <label class="nr-field is-full"><span>{{ label('notice_title', '自訂標題') }}</span><input v-model="form.notification.title" maxlength="256"></label>
+            <label class="nr-field is-full"><span>{{ label('template', '訊息模板') }}</span><textarea v-model="form.notification.template" maxlength="1500" /></label>
+            <details class="leveling-variables is-full">
+              <summary>{{ label('notice_variables', '模板變數') }}</summary>
+              <dl><template v-for="variable in variables" :key="variable"><dt><code>{{ '{' + variable + '}' }}</code></dt><dd>{{ label('notice_var_' + variable) }}</dd></template></dl>
+            </details>
           </div>
-          <DashboardToggle v-model="form.notification.embed" :label="label('embed', '使用 Embed')" :disabled="busy" />
-          <DashboardToggle v-model="form.notification.mention" :label="label('mention', '提及升級成員')" :disabled="busy" />
-          <figure class="leveling-preview" :style="{ borderInlineStartColor: form.notification.embed ? noticeColor : 'transparent' }"><figcaption>{{ label('preview', '通知預覽') }}</figcaption><p>{{ noticePreview }}</p></figure>
-          <button type="submit" class="nr-button is-primary" :disabled="busy">{{ label('save', '儲存設定') }}</button>
+          <div class="leveling-fields">
+            <DashboardToggle v-if="form.notification.embed" v-model="form.notification.showAvatar" :label="label('notice_avatar', '顯示使用者頭像')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.showXp" :label="label('notice_show_xp', '顯示累積 XP')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.showRank" :label="label('notice_show_rank', '顯示伺服器排名')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.showProgress" :label="label('notice_show_progress', '顯示下一級進度')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.showRewards" :label="label('notice_show_rewards', '顯示身分組獎勵')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.mention" :label="label('mention', '提及升級成員')" :disabled="busy" />
+          </div>
+          <div class="leveling-tools">
+            <button type="submit" class="nr-button is-primary" :disabled="busy || invalidLevels">{{ label('save', '儲存設定') }}</button>
+            <button type="button" class="nr-button" :disabled="busy || !noticeDefaults" @click="restoreNoticeDefaults">{{ label('notice_restore_defaults', '恢復預設') }}</button>
+          </div>
+        </DashboardSection>
+        <DashboardSection :title="label('preview', '通知預覽')">
+          <LevelNotificationPreview v-if="noticePreview" :message="noticePreview" :username="dashboard.state.user?.username" />
+          <p v-else aria-live="polite">{{ previewState === 'error' ? label('notice_preview_error', '請檢查預覽設定。') : label('loading', '處理中…') }}</p>
+          <div class="leveling-tools">
+            <label v-if="form.notification.destination === 'ORIGINAL'" class="nr-field">
+              <span>{{ label('notice_test_channel', '測試用頻道') }}</span>
+              <select v-model="testChannelId"><option value="0" disabled>—</option><option v-for="channel in noticeChannels" :key="channel.id" :value="channel.id">{{ channel.name }}</option></select>
+            </label>
+            <button type="button" class="nr-button" :disabled="busy || invalidLevels || !noticePreview
+              || form.notification.destination === 'OFF'
+              || (form.notification.destination === 'ORIGINAL' && testChannelId === '0')
+              || (form.notification.destination === 'CHANNEL' && form.notification.channelId === '0')"
+              @click="testNotice">{{ label('notice_test', '發送測試通知') }}</button>
+          </div>
+        </DashboardSection>
+        <DashboardSection :title="label('notice_recent', '最近發送狀態')">
+          <button type="button" class="nr-button" :disabled="busy" @click="run(loadNotices)">{{ label('reload', '重新載入') }}</button>
+          <p v-if="!noticeStatuses.length">{{ label('notice_no_history', '目前沒有通知紀錄。') }}</p>
+          <div v-else class="leveling-audit">
+            <table class="leveling-table">
+              <thead><tr><th>{{ label('date', '日期') }}</th><th>{{ label('member', '成員') }}</th><th>{{ label('level', '等級') }}</th><th>{{ label('notice_status', '狀態') }}</th><th>{{ label('detail', '明細') }}</th></tr></thead>
+              <tbody>
+                <tr v-for="entry in noticeStatuses" :key="entry.eventId">
+                  <td><time :datetime="entry.at">{{ new Date(entry.at).toLocaleString(dashboard.i18n.state.language) }}</time></td>
+                  <td>{{ entry.userId }}</td><td>{{ entry.oldLevel }} → {{ entry.newLevel }}</td>
+                  <td>{{ label('notice_status_' + entry.status.toLowerCase(), entry.status) }}</td>
+                  <td>{{ noticeReason(entry.reason) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </DashboardSection>
       </form>
 
@@ -477,7 +618,7 @@ function olderAudits() {
 .leveling-list { list-style: none; padding: 0; }
 .leveling-distribution { margin-top: 1rem; }
 .leveling-list li { display: flex; justify-content: space-between; align-items: center; gap: .65rem; padding: .5rem 0; border-bottom: 1px solid var(--nr-line); }
-.leveling-preview { margin: .85rem 0; border-inline-start: 3px solid var(--nr-accent); padding: .65rem .9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.leveling-preview figcaption { color: var(--nr-muted); font-size: .8rem; }
-.leveling-preview p { margin: .35rem 0 0; }
+.leveling-variables { color: var(--nr-muted); font-size: .85rem; }
+.leveling-variables dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem .75rem; }
+.leveling-variables dd { margin: 0; }
 </style>

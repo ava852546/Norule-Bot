@@ -21,17 +21,50 @@ export interface LevelingSettings {
     }>
     rankStyle: { background: number; accent: number; image: string }
   }
-  notification: {
-    destination: 'OFF' | 'ORIGINAL' | 'CHANNEL' | 'DIRECT'
-    channelId: string
-    embed: boolean
-    when: 'EVERY_LEVEL' | 'MILESTONE' | 'REWARD'
-    milestone: number
-    color: number
-    image: string
-    mention: boolean
-    template: string
-  }
+  notification: LevelNotificationSettings
+}
+
+export interface LevelNotificationSettings {
+  destination: 'OFF' | 'ORIGINAL' | 'CHANNEL' | 'DIRECT'
+  channelId: string
+  embed: boolean
+  when: 'EVERY_LEVEL' | 'MILESTONE' | 'SPECIFIC' | 'REWARD'
+  milestone: number
+  specificLevels: number[]
+  color: number
+  image: string
+  mention: boolean
+  title: string
+  template: string
+  showAvatar: boolean
+  showXp: boolean
+  showRank: boolean
+  showProgress: boolean
+  showRewards: boolean
+  deleteAfterSeconds: number
+}
+
+export interface LevelNoticePreview {
+  content?: string
+  embeds?: Array<{
+    title?: string
+    description?: string
+    color?: number
+    thumbnail?: { url: string }
+    image?: { url: string }
+    fields?: Array<{ name: string; value: string }>
+  }>
+}
+
+export interface LevelNoticeStatus {
+  eventId: string
+  userId: string
+  channelId: string
+  oldLevel: number
+  newLevel: number
+  at: string
+  status: 'QUEUED' | 'SENT' | 'SKIPPED' | 'FAILED' | 'RETRY'
+  reason: string
 }
 
 export interface LevelingSummary {

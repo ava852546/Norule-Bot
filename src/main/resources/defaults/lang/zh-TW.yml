@@ -967,7 +967,13 @@ self_role:
   clear: "清除這個面板的身分組"
 
 leveling:
-  notification: "恭喜 {user}！你已升到 **Lv. {level}**。"
+  notification: "恭喜 {user}！**Lv. {old_level} → Lv. {level}**。"
+  notification_xp: "累積 XP"
+  notification_rank: "伺服器排名"
+  notification_progress: "下一級進度"
+  notification_reward: "身分組獎勵"
+  notification_sample_role: "範例身分組"
+  notification_test: "升級測試通知"
   level_up: "等級提升"
   enabled: "等級系統已啟用。"
   disabled: "等級系統已停用。"

@@ -3,43 +3,38 @@ package com.norule.musicbot.discord.bot.service.leveling;
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
 import com.norule.musicbot.domain.leveling.LevelRepository.Job;
 import com.norule.musicbot.domain.leveling.LevelRepository.JobKind;
+import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
+import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelRepository.Reward;
+import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.selfrole.SelfRoleConfig;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
-import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
-import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
-import net.dv8tion.jda.api.entities.channel.middleman.MessageChannel;
-import net.dv8tion.jda.api.exceptions.ErrorResponseException;
-import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
-import net.dv8tion.jda.api.utils.messages.MessageCreateBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 final class DiscordLevelingDelivery implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(DiscordLevelingDelivery.class);
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\{([a-z_]+)}");
+    private static final int MAX_ATTEMPTS = 5;
     private final LevelingService leveling;
     private final Clock clock;
     private final Supplier<JDA> connected;
@@ -47,6 +42,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
     private final LongFunction<String> language;
     private final ScheduledExecutorService scheduler;
     private final SelfRolePermissionValidator roles = new SelfRolePermissionValidator();
+    private boolean sending;
 
     DiscordLevelingDelivery(LevelingService leveling, Clock clock, Supplier<JDA> connected,
                             Supplier<I18nService> i18n, LongFunction<String> language) {
@@ -61,91 +57,139 @@ final class DiscordLevelingDelivery implements AutoCloseable {
 
     private void tick() {
         JDA jda = connected.get();
-        if (jda == null || leveling.activeGuilds().isEmpty()) return;
+        if (sending || jda == null || leveling.activeGuilds().isEmpty()) return;
         try {
-            for (Job job : leveling.pendingJobs()) {
-                if (jda != connected.get() || Thread.currentThread().isInterrupted()) return;
-                dispatch(jda, job);
-            }
+            drain(jda, leveling.pendingJobs().iterator());
         } catch (RuntimeException failure) {
-            if (!Thread.currentThread().isInterrupted()) LOGGER.warn("Leveling outbox unavailable", failure);
+            logOutboxFailure(failure);
         }
     }
 
-    private void dispatch(JDA jda, Job job) {
-        var version = leveling.active(job.guildId());
-        if (version == null) {
-            leveling.finishJob(job, null);
+    private void drain(JDA jda, Iterator<Job> jobs) {
+        while (jobs.hasNext() && currentConnection(jda)) {
+            dispatch(jda, jobs.next(), jobs);
+            if (sending) return;
+        }
+    }
+
+    private void dispatch(JDA jda, Job job, Iterator<Job> remaining) {
+        if (!leveling.jobCurrent(job)) return;
+        SettingsVersion version = leveling.active(job.guildId());
+        boolean noticeJob = job.kind() == JobKind.NOTIFICATION;
+        var notice = version == null ? null : version.settings().notification();
+        long channelId = noticeJob && notice != null ? switch (notice.destination()) {
+            case CHANNEL -> notice.channelId();
+            case DIRECT -> 0;
+            case OFF, ORIGINAL -> job.channelId();
+        } : job.channelId();
+        if (version == null || (noticeJob && notice.destination() == LevelSettings.Destination.OFF)) {
+            skip(job, channelId, NoticeReason.DISABLED);
+            return;
+        }
+        if (noticeJob && !notice.matchesLevels(job.oldLevel(), job.level())) {
+            skip(job, channelId, NoticeReason.CONDITION);
             return;
         }
         try {
             Guild guild = jda.getGuildById(job.guildId());
             if (guild == null) {
-                retry(job);
+                fail(job, channelId, NoticeReason.GUILD_UNAVAILABLE);
                 return;
             }
+            var rank = leveling.rank(job.guildId(), job.userId());
+            if (!rank.profile().present()) {
+                skip(job, channelId, NoticeReason.MEMBER_MISSING);
+                return;
+            }
+            if (noticeJob && rank.profile().level() < job.level()) {
+                skip(job, channelId, NoticeReason.LEVEL_CHANGED);
+                return;
+            }
+
             Member member = guild.retrieveMemberById(job.userId()).useCache(false).timeout(5, TimeUnit.SECONDS).complete();
-            if (!leveling.jobCurrent(job)) return;
-            if (!member.getUser().isBot() && leveling.active(job.guildId()) == version && jda == connected.get()) {
-                if (job.kind() == JobKind.ROLES) {
-                    sync(guild, member, version.settings(), job);
-                } else {
-                    notify(guild, member, job, version.settings().notification());
-                }
-            } else if (!member.getUser().isBot()) {
-                retry(job);
+            if (member.getUser().isBot()) {
+                skip(job, channelId, NoticeReason.MEMBER_MISSING);
                 return;
             }
-            leveling.finishJob(job, null);
-        } catch (ErrorResponseException failure) {
-            if (failure.getErrorResponse() == ErrorResponse.UNKNOWN_MEMBER) {
-                leveling.membership(job.guildId(), job.userId(), false, clock.instant());
+            if (!currentConnection(jda) || leveling.active(job.guildId()) != version || !leveling.jobCurrent(job)) return;
+            if (noticeJob) {
+                // Load the latest ranking and XP after the member lookup and reward attempt.
+                notify(jda, guild, member, version, job, channelId, remaining);
+            } else if (sync(guild, member, version, job, rank.profile().level())) {
                 leveling.finishJob(job, null);
             } else {
-                retry(job);
+                leveling.finishJob(job, retryAt(job, NoticeReason.ROLE_UNAVAILABLE));
             }
         } catch (RuntimeException failure) {
-            if (!Thread.currentThread().isInterrupted()) retry(job);
+            if (!currentConnection(jda)) return;
+            NoticeReason reason = DiscordLevelNotification.failureReason(failure);
+            if (reason == NoticeReason.MEMBER_MISSING) {
+                skip(job, channelId, reason);
+                leveling.membership(job.guildId(), job.userId(), false, clock.instant());
+            } else {
+                fail(job, channelId, reason);
+            }
         }
     }
 
-    private void retry(Job job) {
-        if (job.attempts() >= 4) {
-            LOGGER.warn("Leveling delivery exhausted retries for guild {}, member {}, type {}", job.guildId(), job.userId(), job.kind());
-            leveling.finishJob(job, null);
+    private boolean currentConnection(JDA jda) {
+        return !scheduler.isShutdown() && jda == connected.get();
+    }
+
+    private void skip(Job job, long channelId, NoticeReason reason) {
+        if (job.kind() == JobKind.NOTIFICATION) {
+            leveling.finishNotice(job, null, channelId, NoticeStatus.SKIPPED, reason);
         } else {
-            Instant retryAt = clock.instant().plusSeconds(5L << job.attempts());
+            if (reason != NoticeReason.DISABLED) rewardLog(job, job.key(), 0, reason, false);
+            leveling.finishJob(job, null);
+        }
+    }
+
+    private void fail(Job job, long channelId, NoticeReason reason) {
+        Instant retryAt = retryAt(job, reason);
+        if (job.kind() == JobKind.NOTIFICATION) {
+            leveling.finishNotice(job, retryAt, channelId, retryAt == null ? NoticeStatus.FAILED : NoticeStatus.RETRY, reason);
+        } else {
+            rewardLog(job, job.key(), 0, reason, false);
             leveling.finishJob(job, retryAt);
         }
     }
 
-    private void sync(Guild guild, Member member, LevelSettings settings, Job job) {
+    private Instant retryAt(Job job, NoticeReason reason) {
+        if (job.attempts() + 1 >= MAX_ATTEMPTS) return null;
+        return switch (reason) {
+            case GUILD_UNAVAILABLE, CHANNEL_MISSING, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE ->
+                    clock.instant().plusSeconds(5L << job.attempts());
+            default -> null;
+        };
+    }
+
+    private boolean sync(Guild guild, Member member, SettingsVersion version, Job job, int level) {
         long guildId = guild.getIdLong();
         long userId = member.getIdLong();
-        var profile = leveling.rank(guildId, userId).profile();
-        if (!profile.present()) return;
-        List<Reward> eligible = leveling.rewards(guildId).stream().filter(reward -> reward.level() <= profile.level()).toList();
+        List<Reward> eligible = leveling.rewards(guildId).stream().filter(reward -> reward.level() <= level).toList();
         int highest = eligible.isEmpty() ? 0 : eligible.getLast().level();
-        Set<Long> desired = eligible.stream().filter(reward -> settings.rewardMode() == LevelSettings.RewardMode.STACK
+        Set<Long> desired = eligible.stream().filter(reward -> version.settings().rewardMode() == LevelSettings.RewardMode.STACK
                 || reward.level() == highest).map(Reward::roleId).collect(Collectors.toUnmodifiableSet());
         Set<Long> held = member.getRoles().stream().map(Role::getIdLong).collect(Collectors.toUnmodifiableSet());
         boolean added = true;
         for (long id : desired) {
-            if (!held.contains(id) && !changeRole(guild, member, id, true, job)) added = false;
+            if (!held.contains(id) && !changeRole(guild, member, version, id, true, job)) added = false;
         }
-        if (!added) throw new IllegalStateException("Level reward could not be added");
+        if (!added) return false;
+        boolean removed = true;
         for (long id : leveling.managedRoles(guildId, userId)) {
-            if (!held.contains(id)) {
-                if (!desired.contains(id)) leveling.completeRoleChange(guildId, userId, id, false);
-            } else if (!desired.contains(id)) {
-                if (!changeRole(guild, member, id, false, job)) throw new IllegalStateException("Level reward could not be removed");
+            if (!desired.contains(id)) {
+                if (!held.contains(id)) leveling.completeRoleChange(guildId, userId, id, false);
+                else if (!changeRole(guild, member, version, id, false, job)) removed = false;
             }
         }
+        return removed;
     }
 
-    private boolean changeRole(Guild guild, Member member, long roleId, boolean add, Job job) {
+    private boolean changeRole(Guild guild, Member member, SettingsVersion version, long roleId, boolean add, Job job) {
         long guildId = guild.getIdLong();
-        if (leveling.active(guildId) == null || connected.get() != guild.getJDA() || !leveling.jobCurrent(job)) return false;
+        if (leveling.active(guildId) != version || !currentConnection(guild.getJDA()) || !leveling.jobCurrent(job)) return false;
         if (guild.getRoleById(roleId) == null && !add) {
             leveling.completeRoleChange(guildId, member.getIdLong(), roleId, false);
             return true;
@@ -153,74 +197,77 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         Role role;
         try {
             role = roles.target(guild, null, Long.toString(roleId));
-        } catch (IllegalArgumentException blocked) {
+            if (!guild.getSelfMember().canInteract(member)) {
+                rewardLog(job, job.key(), roleId, NoticeReason.ROLE_UNAVAILABLE, false);
+                return false;
+            }
+        } catch (SelfRoleConfig.Rejected blocked) {
+            rewardLog(job, job.key(), roleId, NoticeReason.ROLE_UNAVAILABLE, false);
             return false;
         }
-        if (!guild.getSelfMember().canInteract(member)) return false;
-        var change = add ? guild.addRoleToMember(member, role) : guild.removeRoleFromMember(member, role);
-        change.reason("NoRule leveling reward").timeout(5, TimeUnit.SECONDS).complete();
-        leveling.completeRoleChange(guildId, member.getIdLong(), roleId, add);
-        return true;
-    }
-
-    private void notify(Guild guild, Member member, Job job, LevelSettings.Notification notice) {
-        if (notice.destination() == LevelSettings.Destination.OFF || leveling.active(guild.getIdLong()) == null) return;
-        Set<Long> managed = leveling.managedRoles(job.guildId(), job.userId());
-        Map<Long, Role> held = member.getRoles().stream().collect(Collectors.toMap(Role::getIdLong, role -> role));
-        String rewards = leveling.rewards(job.guildId()).stream()
-                .filter(reward -> reward.level() > job.oldLevel() && reward.level() <= job.level())
-                .map(Reward::roleId).filter(managed::contains).filter(held::containsKey)
-                .map(id -> MarkdownSanitizer.escape(held.get(id).getName())).collect(Collectors.joining(", "));
-        if (notice.when() == LevelSettings.NoticeWhen.REWARD && rewards.isEmpty()) return;
-        if (notice.when() == LevelSettings.NoticeWhen.MILESTONE && job.level() / notice.milestone() == job.oldLevel() / notice.milestone()) return;
-
-        var current = leveling.rank(job.guildId(), job.userId());
-        if (!current.profile().present() || current.profile().level() < job.level()) return;
-        long rank = current.rank();
-        String lang = language.apply(job.guildId());
-        String user = MarkdownSanitizer.escape(member.getEffectiveName());
-        String template = notice.template().isBlank() ? i18n.get().t(lang, "leveling.notification") : notice.template();
-        if (template.equals("leveling.notification")) template = "{user} reached level {level}.";
-        Map<String, String> values = Map.of("user", notice.mention() ? member.getAsMention() : user,
-                "username", MarkdownSanitizer.escape(member.getUser().getName()), "old_level", Integer.toString(job.oldLevel()),
-                "level", Integer.toString(job.level()), "xp", Long.toString(job.xp()), "rank", Long.toString(rank),
-                "server", MarkdownSanitizer.escape(guild.getName()), "role", rewards.isEmpty() ? "—" : rewards);
-        String body = PLACEHOLDER.matcher(template).replaceAll(match -> Matcher.quoteReplacement(values.getOrDefault(match.group(1), match.group())));
-        if (body.isBlank()) return;
-        MessageChannel channel;
-        if (notice.destination() == LevelSettings.Destination.DIRECT) {
-            channel = member.getUser().openPrivateChannel().timeout(5, TimeUnit.SECONDS).complete();
-        } else {
-            long target = notice.destination() == LevelSettings.Destination.CHANNEL ? notice.channelId() : job.channelId();
-            var found = guild.getGuildChannelById(target);
-            if (found == null) found = guild.getThreadChannelById(target);
-            if (!(found instanceof GuildMessageChannel guildChannel) || !guildChannel.canTalk()) return;
-            channel = guildChannel;
-        }
-        var message = new MessageCreateBuilder().setAllowedMentions(List.of());
-        if (notice.mention()) message.mentionUsers(member.getId());
-        if (notice.embed()) {
-            String title = i18n.get().t(lang, "leveling.level_up");
-            var embed = new EmbedBuilder().setTitle(title.equals("leveling.level_up") ? "Level up" : title)
-                    .setDescription(truncate(body, 4_000)).setColor(notice.color());
-            if (!notice.image().isEmpty()) embed.setImage(notice.image());
-            message.setEmbeds(embed.build());
-            if (notice.mention() && body.contains(member.getAsMention())) {
-                message.setContent(member.getAsMention());
+        try {
+            var change = add ? guild.addRoleToMember(member, role) : guild.removeRoleFromMember(member, role);
+            change.reason("NoRule leveling reward").timeout(5, TimeUnit.SECONDS).complete();
+            if (add) {
+                String eventId = leveling.recordRewardGrant(job, roleId);
+                rewardLog(job, eventId == null ? job.key() : eventId, roleId, NoticeReason.LEVEL_UP, true);
+            } else {
+                leveling.completeRoleChange(guildId, member.getIdLong(), roleId, false);
             }
-        } else {
-            message.setContent(truncate(body, 2_000));
-        }
-        if (leveling.jobCurrent(job) && connected.get() == guild.getJDA()) {
-            String nonce = UUID.nameUUIDFromBytes((job.guildId() + ":" + job.key()).getBytes(StandardCharsets.UTF_8))
-                    .toString().replace("-", "").substring(0, 24);
-            channel.sendMessage(message.build()).setNonce(nonce).timeout(5, TimeUnit.SECONDS).complete();
+            return true;
+        } catch (RuntimeException failure) {
+            if (currentConnection(guild.getJDA())) {
+                rewardLog(job, job.key(), roleId, DiscordLevelNotification.failureReason(failure), false);
+            }
+            return false;
         }
     }
 
-    private static String truncate(String value, int limit) {
-        if (value.length() <= limit) return value;
-        return value.substring(0, Character.isHighSurrogate(value.charAt(limit - 1)) ? limit - 1 : limit);
+    private void notify(JDA jda, Guild guild, Member member, SettingsVersion version, Job job, long channelId,
+                        Iterator<Job> remaining) {
+        var notice = version.settings().notification();
+        String rewards = leveling.notificationRewards(job).stream().sorted().map(guild::getRoleById).filter(Objects::nonNull)
+                .map(role -> MarkdownSanitizer.escape(role.getName())).collect(Collectors.joining(", "));
+        if (notice.when() == LevelSettings.NoticeWhen.REWARD && rewards.isEmpty()) {
+            skip(job, channelId, NoticeReason.NO_REWARD);
+            return;
+        }
+        var rank = leveling.rank(job.guildId(), job.userId());
+        if (!rank.profile().present() || rank.profile().level() < job.level()) {
+            skip(job, channelId, rank.profile().present() ? NoticeReason.LEVEL_CHANGED : NoticeReason.MEMBER_MISSING);
+            return;
+        }
+        var message = DiscordLevelNotification.render(notice, member, job.oldLevel(), job.level(), rank.profile().totalXp(),
+                rank.rank(), version.settings().formula(), rewards, i18n.get(), language.apply(job.guildId()), false);
+        if (!leveling.jobCurrent(job) || leveling.active(job.guildId()) != version || !currentConnection(jda)) return;
+        var future = DiscordLevelNotification.send(guild, member, notice, channelId, message,
+                job.guildId() + ":" + job.key(), () -> currentConnection(jda) && leveling.active(job.guildId()) == version);
+        sending = true;
+        future.whenCompleteAsync((sent, failure) -> {
+            sending = false;
+            try {
+                if (failure == null) {
+                    DiscordLevelNotification.deleteLater(sent, notice, job.key());
+                    leveling.finishNotice(job, null, sent.getChannel().getIdLong(), NoticeStatus.SENT, NoticeReason.SENT);
+                } else if (currentConnection(jda) && leveling.active(job.guildId()) == version) {
+                    fail(job, channelId, DiscordLevelNotification.failureReason(failure));
+                }
+                drain(jda, remaining);
+            } catch (RuntimeException unavailable) {
+                logOutboxFailure(unavailable);
+            }
+        }, scheduler);
+    }
+
+    private static void rewardLog(Job job, String eventId, long roleId, NoticeReason reason, boolean granted) {
+        var log = granted ? LOGGER.atInfo() : LOGGER.atWarn();
+        log.log("LEVEL_REWARD_{} guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} roleId={} reason={}",
+                granted ? "GRANTED" : "FAILED", job.guildId(), job.userId(), job.channelId(), job.oldLevel(), job.level(),
+                eventId, roleId, reason);
+    }
+
+    private void logOutboxFailure(RuntimeException failure) {
+        if (!scheduler.isShutdown()) LOGGER.warn("Leveling outbox unavailable", failure);
     }
 
     @Override

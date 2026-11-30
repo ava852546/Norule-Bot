@@ -1,6 +1,7 @@
 package com.norule.musicbot.web.service;
 
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
+import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelNotification;
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
@@ -35,8 +36,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 final class GuildLevelingWebService {
     private static final Logger LOGGER = LoggerFactory.getLogger(GuildLevelingWebService.class);
@@ -59,7 +63,9 @@ final class GuildLevelingWebService {
             return;
         }
         String method = exchange.getRequestMethod();
-        boolean write = !"GET".equals(method);
+        boolean noticePreview = "POST".equals(method) && segments.length == 4
+                && "notifications".equals(segments[2]) && "preview".equals(segments[3]);
+        boolean write = !"GET".equals(method) && !noticePreview;
         long now = System.currentTimeMillis();
         var rate = limits.tryConsume((write ? "write:" : "read:") + actor.getId(), write ? 30 : 90, 60_000, now);
         if (!rate.allowed()) {
@@ -106,6 +112,7 @@ final class GuildLevelingWebService {
                     methodNotAllowed(exchange, "GET, PATCH, POST");
                 }
             }
+            case "notifications" -> notifications(exchange, guild, actor, method, detail, service);
             case "leaderboard" -> {
                 if (!"GET".equals(method) || !detail.isEmpty()) {
                     methodNotAllowed(exchange, "GET");
@@ -189,6 +196,79 @@ final class GuildLevelingWebService {
         }
     }
 
+    private void notifications(HttpExchange exchange, Guild guild, Member actor, String method, String detail,
+                               LevelingService service) throws IOException {
+        long guildId = guild.getIdLong();
+        if ("GET".equals(method) && detail.isEmpty()) {
+            DataArray entries = DataArray.empty();
+            service.recentNotices(guildId).forEach(result -> entries.add(DataObject.empty()
+                    .put("eventId", result.eventId()).put("userId", Long.toString(result.userId()))
+                    .put("channelId", Long.toString(result.channelId())).put("oldLevel", result.oldLevel())
+                    .put("newLevel", result.newLevel()).put("at", result.at().toString()).put("status", result.status().name())
+                    .put("reason", result.reason().name())));
+            DataArray channels = DataArray.empty();
+            Stream.concat(guild.getChannels().stream(), guild.getThreadChannels().stream())
+                    .filter(channel -> channel instanceof GuildMessageChannel)
+                    .filter(channel -> GuildActivityWebService.canView(actor, channel))
+                    .forEach(channel -> channels.add(DataObject.empty().put("id", channel.getId())
+                            .put("name", channel.getName())));
+            json(exchange, DataObject.empty().put("entries", entries).put("channels", channels)
+                    .put("defaults", notificationJson(LevelSettings.Notification.DEFAULT)));
+            return;
+        }
+        if (!"POST".equals(method) || (!"preview".equals(detail) && !"test".equals(detail))) {
+            methodNotAllowed(exchange, "GET, POST");
+            return;
+        }
+        DataObject body = body(exchange, MAX_BODY);
+        var current = service.settings(guildId).settings();
+        boolean preview = "preview".equals(detail);
+        // Allow a preview while the administrator is still choosing the destination.
+        var notice = notice(body.getObject("notification"), current.notification(), preview);
+        var formula = formula(object(body, "formula"), current.formula());
+        var message = DiscordLevelNotification.sample(notice, actor, formula, owner.i18n(), owner.settingsService().getLanguage(guildId));
+        if (preview) {
+            json(exchange, message.toData());
+            return;
+        }
+        long original = Long.parseLong(body.getString("originalChannelId", "0"));
+        long channelId = switch (notice.destination()) {
+            case CHANNEL -> notice.channelId();
+            case ORIGINAL -> original;
+            case DIRECT, OFF -> 0;
+        };
+        var rate = limits.tryConsume("test:" + guildId + ":" + actor.getId(), 3, 60_000, System.currentTimeMillis());
+        if (!rate.allowed()) {
+            rateLimited(exchange, rate.retryAfterSeconds());
+            return;
+        }
+        String eventId = "test:" + UUID.randomUUID();
+        try {
+            if (notice.destination() == LevelSettings.Destination.OFF) {
+                throw new DiscordLevelNotification.DeliveryFailure(LevelRepository.NoticeReason.DISABLED);
+            }
+            if (notice.destination() != LevelSettings.Destination.DIRECT
+                    && !DiscordLevelNotification.guildChannel(guild, channelId).canTalk(actor)) {
+                throw new DiscordLevelNotification.DeliveryFailure(LevelRepository.NoticeReason.DISCORD_PERMISSION);
+            }
+            var sent = DiscordLevelNotification.send(guild, actor, notice, channelId, message, eventId,
+                            () -> owner.hasControlPermission(actor))
+                    .get(12, TimeUnit.SECONDS);
+            DiscordLevelNotification.deleteLater(sent, notice, eventId);
+            LOGGER.info("LEVEL_NOTIFICATION_SENT guildId={} userId={} channelId={} eventId={} reason=TEST",
+                    guildId, actor.getId(), sent.getChannel().getIdLong(), eventId);
+            json(exchange, DataObject.empty().put("sent", true));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Leveling test interrupted", interrupted);
+        } catch (RuntimeException | ExecutionException | TimeoutException failure) {
+            var reason = DiscordLevelNotification.failureReason(failure);
+            LOGGER.warn("LEVEL_NOTIFICATION_FAILED guildId={} userId={} channelId={} eventId={} reason={} test=true",
+                    guildId, actor.getId(), channelId, eventId, reason);
+            json(exchange, DataObject.empty().put("sent", false).put("reason", reason.name()));
+        }
+    }
+
     private void previewFormula(HttpExchange exchange, long guild, long actor, LevelingService service) throws IOException {
         DataObject body = body(exchange, MAX_BODY);
         var version = service.settings(guild);
@@ -221,10 +301,14 @@ final class GuildLevelingWebService {
                 v.getInt("dailyCap", voice.dailyCap()), v.getBoolean("allowSelfMute", voice.allowSelfMute()),
                 v.getBoolean("allowSelfDeafen", voice.allowSelfDeafen()), v.getBoolean("allowServerDeafen", voice.allowServerDeafen()),
                 v.getBoolean("allowStage", voice.allowStage()), v.getBoolean("allowPrivateRooms", voice.allowPrivateRooms()));
-        LevelSettings.Notification notice = notice(object(body, "notification"), current.notification());
-        if (notice.destination() == LevelSettings.Destination.CHANNEL && !notice.equals(current.notification())
-                && (!(guild.getGuildChannelById(notice.channelId()) instanceof GuildMessageChannel target) || !target.canTalk())) {
-            throw new IllegalArgumentException("Notification channel unavailable");
+        LevelSettings.Notification notice = notice(object(body, "notification"), current.notification(), false);
+        if (notice.destination() == LevelSettings.Destination.CHANNEL
+                && (notice.destination() != current.notification().destination() || notice.channelId() != current.notification().channelId())) {
+            try {
+                DiscordLevelNotification.guildChannel(guild, notice.channelId());
+            } catch (DiscordLevelNotification.DeliveryFailure invalid) {
+                throw new IllegalArgumentException("Notification channel unavailable", invalid);
+            }
         }
         var mode = LevelSettings.RewardMode.valueOf(body.getString("rewardMode", current.rewardMode().name()));
         if (mode != current.rewardMode() && !actor.hasPermission(Permission.MANAGE_ROLES)) {
@@ -401,7 +485,6 @@ final class GuildLevelingWebService {
         var f = value.formula();
         var t = value.text();
         var v = value.voice();
-        var n = value.notification();
         return DataObject.empty().put("enabled", value.enabled()).put("revision", version.revision()).put("zone", value.zone().getId())
                 .put("formula", DataObject.empty().put("quadratic", f.quadratic()).put("linear", f.linear()).put("base", f.base()).put("maximumLevel", f.maximumLevel()))
                 .put("text", DataObject.empty().put("minimumXp", t.minimumXp()).put("maximumXp", t.maximumXp())
@@ -412,9 +495,18 @@ final class GuildLevelingWebService {
                         .put("allowServerDeafen", v.allowServerDeafen()).put("allowStage", v.allowStage()).put("allowPrivateRooms", v.allowPrivateRooms()))
                 .put("excludedChannels", idList(value.excludedChannels())).put("excludedRoles", idList(value.excludedRoles()))
                 .put("rewardMode", value.rewardMode().name()).put("options", optionsJson(value.options()))
-                .put("notification", DataObject.empty().put("destination", n.destination().name()).put("channelId", Long.toString(n.channelId()))
-                        .put("embed", n.embed()).put("when", n.when().name()).put("milestone", n.milestone()).put("color", n.color())
-                        .put("image", n.image()).put("mention", n.mention()).put("template", n.template()));
+                .put("notification", notificationJson(value.notification()));
+    }
+
+    private static DataObject notificationJson(LevelSettings.Notification n) {
+        DataArray levels = DataArray.empty();
+        n.specificLevels().stream().sorted().forEach(levels::add);
+        return DataObject.empty().put("destination", n.destination().name()).put("channelId", Long.toString(n.channelId()))
+                .put("embed", n.embed()).put("when", n.when().name()).put("milestone", n.milestone()).put("color", n.color())
+                .put("image", n.image()).put("mention", n.mention()).put("template", n.template()).put("title", n.title())
+                .put("showAvatar", n.showAvatar()).put("showXp", n.showXp()).put("showRank", n.showRank())
+                .put("showProgress", n.showProgress()).put("showRewards", n.showRewards()).put("deleteAfterSeconds", n.deleteAfterSeconds())
+                .put("specificLevels", levels);
     }
 
     private static LevelOptions options(DataObject data, LevelOptions current) {
@@ -460,12 +552,28 @@ final class GuildLevelingWebService {
                 data.getInt("base", current.base()), data.getInt("maximumLevel", current.maximumLevel()));
     }
 
-    private static LevelSettings.Notification notice(DataObject data, LevelSettings.Notification current) {
-        return new LevelSettings.Notification(LevelSettings.Destination.valueOf(data.getString("destination", current.destination().name())),
+    private static LevelSettings.Notification notice(DataObject data, LevelSettings.Notification current, boolean preview) {
+        Set<Integer> levels = current.specificLevels();
+        if (data.hasKey("specificLevels")) {
+            DataArray list = data.getArray("specificLevels");
+            if (list.length() > 1_000) throw new IllegalArgumentException("Too many notification levels");
+            levels = new HashSet<>();
+            for (int index = 0; index < list.length(); index++) levels.add(list.getInt(index));
+        }
+        var destination = LevelSettings.Destination.valueOf(data.getString("destination", current.destination().name()));
+        var when = LevelSettings.NoticeWhen.valueOf(data.getString("when", current.when().name()));
+        if (preview) {
+            destination = LevelSettings.Destination.ORIGINAL;
+            when = LevelSettings.NoticeWhen.EVERY_LEVEL;
+        }
+        return new LevelSettings.Notification(destination,
                 Long.parseLong(data.getString("channelId", Long.toString(current.channelId()))), data.getBoolean("embed", current.embed()),
-                LevelSettings.NoticeWhen.valueOf(data.getString("when", current.when().name())), data.getInt("milestone", current.milestone()),
+                when, data.getInt("milestone", current.milestone()),
                 data.getInt("color", current.color()), data.getString("image", current.image()), data.getBoolean("mention", current.mention()),
-                data.getString("template", current.template()));
+                data.getString("template", current.template()), data.getString("title", current.title()),
+                data.getBoolean("showAvatar", current.showAvatar()), data.getBoolean("showXp", current.showXp()),
+                data.getBoolean("showRank", current.showRank()), data.getBoolean("showProgress", current.showProgress()),
+                data.getBoolean("showRewards", current.showRewards()), data.getInt("deleteAfterSeconds", current.deleteAfterSeconds()), levels);
     }
 
     private Member requireMember(Guild guild, long id) {

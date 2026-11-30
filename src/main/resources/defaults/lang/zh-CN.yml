@@ -931,7 +931,13 @@ self_role:
   clear: "清除此面板的身份组"
 
 leveling:
-  notification: "恭喜 {user}！你已升到 **Lv. {level}**。"
+  notification: "恭喜 {user}！**Lv. {old_level} → Lv. {level}**。"
+  notification_xp: "累计 XP"
+  notification_rank: "服务器排名"
+  notification_progress: "下一级进度"
+  notification_reward: "身份组奖励"
+  notification_sample_role: "示例身份组"
+  notification_test: "升级测试通知"
   level_up: "等级提升"
   enabled: "等级系统已启用。"
   disabled: "等级系统已停用。"

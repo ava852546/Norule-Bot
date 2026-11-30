@@ -6,6 +6,8 @@ import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelRepository.Adjustment;
 import com.norule.musicbot.domain.leveling.LevelRepository.Award;
+import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
+import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelRepository.Ranking;
 import com.norule.musicbot.domain.leveling.LevelRepository.Source;
 import com.norule.musicbot.domain.leveling.LevelSettings;
@@ -207,14 +209,109 @@ class LevelingServiceTest {
         assertEquals(settings, restarted.settings(GUILD).settings());
         var jobs = restarted.pendingJobs(NOW, 10);
         assertEquals(List.of(LevelRepository.JobKind.ROLES), jobs.stream().map(LevelRepository.Job::kind).toList());
-        restarted.roleGrant(GUILD, 1, 8, true);
+        String eventId = restarted.recordRewardGrant(jobs.getFirst(), 8);
+        assertEquals("notice:with-outbox", eventId);
         assertEquals(Set.of(8L), restarted.managedRoles(GUILD, 1));
-        restarted.finishJob(jobs.getFirst(), NOW.plusSeconds(5));
-        assertEquals(1, restarted.pendingJobs(NOW.plusSeconds(5), 10).stream()
-                .filter(job -> job.kind() == LevelRepository.JobKind.ROLES).findFirst().orElseThrow().attempts());
-        restarted.finishJob(jobs.getFirst(), null);
-        assertEquals(LevelRepository.JobKind.NOTIFICATION, restarted.pendingJobs(NOW, 10).getFirst().kind());
+        restarted.finishJob(jobs.getFirst(), NOW.plusSeconds(5), null);
+        var notification = restarted.pendingJobs(NOW, 10).getFirst();
+        assertEquals(LevelRepository.JobKind.NOTIFICATION, notification.kind());
+        assertEquals(Set.of(8L), restarted.notificationRewards(notification));
+        var retry = restarted.pendingJobs(NOW.plusSeconds(5), 10).stream()
+                .filter(job -> job.kind() == LevelRepository.JobKind.ROLES).findFirst().orElseThrow();
+        assertEquals(1, retry.attempts());
+        assertFalse(restarted.finishJob(jobs.getFirst(), null, null));
+        assertTrue(restarted.finishJob(retry, null, null));
         assertEquals(150, restarted.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
+    void defaultTextNotificationQueuesOnlyOnCrossingAndKeepsXpAfterDeliveryFailure() {
+        var d = LevelSettings.DEFAULT;
+        assertFalse(d.enabled());
+        assertEquals(LevelSettings.Destination.ORIGINAL, d.notification().destination());
+        var settings = new LevelSettings(true, d.zone(), d.formula(), new LevelSettings.Text(23, 23, 1, 3, 3_000, 0, false),
+                d.voice(), d.excludedChannels(), d.excludedRoles(), d.rewardMode(), d.notification(), d.options());
+        try (var service = new LevelingService(repository, CLOCK)) {
+            service.text(GUILD, 1, 7, 0, Set.of(), 99, NOW, "disabled");
+            service.saveSettings(GUILD, ADMIN, 0, settings);
+            service.adjust(GUILD, ADMIN, 1, Adjustment.SET, 59, "seed");
+            service.text(GUILD, 1, 7, 0, Set.of(), 100, NOW, "below threshold");
+        }
+        assertEquals(82, repository.rank(GUILD, 1).profile().totalXp());
+        assertTrue(repository.recentNotices(GUILD).isEmpty());
+        try (var service = new LevelingService(repository, CLOCK)) {
+            service.text(GUILD, 1, 7, 0, Set.of(), 101, NOW.plusSeconds(2), "crosses level one");
+            service.text(GUILD, 1, 7, 0, Set.of(), 101, NOW.plusSeconds(4), "duplicate event");
+        }
+        var notice = repository.pendingJobs(NOW.plusSeconds(2), 10).getFirst();
+        assertEquals(1, repository.recentNotices(GUILD).size());
+        assertEquals("notice:text:101", notice.key());
+        assertEquals(7, notice.channelId());
+        assertEquals(0, notice.oldLevel());
+        assertEquals(1, notice.level());
+        assertEquals(105, notice.xp());
+        assertTrue(repository.notificationRewards(notice).isEmpty());
+        var result = new LevelRepository.NoticeResult(GUILD, notice.key(), 1, 7, 0, 1, NOW.plusSeconds(5),
+                NoticeStatus.FAILED, NoticeReason.MISSING_EMBED_PERMISSION);
+        assertTrue(repository.finishJob(notice, null, result));
+        assertFalse(repository.finishJob(notice, null, result));
+        assertTrue(new LevelingSqliteRepository(database).pendingJobs(NOW.plusSeconds(60), 10).isEmpty());
+        assertEquals(List.of(result), repository.recentNotices(GUILD));
+        assertEquals(105, repository.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
+    void voiceLevelUpCombinesCrossedLevelsAndUsesVoiceSourceChannel() {
+        var d = LevelSettings.DEFAULT;
+        var voiceRules = new LevelSettings.Voice(420, 2, 3_000, true, false, false, false, true);
+        var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                LevelSettings.NoticeWhen.SPECIFIC, 1, 0x123456, "", false, "", "", false, false,
+                false, false, true, 0, Set.of(1, 2));
+        var settings = new LevelSettings(true, d.zone(), d.formula(), d.text(), voiceRules,
+                d.excludedChannels(), d.excludedRoles(), d.rewardMode(), notice, d.options());
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var version = service.saveSettings(GUILD, ADMIN, 0, settings);
+            service.adjust(GUILD, ADMIN, 1, Adjustment.SET, 82, "seed");
+            var voice = new VoiceXpService(service);
+            Map<Long, Set<Long>> participants = Map.of(1L, Set.of(), 2L, Set.of());
+            voice.observe(GUILD, 12, version, participants, NOW);
+            voice.observe(GUILD, 12, version, participants, NOW.plusSeconds(60));
+            voice.observe(GUILD, 12, version, participants, NOW.plusSeconds(60));
+        }
+        var notices = repository.pendingJobs(NOW.plusSeconds(60), 10).stream().filter(job -> job.userId() == 1).toList();
+        assertEquals(1, notices.size());
+        var noticeJob = notices.getFirst();
+        assertEquals(12, noticeJob.channelId());
+        assertEquals(0, noticeJob.oldLevel());
+        assertEquals(3, noticeJob.level());
+        assertEquals(502, noticeJob.xp());
+        assertEquals(settings, repository.settings(GUILD).settings());
+    }
+
+    @Test
+    void legacyMigrationPreservesStoredOffAndUsesNewDefaultWhenNoDeliverySettingsExist() throws Exception {
+        repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
+        repository.saveSettings(GUILD + 1, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE level_delivery_settings RENAME TO delivery_with_new_columns");
+            statement.execute("""
+                    CREATE TABLE level_delivery_settings AS SELECT guild_id, reward_mode, destination, channel_id, embed,
+                        notice_when, milestone, color, image, mention, template FROM delivery_with_new_columns
+                    """);
+            statement.execute("CREATE UNIQUE INDEX legacy_delivery_guild ON level_delivery_settings(guild_id)");
+            statement.execute("UPDATE level_delivery_settings SET destination = 'OFF', template = '{user} {level}' WHERE guild_id = 42");
+            statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
+        }
+        var migrated = new LevelingSqliteRepository(database);
+        var off = migrated.settings(GUILD).settings().notification();
+        assertEquals(LevelSettings.Destination.OFF, off.destination());
+        assertEquals("{user} {level}", off.template());
+        assertEquals(LevelSettings.Destination.ORIGINAL, migrated.settings(GUILD + 1).settings().notification().destination());
+        migrated.award(List.of(award(2, "legacy-off", 1)));
+        assertEquals(150, migrated.rank(GUILD, 2).profile().totalXp());
+        assertTrue(migrated.pendingJobs(NOW, 10).isEmpty());
+        assertEquals(NoticeReason.DISABLED, migrated.recentNotices(GUILD).getFirst().reason());
+        assertEquals(off, new LevelingSqliteRepository(database).settings(GUILD).settings().notification());
     }
 
     @Test
