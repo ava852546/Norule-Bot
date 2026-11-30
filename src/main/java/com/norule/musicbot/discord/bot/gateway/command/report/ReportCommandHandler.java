@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
- * Handles {@code /report} (and {@code /回報}): lets any member send a bug report or feedback to the
+ * Handles {@code /report}: lets any member send a bug report or feedback to the
  * developer channel configured via {@code developers.developerChannelId}.
  *
  * <p>The handler intentionally does not depend on {@code MusicCommandService}; it receives an

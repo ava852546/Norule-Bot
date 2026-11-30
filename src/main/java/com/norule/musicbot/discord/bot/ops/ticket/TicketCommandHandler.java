@@ -9,7 +9,7 @@ public final class TicketCommandHandler {
         this.ticketService = ticketService;
     }
 
-    public void handle(SlashCommandInteractionEvent event) {
-        ticketService.onSlashCommandInteraction(event);
+    public void handle(SlashCommandInteractionEvent event, String commandName, String lang) {
+        ticketService.onSlashCommandInteraction(event, commandName, lang);
     }
 }

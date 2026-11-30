@@ -37,7 +37,7 @@ public final class SlashOps {
             return;
         }
         String lang = owner.lang(event.getGuild().getIdLong());
-        String commandName = routeMapper.canonicalSlashName(event.getName());
+        String commandName = event.getName();
         if (routeMapper.isKnownSlashCommand(commandName) && !"playlist".equals(commandName)) {
             owner.logCommandUsage(event.getGuild(), event.getMember(), "/" + routeMapper.buildSlashRoute(event), event.getChannel().getIdLong());
         }

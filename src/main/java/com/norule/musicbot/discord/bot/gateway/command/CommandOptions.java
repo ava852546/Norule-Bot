@@ -5,6 +5,7 @@ public final class CommandOptions {
     }
 
     public static final String CHANNEL = "channel";
+    public static final String USER = "user";
     public static final String VALUE = "value";
     public static final String RESET = "reset";
     public static final String ACTION = "action";

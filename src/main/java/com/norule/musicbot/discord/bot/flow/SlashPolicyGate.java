@@ -21,7 +21,7 @@ public final class SlashPolicyGate implements FlowStep<SlashCommandInteractionEv
     public boolean apply(SlashCommandInteractionEvent event, FlowContext context) {
         String lang = context.get("lang", String.class);
         Intent intent = context.get("intent", Intent.class);
-        String commandName = intent == null ? routeMapper.canonicalSlashName(event.getName()) : intent.key();
+        String commandName = intent == null ? event.getName() : intent.key();
 
         if (!owner.isBotReadyForSlashCommands()) {
             event.reply(owner.i18nService().t(lang, "general.bot_starting_up"))

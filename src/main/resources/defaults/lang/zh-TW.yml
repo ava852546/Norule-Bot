@@ -202,13 +202,13 @@ music:
   playlist_name_conflict: "歌單 `{name}` 已存在，由 `{owner}` 建立。請更改名稱。"
   playlist_delete_not_owner: "歌單 `{name}` 由 `{owner}` 建立，只有建立者可以刪除或覆蓋。"
   playlist_track_remove_confirm_title: "刪除歌單歌曲"
-  playlist_track_remove_confirm_desc: "確定要從歌單 `{name}` 刪除第 {index} 首歌嗎？\n`{title}`\n\n提示：請先使用 `/歌單 查看 name:{name}` 確認編號。"
+  playlist_track_remove_confirm_desc: "確定要從歌單 `{name}` 刪除第 {index} 首歌嗎？\n`{title}`\n\n提示：請先使用 `/playlist view name:{name}` 確認編號。"
   playlist_track_remove_success: "已從歌單 `{name}` 刪除第 {index} 首：`{title}`（剩餘 `{count}` 首）。"
   playlist_track_remove_cancelled: "已取消刪除歌單歌曲。"
   playlist_track_remove_expired: "此操作已過期，請重新執行指令。"
   playlist_track_remove_not_owner: "歌單 `{name}` 由 `{owner}` 建立，只有建立者可以編輯歌單內容。"
   playlist_track_remove_invalid_index: "歌曲編號 `{index}` 無效，此歌單共有 `{count}` 首。"
-  playlist_track_remove_hint: "請先使用 `/歌單 查看 name:{name}` 查看歌曲編號，再重新嘗試刪除。"
+  playlist_track_remove_hint: "請先使用 `/playlist view name:{name}` 查看歌曲編號，再重新嘗試刪除。"
   playlist_title: "已儲存歌單"
   playlist_desc: "這個伺服器已儲存的歌單。"
   playlist_field: "歌單列表"
@@ -245,70 +245,59 @@ help:
   category_general: "一般"
   content_music: |
     主要播放
-    `/join`、`/play query:<keyword or URL>`、`/music-panel`
-    `/加入`、`/播放 query:<關鍵字或URL>`、`/音樂面板`
+    `/join`、`/play query:<關鍵字或網址>`、`/music-panel`
 
     播放控制
     `/skip`、`/stop`、`/leave`、`/repeat mode:<off|single|all>`
-    `/跳過`、`/停止`、`/離開`、`/循環`
 
     音量與資訊
     `/volume value:<1-100>`、`/history`、`/music stats`
-    `/音量 value:<1-100>`、`/播放歷史`、`/音樂 統計`
 
     歌單
     `/playlist save|load|add|delete|list|view|remove-track|export|import`
-    `/歌單 儲存|載入|新增歌曲|刪除|列表|查看|刪除歌曲|匯出|匯入`
 
     功能介紹
     音樂面板支援播放控制、音量調整、循環模式、自動推薦、封面顯示、播放歷史與音樂統計。
   content_settings: |
     伺服器設定
-    `/settings` 或 `/設定` 會開啟互動式設定選單。
+    `/settings` 會開啟互動式設定選單。
     可從選單管理資訊、重載、重設、模板、模組、日誌、音樂、兩種接龍遊戲與語言。
 
     歡迎訊息
     `/welcome`
     `/welcome action:enable|status`
-    `/welcome channel:<text-channel>`
-    `/歡迎訊息`
-    `/歡迎訊息 action:啟用|狀態`
-    `/歡迎訊息 頻道:<文字頻道>`
+    `/welcome channel:<文字頻道>`
 
     功能介紹
     可管理模組開關、通知模板、日誌頻道、音樂設定、數字接龍、語言與歡迎訊息內容。
   content_moderation: |
     訊息清理
     `/delete-messages type:<channel|user> [channel] [user] [time] [amount]`
-    `/刪除訊息 type:<channel|user> [頻道] [user] [time] [amount]`
 
     警告系統
     `/warnings action:add|remove|view|clear`
-    `/警告 action:增加|減少|查看|清除`
 
     防洗頻
     `/anti-duplicate action:enable|status`
-    `/防洗頻 action:啟用|狀態`
 
     功能介紹
     可快速清理訊息、管理警告紀錄，並檢查或啟用重複訊息偵測。
   content_private_room: |
     觸發設定
-    開啟 `/settings` 或 `/設定`，再從音樂設定選擇私人包廂觸發語音頻道。
+    開啟 `/settings`，再從音樂設定選擇私人包廂觸發語音頻道。
 
     包廂控制
     `/private-room-settings`
-    `/包廂設定`
 
     可用操作
     上鎖、解鎖、設定人數上限、重新命名、轉讓房主。
   content_game: |
     狀態指令
-    `/number-chain`、`/數字接龍`
-    `/wordchain`、`/英文接龍`
+    `/number-chain`
+    `/wordchain`
 
     遊戲設定
-    開啟 `/settings` 或 `/設定`，再選擇數字接龍或英文接龍。
+    開啟 `/settings`，再選擇數字接龍或英文接龍。
 
     可用操作
     - 設定文字頻道
@@ -321,16 +310,17 @@ help:
     - 輸入錯誤會將進度重設回 1
   content_ticket: |
     客服單管理
-    `/ticket` 或 `/客服單` 會開啟互動式客服單選單。
+    `/ticket menu` 會開啟互動式客服單選單。
+    使用 `/ticket add user:<成員>` 將成員加入目前的客服單，或用 `/close` 關閉客服單。
 
     功能介紹
     可發送客服單面板、關閉客服單、設定每位使用者上限、管理黑名單，並支援互動選單與輸入視窗。
   content_general: |
-    - `/help`、`/說明`：說明；`/ping`、`/延遲`：延遲
+    - `/help`：說明；`/ping`：延遲
     - `/user-info`、`/role-info`、`/server-info`：Discord 資訊
     - `/stats`、`/top`：活動統計與排行榜
     - `/url`、`/mcstatus`、`/report`：短網址、Minecraft 狀態與回報
-    - 開啟 `/settings` 或 `/設定` 切換語言及管理伺服器設定
+    - 開啟 `/settings` 切換語言及管理伺服器設定
   tip_title: "快速提示"
   tip_body: "可使用下拉選單或下方按鈕，在一般、音樂、設定、管理、私人包廂、遊戲、客服單之間快速切換。"
 
@@ -754,7 +744,18 @@ word_chain:
   rules_summary: "成員必須送出以上一個單字結尾字母開頭的有效英文單字；重複使用過的單字不允許。"
 
 ticket:
-  disabled: "客服單系統目前已停用。請使用 `/設定 選項:模組開關` 開啟客服單功能。"
+  action_menu_title: "客服單管理"
+  action_menu_desc: "請從下方選單選擇要執行的操作。"
+  action_menu_placeholder: "選擇客服單操作"
+  action_enable_desc: "啟用或停用此伺服器的客服單功能。"
+  action_status_desc: "查看啟用狀態、面板頻道、開單上限與黑名單人數。"
+  action_panel_desc: "選擇文字頻道並發送客服單面板。"
+  action_close_desc: "關閉目前頻道的客服單。"
+  action_limit_desc: "設定每位使用者可同時開啟的客服單數量。"
+  action_blacklist_add_desc: "禁止指定使用者建立客服單。"
+  action_blacklist_remove_desc: "解除指定使用者的開單封鎖。"
+  action_blacklist_list_desc: "查看目前被禁止開單的使用者。"
+  disabled: "客服單系統目前已停用。請開啟 `/settings`，在模組開關中啟用客服單功能。"
   result_set_enabled: "客服單狀態已更新：{status}"
   result_status: "客服單狀態：{status}\n面板頻道：{channel}\n每位使用者上限：{limit}\n黑名單數量：{blacklist}"
   panel_title: "客服單中心"
@@ -775,12 +776,19 @@ ticket:
   open_modal_label: "問題摘要"
   opened_title: "客服單已建立"
   opened_reply: "客服單已建立：{channel}"
+  open_command_help: "使用 `/ticket add` 並在 `user` 選項選擇 @使用者，即可加入其他成員。\n使用 `/close` 關閉這張客服單。"
+  add_invalid_member: "請選擇此伺服器的成員。"
+  add_closed: "這張客服單已關閉，無法加入成員。"
+  add_no_permission: "你沒有權限將成員加入這張客服單。"
+  add_success: "已將 {user} 加入這張客服單。"
   field_type: "類型"
   field_summary: "摘要"
   close_button: "關閉客服單"
   close_no_permission: "你沒有權限關閉此客服單。"
   not_ticket_channel: "這不是客服單頻道。"
   closing: "正在關閉客服單，請稍候..."
+  channel_update_failed: "Discord 未確認客服單頻道更新。請檢查機器人是否能管理頻道及其權限，再試一次。"
+  closed_access_updated: "這張已關閉的客服單現在只開放給管理者與客服支援身分組。"
   close_modal_title: "關閉客服單"
   close_modal_label: "關閉原因"
   close_reason_placeholder: "選填，留空會使用預設原因"

@@ -246,69 +246,58 @@ help:
   content_music: |
     Playback
     `/join`, `/play query:<keyword or URL>`, `/music-panel`
-    `/加入`, `/播放 query:<關鍵字或URL>`, `/音樂面板`
 
     Controls
     `/skip`, `/stop`, `/leave`, `/repeat mode:<off|single|all>`
-    `/跳過`, `/停止`, `/離開`, `/循環`
 
     Volume and Info
     `/volume value:<1-100>`, `/history`, `/music stats`
-    `/音量 value:<1-100>`, `/播放歷史`, `/音樂 統計`
 
     Playlists
     `/playlist save|load|add|delete|list|view|remove-track|export|import`
-    `/歌單 儲存|載入|新增歌曲|刪除|列表|查看|刪除歌曲|匯出|匯入`
 
     Features
     The music panel supports playback controls, volume, repeat modes, autoplay, artwork, history, and server music stats.
   content_settings: |
     Server Settings
-    `/settings` or `/設定` opens the interactive settings menu.
+    `/settings` opens the interactive settings menu.
     Manage info, reload, reset, templates, modules, logs, music, both chain games, and language from that menu.
 
     Welcome Message
     `/welcome`
     `/welcome action:enable|status`
     `/welcome channel:<text-channel>`
-    `/歡迎訊息`
-    `/歡迎訊息 action:啟用|狀態`
-    `/歡迎訊息 頻道:<文字頻道>`
 
     Features
     Manage modules, notification templates, log channels, music settings, number chain, word chain, language, and welcome messages.
   content_moderation: |
     Message Cleanup
     `/delete-messages type:<channel|user> [channel] [user] [time] [amount]`
-    `/刪除訊息 type:<channel|user> [頻道] [user] [time] [amount]`
 
     Warnings
     `/warnings action:add|remove|view|clear`
-    `/警告 action:增加|減少|查看|清除`
 
     Anti-Duplicate
     `/anti-duplicate action:enable|status`
-    `/防洗頻 action:啟用|狀態`
 
     Features
     Quickly clean messages, manage warning counts, and check or enable duplicate-message protection.
   content_private_room: |
     Trigger Setup
-    Open `/settings` or `/設定`, then choose Music Settings to configure the trigger voice channel.
+    Open `/settings`, then choose Music Settings to configure the trigger voice channel.
 
     Room Controls
     `/private-room-settings`
-    `/包廂設定`
 
     Actions
     Lock, unlock, set user limit, rename, and transfer ownership.
   content_game: |
     Status Commands
-    `/number-chain`, `/數字接龍`
-    `/wordchain`, `/英文接龍`
+    `/number-chain`
+    `/wordchain`
 
     Settings
-    Open `/settings` or `/設定`, then choose Number Chain or Word Chain.
+    Open `/settings`, then choose Number Chain or Word Chain.
 
     Available actions
     - Set the text channel
@@ -321,16 +310,17 @@ help:
     - Wrong input resets progress to 1
   content_ticket: |
     Ticket Management
-    `/ticket` or `/客服單` opens the interactive ticket menu.
+    `/ticket menu` opens the interactive ticket menu.
+    Use `/ticket add user:<member>` to add a member to the current ticket, or `/close` to close it.
 
     Features
     Send a ticket panel, close tickets, set open limits per user, manage blacklists, and use interactive menus or modals when needed.
   content_general: |
-    - `/help`, `/說明`: help; `/ping`, `/延遲`: latency
+    - `/help`: help; `/ping`: latency
     - `/user-info`, `/role-info`, `/server-info`: Discord information
     - `/stats`, `/top`: activity statistics and leaderboards
     - `/url`, `/mcstatus`, `/report`: short URL, Minecraft status, and feedback
-    - Open `/settings` or `/設定` to change language and guild settings
+    - Open `/settings` to change language and guild settings
   tip_title: "Quick Tip"
   tip_body: "Use the dropdown or the buttons below to switch between General, Music, Settings, Moderation, Private Room, Game, and Ticket."
 settings:
@@ -752,7 +742,18 @@ word_chain:
   rules_summary: "Members must send one valid English word that starts with the required next letter. Reused words are not allowed."
 
 ticket:
-  disabled: "Ticket system is currently disabled. Enable it from `/settings action:module` or `/設定 選項:模組開關`."
+  action_menu_title: "Ticket Management"
+  action_menu_desc: "Choose an action from the menu below."
+  action_menu_placeholder: "Choose a ticket action"
+  action_enable_desc: "Enable or disable tickets for this server."
+  action_status_desc: "Check ticket status, panel channel, ticket limit, and blacklist count."
+  action_panel_desc: "Choose a text channel and post the ticket panel."
+  action_close_desc: "Close the ticket in the current channel."
+  action_limit_desc: "Set how many tickets each user can have open at once."
+  action_blacklist_add_desc: "Block a user from opening tickets."
+  action_blacklist_remove_desc: "Remove a user's block on opening tickets."
+  action_blacklist_list_desc: "View users blocked from opening tickets."
+  disabled: "Ticket system is currently disabled. Open `/settings` and enable tickets under Modules."
   result_set_enabled: "Ticket status updated: {status}"
   result_status: "Ticket status: {status}\nPanel channel: {channel}\nMax open per user: {limit}\nBlacklist count: {blacklist}"
   panel_title: "Ticket Center"
@@ -773,12 +774,19 @@ ticket:
   open_modal_label: "Issue Summary"
   opened_title: "Ticket Created"
   opened_reply: "Ticket created: {channel}"
+  open_command_help: "Use `/ticket add` and select an @member in the `user` option to add them to this ticket.\nUse `/close` to close this ticket."
+  add_invalid_member: "Choose a member of this server."
+  add_closed: "This ticket is closed. Members can only be added to open tickets."
+  add_no_permission: "You do not have permission to add members to this ticket."
+  add_success: "Added {user} to this ticket."
   field_type: "Type"
   field_summary: "Summary"
   close_button: "Close Ticket"
   close_no_permission: "You don't have permission to close this ticket."
   not_ticket_channel: "This is not a ticket channel."
   closing: "Closing ticket, please wait..."
+  channel_update_failed: "Discord did not confirm the ticket channel update. Check that the bot can manage the channel and its permissions, then try again."
+  closed_access_updated: "This closed ticket is now restricted to managers and support roles."
   close_modal_title: "Close Ticket"
   close_modal_label: "Close Reason"
   close_reason_placeholder: "Optional. If left blank, the default reason will be used."

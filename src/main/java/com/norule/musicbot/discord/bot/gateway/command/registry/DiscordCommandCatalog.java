@@ -5,7 +5,7 @@ import com.norule.musicbot.discord.bot.gateway.command.CommandOptions;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.interactions.DiscordLocale;
-import net.dv8tion.jda.api.interactions.commands.Command;
+import net.dv8tion.jda.api.interactions.InteractionContextType;
 import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.CommandData;
@@ -14,418 +14,460 @@ import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import net.dv8tion.jda.api.interactions.commands.build.SlashCommandData;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public final class DiscordCommandCatalog {
-    private static final String SUB_GENERIC_ENABLE_ZH = "\u555f\u7528";
-    private static final String SUB_GENERIC_STATUS_ZH = "\u72c0\u614b";
-    private static final String SUB_MUSIC_STATS_ZH = "\u7d71\u8a08";
-    private static final String SUB_PLAYLIST_VIEW_ZH = "\u67e5\u770b";
-    private static final String SUB_PLAYLIST_REMOVE_TRACK_ZH = "\u522a\u9664\u6b4c\u66f2";
-    private static final String SUB_PLAYLIST_ADD_ZH = "\u65b0\u589e\u6b4c\u66f2";
-    private static final String SUB_DELETE_CHANNEL_ZH = "\u983b\u9053";
-    private static final String SUB_DELETE_USER_ZH = "\u4f7f\u7528\u8005";
-    private static final String OPTION_WELCOME_CHANNEL_ZH = "\u983b\u9053";
-    private static final String OPTION_VOLUME_VALUE_ZH = "\u97f3\u91cf";
     private static final String PLAYLIST_SCOPE_MINE = "mine";
     private static final String PLAYLIST_SCOPE_ALL = "all";
 
     public List<CommandData> buildCommands() {
-        List<CommandData> commands = new ArrayList<>();
-        commands.add(Commands.slash(CommandNames.CMD_HELP, "Show bot help")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_HELP_ZH, "\u986f\u793a\u6a5f\u5668\u4eba\u8aaa\u660e")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_PING, "Check bot latency")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_PING_ZH, "\u6aa2\u67e5 Bot \u5ef6\u9072")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_SHORT_URL, "Create a short URL")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(
-                        new OptionData(OptionType.STRING, "url", "Target URL (http/https)", true),
-                        new OptionData(OptionType.STRING, "slug", "Custom slug (optional), e.g. discord", false)
-                ));
-        commands.add(Commands.slash(CommandNames.CMD_SHORT_URL_ZH, "\u5efa\u7acb\u77ed\u7db2\u5740")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(
-                        new OptionData(OptionType.STRING, "url", "\u76ee\u6a19 URL\uff08http/https\uff09", true),
-                        new OptionData(OptionType.STRING, "slug", "\u81ea\u8a02\u77ed\u78bc\uff08\u9078\u586b\uff09\uff0c\u4f8b\u5982 discord", false)
-                ));
-        commands.add(buildMinecraftStatusCommand(CommandNames.CMD_MINECRAFT_STATUS));
-        commands.add(buildMinecraftStatusCommand(CommandNames.CMD_MINECRAFT_STATUS_ZH));
-        commands.add(Commands.slash(CommandNames.CMD_WELCOME, "Edit member join welcome message")
-                .addOptions(
-                        buildWelcomeActionOption(false),
-                        new OptionData(OptionType.CHANNEL, CommandOptions.CHANNEL, "Welcome message channel", false)
-                                .setChannelTypes(ChannelType.TEXT)
-                )
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)));
-        commands.add(Commands.slash(CommandNames.CMD_WELCOME_ZH, "\u7de8\u8f2f\u6210\u54e1\u52a0\u5165\u6b61\u8fce\u8a0a\u606f")
-                .addOptions(
-                        buildWelcomeActionOption(true),
-                        new OptionData(OptionType.CHANNEL, OPTION_WELCOME_CHANNEL_ZH, "\u6b61\u8fce\u8a0a\u606f\u983b\u9053", false)
-                                .setChannelTypes(ChannelType.TEXT)
-                )
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)));
-        commands.add(Commands.slash(CommandNames.CMD_JOIN, "Join your voice channel")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_JOIN_ZH, "\u8b93 Bot \u52a0\u5165\u4f60\u7684\u8a9e\u97f3\u983b\u9053")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_PLAY, "Play music")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.STRING, "query", "URL / keywords / Spotify URL", true)));
-        commands.add(Commands.slash(CommandNames.CMD_PLAY_ZH, "\u64ad\u653e\u97f3\u6a02")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.STRING, "query", "URL\uff0f\u95dc\u9375\u5b57\uff0fSpotify \u9023\u7d50", true)));
-        commands.add(Commands.slash(CommandNames.CMD_SKIP, "Skip current track")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_SKIP_ZH, "\u8df3\u904e\u76ee\u524d\u6b4c\u66f2")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_STOP, "Stop playback and clear queue")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_STOP_ZH, "\u505c\u6b62\u64ad\u653e\u4e26\u6e05\u7a7a\u4f47\u5217")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_LEAVE, "Leave voice channel")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_LEAVE_ZH, "\u8b93 Bot \u96e2\u958b\u8a9e\u97f3\u983b\u9053")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_MUSIC_PANEL, "Create music control panel")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_MUSIC_PANEL_ZH, "\u5efa\u7acb\u97f3\u6a02\u63a7\u5236\u9762\u677f")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_ROOM_SETTINGS, "Manage your private room")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_ROOM_SETTINGS_ZH, "\u7ba1\u7406\u4f60\u7684\u79c1\u4eba\u5305\u5ec2")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_REPEAT, "Set repeat mode")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.STRING, "mode", "off/single/all", true)
-                        .addChoice("off", "OFF")
-                        .addChoice("single", "SINGLE")
-                        .addChoice("all", "ALL")));
-        commands.add(Commands.slash(CommandNames.CMD_REPEAT_ZH, "\u8a2d\u5b9a\u5faa\u74b0\u6a21\u5f0f")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.STRING, "mode", "off\uff08\u95dc\uff09 / single\uff08\u55ae\u66f2\uff09 / all\uff08\u4f47\u5217\uff09", true)
-                        .addChoice("off", "OFF")
-                        .addChoice("single", "SINGLE")
-                        .addChoice("all", "ALL")));
-        commands.add(Commands.slash(CommandNames.CMD_VOLUME, "Set playback volume")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.INTEGER, CommandOptions.VALUE, "1-100", true).setRequiredRange(1, 100)));
-        commands.add(Commands.slash(CommandNames.CMD_VOLUME_ZH, "\u8a2d\u5b9a\u64ad\u653e\u97f3\u91cf")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(localizedOptionName(
-                        new OptionData(OptionType.INTEGER, CommandOptions.VALUE, "1-100", true).setRequiredRange(1, 100),
-                        OPTION_VOLUME_VALUE_ZH,
-                        OPTION_VOLUME_VALUE_ZH
-                )));
-        commands.add(Commands.slash(CommandNames.CMD_HISTORY, "Show recently played tracks")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_HISTORY_ZH, "\u986f\u793a\u6700\u8fd1\u64ad\u653e\u7684\u6b4c\u66f2")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_MUSIC, "Music utility commands")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addSubcommands(
-                        new SubcommandData("stats", "Show music statistics")
-                ));
-        commands.add(Commands.slash(CommandNames.CMD_MUSIC_ZH, "\u97f3\u6a02\u5de5\u5177\u6307\u4ee4")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addSubcommands(
-                        localizedSubcommandName(
-                                new SubcommandData("stats", "\u986f\u793a\u97f3\u6a02\u7d71\u8a08"),
-                                SUB_MUSIC_STATS_ZH,
-                                SUB_MUSIC_STATS_ZH
+        return List.of(
+                slash(CommandNames.CMD_HELP,
+                        "\u986f\u793a\u6a5f\u5668\u4eba\u8aaa\u660e",
+                        "\u663e\u793a\u673a\u5668\u4eba\u5e2e\u52a9",
+                        "Show bot help")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_PING,
+                        "\u6aa2\u67e5 Bot \u5ef6\u9072",
+                        "\u68c0\u67e5 Bot \u5ef6\u8fdf",
+                        "Check bot latency")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_SHORT_URL,
+                        "\u5efa\u7acb\u77ed\u7db2\u5740",
+                        "\u521b\u5efa\u77ed\u7f51\u5740",
+                        "Create a short URL")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(
+                                option(OptionType.STRING, "url", true,
+                                        "\u76ee\u6a19 URL\uff08http \u6216 https\uff09",
+                                        "\u76ee\u6807 URL\uff08http \u6216 https\uff09",
+                                        "Target URL (HTTP or HTTPS)"),
+                                option(OptionType.STRING, "slug", false,
+                                        "\u81ea\u8a02\u77ed\u78bc\uff08\u9078\u586b\uff09\uff0c\u4f8b\u5982 discord",
+                                        "\u81ea\u5b9a\u4e49\u77ed\u7801\uff08\u9009\u586b\uff09\uff0c\u4f8b\u5982 discord",
+                                        "Custom short code (optional), e.g. discord")
+                        ),
+                buildMinecraftStatusCommand(),
+                slash(CommandNames.CMD_WELCOME,
+                        "\u8a2d\u5b9a\u6b61\u8fce\u8a0a\u606f",
+                        "\u8bbe\u7f6e\u6b22\u8fce\u6d88\u606f",
+                        "Configure welcome messages")
+                        .addOptions(
+                                option(OptionType.STRING, CommandOptions.ACTION, false,
+                                        "\u6b61\u8fce\u8a0a\u606f\u64cd\u4f5c",
+                                        "\u6b22\u8fce\u6d88\u606f\u64cd\u4f5c",
+                                        "Welcome message action")
+                                        .addChoice("enable", "enable")
+                                        .addChoice("status", "status"),
+                                option(OptionType.CHANNEL, CommandOptions.CHANNEL, false,
+                                        "\u6b61\u8fce\u8a0a\u606f\u983b\u9053",
+                                        "\u6b22\u8fce\u6d88\u606f\u9891\u9053",
+                                        "Welcome message channel")
+                                        .setChannelTypes(ChannelType.TEXT)
                         )
-                ));
-        commands.add(buildPlaylistCommand(CommandNames.CMD_PLAYLIST));
-        commands.add(buildPlaylistCommand(CommandNames.CMD_PLAYLIST_ZH));
-        // /settings and /設定 are now simple slash commands without any options
-        commands.add(Commands.slash(CommandNames.CMD_SETTINGS, "Guild settings")
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)));
-        commands.add(Commands.slash(CommandNames.CMD_SETTINGS_ZH, "\u8a2d\u5b9a")
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)));
-        commands.add(buildDeleteCommand());
-        commands.add(buildDeleteCommandZh());
-        commands.add(buildWarningsCommand(CommandNames.CMD_WARNINGS));
-        commands.add(buildWarningsCommand(CommandNames.CMD_WARNINGS_ZH));
-        commands.add(buildAntiDuplicateCommand(CommandNames.CMD_ANTI_DUPLICATE));
-        commands.add(buildAntiDuplicateCommand(CommandNames.CMD_ANTI_DUPLICATE_ZH));
-        commands.add(buildHoneypotCommand(CommandNames.CMD_HONEYPOT));
-        commands.add(buildHoneypotCommand(CommandNames.CMD_HONEYPOT_ZH));
-        commands.add(buildNumberChainCommand(CommandNames.CMD_NUMBER_CHAIN));
-        commands.add(buildNumberChainCommand(CommandNames.CMD_NUMBER_CHAIN_ZH));
-        commands.add(buildWordChainCommand(CommandNames.CMD_WORD_CHAIN, false));
-        commands.add(buildWordChainCommand(CommandNames.CMD_WORD_CHAIN_ZH, true));
-        commands.add(buildTicketCommand(CommandNames.CMD_TICKET));
-        commands.add(buildTicketCommand(CommandNames.CMD_TICKET_ZH));
-        commands.add(buildUserInfoCommand(CommandNames.CMD_USER_INFO));
-        commands.add(buildUserInfoCommand(CommandNames.CMD_USER_INFO_ZH));
-        commands.add(buildRoleInfoCommand(CommandNames.CMD_ROLE_INFO));
-        commands.add(buildRoleInfoCommand(CommandNames.CMD_ROLE_INFO_ZH));
-        commands.add(buildServerInfoCommand(CommandNames.CMD_SERVER_INFO));
-        commands.add(buildServerInfoCommand(CommandNames.CMD_SERVER_INFO_ZH));
-        commands.add(Commands.slash(CommandNames.CMD_STATS, "Show message and voice stats for a user")
-                .addOptions(new OptionData(OptionType.USER, "user", "Target user", false))
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_STATS_ZH, "\u986f\u793a\u4f7f\u7528\u8005\u7684\u8a0a\u606f\u8207\u8a9e\u97f3\u7d71\u8a08")
-                .addOptions(new OptionData(OptionType.USER, "user", "Target user", false))
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_LEADERBOARD, "Open leaderboard menu")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(Commands.slash(CommandNames.CMD_LEADERBOARD_ZH, "\u958b\u555f\u6392\u884c\u699c\u9078\u55ae")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED));
-        commands.add(buildReportCommand(CommandNames.CMD_REPORT));
-        commands.add(buildReportCommand(CommandNames.CMD_REPORT_ZH));
-        return commands;
+                        .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)),
+                slash(CommandNames.CMD_JOIN,
+                        "\u8b93bot\u52a0\u5165\u4f60\u7684\u8a9e\u97f3\u983b\u9053",
+                        "\u8ba9 Bot \u52a0\u5165\u4f60\u7684\u8bed\u97f3\u9891\u9053",
+                        "Have the bot join your voice channel")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_PLAY,
+                        "\u64ad\u653e\u97f3\u6a02",
+                        "\u64ad\u653e\u97f3\u4e50",
+                        "Play music")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(option(OptionType.STRING, "query", true,
+                                "\u7db2\u5740\u6216\u95dc\u9375\u5b57",
+                                "\u7f51\u5740\u6216\u5173\u952e\u8bcd",
+                                "URL or keywords")),
+                slash(CommandNames.CMD_SKIP,
+                        "\u8df3\u904e\u76ee\u524d\u6b4c\u66f2",
+                        "\u8df3\u8fc7\u5f53\u524d\u6b4c\u66f2",
+                        "Skip the current track")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_STOP,
+                        "\u505c\u6b62\u64ad\u653e\u4e26\u6e05\u7a7a\u4f47\u5217",
+                        "\u505c\u6b62\u64ad\u653e\u5e76\u6e05\u7a7a\u961f\u5217",
+                        "Stop playback and clear the queue")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_LEAVE,
+                        "\u8b93 Bot \u96e2\u958b\u8a9e\u97f3\u983b\u9053",
+                        "\u8ba9 Bot \u79bb\u5f00\u8bed\u97f3\u9891\u9053",
+                        "Have the bot leave the voice channel")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_MUSIC_PANEL,
+                        "\u5efa\u7acb\u97f3\u6a02\u63a7\u5236\u9762\u677f",
+                        "\u521b\u5efa\u97f3\u4e50\u63a7\u5236\u9762\u677f",
+                        "Create a music control panel")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_ROOM_SETTINGS,
+                        "\u7ba1\u7406\u4f60\u7684\u79c1\u4eba\u8a9e\u97f3\u5305\u5ec2",
+                        "\u7ba1\u7406\u4f60\u7684\u79c1\u4eba\u8bed\u97f3\u5305\u53a2",
+                        "Manage your private voice room")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_REPEAT,
+                        "\u8a2d\u5b9a\u5faa\u74b0\u6a21\u5f0f",
+                        "\u8bbe\u7f6e\u5faa\u73af\u6a21\u5f0f",
+                        "Set repeat mode")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(option(OptionType.STRING, "mode", true,
+                                "off\uff08\u95dc\uff09\uff0fsingle\uff08\u55ae\u66f2\uff09\uff0fall\uff08\u4f47\u5217\uff09",
+                                "off\uff08\u5173\uff09\uff0fsingle\uff08\u5355\u66f2\uff09\uff0fall\uff08\u961f\u5217\uff09",
+                                "Choose off, single, or all")
+                                .addChoice("off", "OFF")
+                                .addChoice("single", "SINGLE")
+                                .addChoice("all", "ALL")),
+                slash(CommandNames.CMD_VOLUME,
+                        "\u8a2d\u5b9a\u64ad\u653e\u97f3\u91cf",
+                        "\u8bbe\u7f6e\u64ad\u653e\u97f3\u91cf",
+                        "Set playback volume")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(option(OptionType.INTEGER, CommandOptions.VALUE, true,
+                                "\u97f3\u91cf\uff081\u2013100\uff09",
+                                "\u97f3\u91cf\uff081\u2013100\uff09",
+                                "Volume (1 to 100)")
+                                .setRequiredRange(1, 100)),
+                slash(CommandNames.CMD_HISTORY,
+                        "\u986f\u793a\u6700\u8fd1\u64ad\u653e\u7684\u6b4c\u66f2",
+                        "\u663e\u793a\u6700\u8fd1\u64ad\u653e\u7684\u6b4c\u66f2",
+                        "Show recently played tracks")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_MUSIC,
+                        "\u97f3\u6a02\u5de5\u5177\u6307\u4ee4",
+                        "\u97f3\u4e50\u5de5\u5177\u547d\u4ee4",
+                        "Music utility commands")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addSubcommands(subcommand("stats",
+                                "\u986f\u793a\u97f3\u6a02\u7d71\u8a08",
+                                "\u663e\u793a\u97f3\u4e50\u7edf\u8ba1",
+                                "Show music statistics")),
+                buildPlaylistCommand(),
+                slash(CommandNames.CMD_SETTINGS,
+                        "\u8abf\u6574\u4f3a\u670d\u5668\u8a2d\u5b9a",
+                        "\u8c03\u6574\u670d\u52a1\u5668\u8bbe\u7f6e",
+                        "Manage server settings")
+                        .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)),
+                buildDeleteCommand(),
+                buildWarningsCommand(),
+                buildAntiDuplicateCommand(),
+                slash(CommandNames.CMD_HONEYPOT,
+                        "\u5efa\u7acb\u5bc6\u7f50\u6587\u5b57\u983b\u9053",
+                        "\u521b\u5efa\u871c\u7f50\u6587\u5b57\u9891\u9053",
+                        "Create a honeypot text channel")
+                        .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER)),
+                slash(CommandNames.CMD_NUMBER_CHAIN,
+                        "\u67e5\u770b\u6578\u5b57\u63a5\u9f8d\u72c0\u614b",
+                        "\u67e5\u770b\u6570\u5b57\u63a5\u9f99\u72b6\u6001",
+                        "Check the number chain status")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_WORD_CHAIN,
+                        "\u67e5\u770b\u82f1\u6587\u55ae\u5b57\u63a5\u9f8d\u72c0\u614b",
+                        "\u67e5\u770b\u82f1\u6587\u5355\u8bcd\u63a5\u9f99\u72b6\u6001",
+                        "Check the English word chain status")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                buildTicketCommand(),
+                slash(CommandNames.CMD_CLOSE,
+                        "\u95dc\u9589\u76ee\u524d\u983b\u9053\u7684\u5ba2\u670d\u55ae",
+                        "\u5173\u95ed\u5f53\u524d\u9891\u9053\u7684\u5de5\u5355",
+                        "Close the ticket in this channel")
+                        .setContexts(InteractionContextType.GUILD)
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_USER_INFO,
+                        "\u67e5\u8a62\u4f7f\u7528\u8005\u8cc7\u8a0a",
+                        "\u67e5\u8be2\u7528\u6237\u4fe1\u606f",
+                        "Show user information")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(option(OptionType.USER, CommandOptions.USER, false,
+                                "\u8981\u67e5\u8a62\u7684\u4f7f\u7528\u8005",
+                                "\u8981\u67e5\u8be2\u7684\u7528\u6237",
+                                "User to look up")),
+                slash(CommandNames.CMD_ROLE_INFO,
+                        "\u67e5\u8a62\u8eab\u5206\u7d44\u8cc7\u8a0a",
+                        "\u67e5\u8be2\u8eab\u4efd\u7ec4\u4fe1\u606f",
+                        "Show role information")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                        .addOptions(option(OptionType.ROLE, "role", true,
+                                "\u8981\u67e5\u8a62\u7684\u8eab\u5206\u7d44",
+                                "\u8981\u67e5\u8be2\u7684\u8eab\u4efd\u7ec4",
+                                "Role to look up")),
+                slash(CommandNames.CMD_SERVER_INFO,
+                        "\u67e5\u8a62\u4f3a\u670d\u5668\u8cc7\u8a0a",
+                        "\u67e5\u8be2\u670d\u52a1\u5668\u4fe1\u606f",
+                        "Show server information")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_STATS,
+                        "\u986f\u793a\u4f7f\u7528\u8005\u7684\u8a0a\u606f\u8207\u8a9e\u97f3\u7d71\u8a08",
+                        "\u663e\u793a\u7528\u6237\u7684\u6d88\u606f\u548c\u8bed\u97f3\u7edf\u8ba1",
+                        "Show message and voice statistics for a user")
+                        .addOptions(option(OptionType.USER, CommandOptions.USER, false,
+                                "\u76ee\u6a19\u4f7f\u7528\u8005",
+                                "\u76ee\u6807\u7528\u6237",
+                                "Target user"))
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                slash(CommandNames.CMD_LEADERBOARD,
+                        "\u958b\u555f\u6392\u884c\u699c\u9078\u55ae",
+                        "\u6253\u5f00\u6392\u884c\u699c\u83dc\u5355",
+                        "Open the leaderboard menu")
+                        .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
+                buildReportCommand()
+        );
     }
 
-    private SlashCommandData buildReportCommand(String commandName) {
-        boolean zh = CommandNames.CMD_REPORT_ZH.equals(commandName);
-        OptionData typeOption = new OptionData(OptionType.STRING, CommandOptions.TYPE,
-                zh ? "\u56de\u5831\u985e\u578b" : "Report type", true)
-                .addChoices(
-                        new Command.Choice(zh ? "BUG \u56de\u5831" : "bug", "bug"),
-                        new Command.Choice(zh ? "\u610f\u898b\u56de\u994b" : "feedback", "feedback")
-                );
-        if (zh) {
-            typeOption.setNameLocalization(DiscordLocale.CHINESE_TAIWAN, "\u985e\u578b");
-            typeOption.setNameLocalization(DiscordLocale.CHINESE_CHINA, "\u7c7b\u578b");
-        }
-        return Commands.slash(commandName,
-                        zh ? "\u56de\u5831 BUG \u6216\u63d0\u4f9b\u610f\u898b\u56de\u994b\u7d66\u958b\u767c\u8005"
-                                : "Report a bug or send feedback to the developers")
+    private SlashCommandData buildReportCommand() {
+        OptionData typeOption = option(OptionType.STRING, CommandOptions.TYPE, true,
+                "\u56de\u5831\u985e\u578b",
+                "\u53cd\u9988\u7c7b\u578b",
+                "Report type")
+                .addChoice("bug", "bug")
+                .addChoice("feedback", "feedback");
+        return slash(CommandNames.CMD_REPORT,
+                "\u56de\u5831\u554f\u984c\u6216\u63d0\u4f9b\u5efa\u8b70\u7d66\u958b\u767c\u8005",
+                "\u5411\u5f00\u53d1\u8005\u62a5\u544a\u95ee\u9898\u6216\u63d0\u4f9b\u5efa\u8bae",
+                "Report a bug or send feedback to the developers")
                 .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
                 .addOptions(typeOption);
     }
 
-    private SlashCommandData buildNumberChainCommand(String commandName) {
-        boolean zh = CommandNames.CMD_NUMBER_CHAIN_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u6578\u5b57\u63a5\u9f8d\u8a2d\u5b9a" : "Number chain settings")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED);
-    }
-
-    private SlashCommandData buildWordChainCommand(String commandName, boolean zh) {
-        return Commands.slash(commandName, zh ? "\u82f1\u6587\u55ae\u5b57\u63a5\u9f8d" : "English word chain")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED);
-    }
-
-    private OptionData buildWelcomeActionOption(boolean zh) {
-        OptionData option = new OptionData(OptionType.STRING, CommandOptions.ACTION,
-                zh ? "\u6b61\u8fce\u8a0a\u606f\u64cd\u4f5c" : "Welcome message action", false);
-        option.addChoices(
-                new Command.Choice(zh ? SUB_GENERIC_ENABLE_ZH : "enable", "enable"),
-                new Command.Choice(zh ? SUB_GENERIC_STATUS_ZH : "status", "status")
-        );
-        if (zh) {
-            option.setNameLocalization(DiscordLocale.CHINESE_TAIWAN, "\u9078\u9805");
-            option.setNameLocalization(DiscordLocale.CHINESE_CHINA, "\u9009\u9879");
-        }
-        return option;
-    }
-
-    private SlashCommandData buildTicketCommand(String commandName) {
-        boolean zh = CommandNames.CMD_TICKET_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u5ba2\u670d\u55ae\u7cfb\u7d71" : "Ticket system")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED);
-    }
-
-    private SlashCommandData buildUserInfoCommand(String commandName) {
-        boolean zh = CommandNames.CMD_USER_INFO_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u67e5\u8a62\u4f7f\u7528\u8005\u8cc7\u8a0a" : "Show user information")
+    private SlashCommandData buildTicketCommand() {
+        return slash(CommandNames.CMD_TICKET,
+                "\u5ba2\u670d\u55ae\u7cfb\u7d71",
+                "\u5de5\u5355\u7cfb\u7edf",
+                "Ticket system")
                 .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.USER, "user", zh ? "\u8981\u67e5\u8a62\u7684\u4f7f\u7528\u8005" : "User to inspect", false));
-    }
-
-    private SlashCommandData buildRoleInfoCommand(String commandName) {
-        boolean zh = CommandNames.CMD_ROLE_INFO_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u67e5\u8a62\u8eab\u5206\u7d44\u8cc7\u8a0a" : "Show role information")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
-                .addOptions(new OptionData(OptionType.ROLE, "role", zh ? "\u8981\u67e5\u8a62\u7684\u8eab\u5206\u7d44" : "Role to inspect", true));
-    }
-
-    private SlashCommandData buildServerInfoCommand(String commandName) {
-        boolean zh = CommandNames.CMD_SERVER_INFO_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u67e5\u8a62\u4f3a\u670d\u5668\u8cc7\u8a0a" : "Show server information")
-                .setDefaultPermissions(DefaultMemberPermissions.ENABLED);
-    }
-
-    private SlashCommandData buildPlaylistCommand(String commandName) {
-        boolean zh = CommandNames.CMD_PLAYLIST_ZH.equals(commandName);
-        SubcommandData save = new SubcommandData(zh ? "\u5132\u5b58" : "save",
-                zh ? "\u5132\u5b58\u76ee\u524d\u4f47\u5217\u70ba\u6b4c\u55ae" : "Save current queue as playlist")
-                .addOptions(new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                        .setAutoComplete(true));
-        SubcommandData load = new SubcommandData(zh ? "\u8f09\u5165" : "load",
-                zh ? "\u8f09\u5165\u5df2\u5132\u5b58\u6b4c\u55ae" : "Load saved playlist")
-                .addOptions(new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                        .setAutoComplete(true));
-        SubcommandData add = new SubcommandData(zh ? SUB_PLAYLIST_ADD_ZH : "add",
-                zh ? "\u5c07\u6307\u5b9a URL \u6b4c\u66f2\u65b0\u589e\u5230\u6b4c\u55ae\uff08\u50c5\u9650\u6b4c\u55ae\u5efa\u7acb\u8005\uff09"
-                        : "Add a track by URL to a playlist (playlist owner only)")
-                .addOptions(
-                        new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                                .setAutoComplete(true),
-                        new OptionData(OptionType.STRING, "url", zh ? "URL" : "URL", true)
+                .addSubcommands(
+                        subcommand(CommandNames.SUB_TICKET_MENU,
+                                "\u958b\u555f\u5ba2\u670d\u55ae\u7ba1\u7406\u9078\u55ae",
+                                "\u6253\u5f00\u5de5\u5355\u7ba1\u7406\u83dc\u5355",
+                                "Open the ticket management menu"),
+                        subcommand(CommandNames.SUB_TICKET_ADD,
+                                "\u5c07\u6210\u54e1\u52a0\u5165\u76ee\u524d\u7684\u5ba2\u670d\u55ae",
+                                "\u5c06\u6210\u5458\u52a0\u5165\u5f53\u524d\u5de5\u5355",
+                                "Add a member to the current ticket")
+                                .addOptions(option(OptionType.USER, CommandOptions.USER, true,
+                                        "\u8981\u52a0\u5165\u7684\u6210\u54e1",
+                                        "\u8981\u52a0\u5165\u7684\u6210\u5458",
+                                        "Member to add"))
                 );
-        SubcommandData delete = new SubcommandData(zh ? "\u522a\u9664" : "delete",
-                zh ? "\u522a\u9664\u5df2\u5132\u5b58\u6b4c\u55ae" : "Delete saved playlist")
-                .addOptions(new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                        .setAutoComplete(true));
-        SubcommandData list = new SubcommandData(zh ? "\u5217\u8868" : "list",
-                zh ? "\u5217\u51fa\u5df2\u5132\u5b58\u6b4c\u55ae" : "List saved playlists")
-                .addOptions(new OptionData(OptionType.STRING, "scope", zh ? "\u986f\u793a\u7bc4\u570d" : "Display scope", false)
-                        .addChoice(zh ? "\u53ea\u986f\u793a\u81ea\u5df1\u7684" : "Only mine", PLAYLIST_SCOPE_MINE)
-                        .addChoice(zh ? "\u5168\u90e8\u6b4c\u55ae" : "All playlists", PLAYLIST_SCOPE_ALL));
-        SubcommandData view = new SubcommandData(zh ? SUB_PLAYLIST_VIEW_ZH : "view",
-                zh ? "\u67e5\u770b\u6b4c\u55ae\u5167\u7684\u6b4c\u66f2" : "View tracks inside a playlist")
-                .addOptions(new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                        .setAutoComplete(true));
-        SubcommandData removeTrack = new SubcommandData(zh ? SUB_PLAYLIST_REMOVE_TRACK_ZH : "remove-track",
-                zh ? "\u522a\u9664\u6b4c\u55ae\u5167\u7684\u6b4c\u66f2\uff08\u5148\u4f7f\u7528 /" + CommandNames.CMD_PLAYLIST_ZH + " " + SUB_PLAYLIST_VIEW_ZH + " \u67e5\u770b\u7de8\u865f\uff09"
-                        : "Remove a track from a playlist (use /playlist view to find the track number)")
+    }
+
+    private SlashCommandData buildPlaylistCommand() {
+        SubcommandData save = subcommand("save",
+                "\u5132\u5b58\u76ee\u524d\u4f47\u5217\u70ba\u6b4c\u55ae",
+                "\u5c06\u5f53\u524d\u961f\u5217\u4fdd\u5b58\u4e3a\u6b4c\u5355",
+                "Save the current queue as a playlist")
+                .addOptions(option(OptionType.STRING, "name", true,
+                        "\u6b4c\u55ae\u540d\u7a31",
+                        "\u6b4c\u5355\u540d\u79f0",
+                        "Playlist name").setAutoComplete(true));
+        SubcommandData load = subcommand("load",
+                "\u8f09\u5165\u5df2\u5132\u5b58\u6b4c\u55ae",
+                "\u52a0\u8f7d\u5df2\u4fdd\u5b58\u7684\u6b4c\u5355",
+                "Load a saved playlist")
+                .addOptions(option(OptionType.STRING, "name", true,
+                        "\u6b4c\u55ae\u540d\u7a31",
+                        "\u6b4c\u5355\u540d\u79f0",
+                        "Playlist name").setAutoComplete(true));
+        SubcommandData add = subcommand("add",
+                "\u5c07\u6307\u5b9a\u7db2\u5740\u7684\u6b4c\u66f2\u65b0\u589e\u5230\u6b4c\u55ae\uff08\u50c5\u9650\u6b4c\u55ae\u5efa\u7acb\u8005\uff09",
+                "\u5c06\u6307\u5b9a\u7f51\u5740\u7684\u6b4c\u66f2\u6dfb\u52a0\u5230\u6b4c\u5355\uff08\u4ec5\u9650\u6b4c\u5355\u521b\u5efa\u8005\uff09",
+                "Add a track by URL to a playlist (playlist creator only)")
                 .addOptions(
-                        new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true).setAutoComplete(true),
-                        new OptionData(OptionType.INTEGER, "index", zh ? "\u6b4c\u66f2\u7de8\u865f\uff081 \u958b\u59cb\uff09" : "Track number (starting at 1)", true)
+                        option(OptionType.STRING, "name", true,
+                                "\u6b4c\u55ae\u540d\u7a31",
+                                "\u6b4c\u5355\u540d\u79f0",
+                                "Playlist name").setAutoComplete(true),
+                        option(OptionType.STRING, "url", true,
+                                "\u6b4c\u66f2\u7db2\u5740",
+                                "\u6b4c\u66f2\u7f51\u5740",
+                                "Track URL")
+                );
+        SubcommandData delete = subcommand("delete",
+                "\u522a\u9664\u5df2\u5132\u5b58\u6b4c\u55ae",
+                "\u5220\u9664\u5df2\u4fdd\u5b58\u7684\u6b4c\u5355",
+                "Delete a saved playlist")
+                .addOptions(option(OptionType.STRING, "name", true,
+                        "\u6b4c\u55ae\u540d\u7a31",
+                        "\u6b4c\u5355\u540d\u79f0",
+                        "Playlist name").setAutoComplete(true));
+        SubcommandData list = subcommand("list",
+                "\u5217\u51fa\u5df2\u5132\u5b58\u6b4c\u55ae",
+                "\u5217\u51fa\u5df2\u4fdd\u5b58\u7684\u6b4c\u5355",
+                "List saved playlists")
+                .addOptions(option(OptionType.STRING, "scope", false,
+                        "\u9078\u64c7\u986f\u793a\u81ea\u5df1\u7684\u6b4c\u55ae\u6216\u5168\u90e8\u6b4c\u55ae",
+                        "\u9009\u62e9\u663e\u793a\u81ea\u5df1\u7684\u6b4c\u5355\u6216\u5168\u90e8\u6b4c\u5355",
+                        "Show your own playlists or all playlists")
+                        .addChoice("Only mine", PLAYLIST_SCOPE_MINE)
+                        .addChoice("All playlists", PLAYLIST_SCOPE_ALL));
+        SubcommandData view = subcommand("view",
+                "\u67e5\u770b\u6b4c\u55ae\u5167\u7684\u6b4c\u66f2",
+                "\u67e5\u770b\u6b4c\u5355\u4e2d\u7684\u6b4c\u66f2",
+                "View tracks in a playlist")
+                .addOptions(option(OptionType.STRING, "name", true,
+                        "\u6b4c\u55ae\u540d\u7a31",
+                        "\u6b4c\u5355\u540d\u79f0",
+                        "Playlist name").setAutoComplete(true));
+        SubcommandData removeTrack = subcommand("remove-track",
+                "\u522a\u9664\u6b4c\u55ae\u5167\u7684\u6b4c\u66f2\uff08\u5148\u7528 /playlist view \u67e5\u770b\u7de8\u865f\uff09",
+                "\u5220\u9664\u6b4c\u5355\u4e2d\u7684\u6b4c\u66f2\uff08\u5148\u7528 /playlist view \u67e5\u770b\u7f16\u53f7\uff09",
+                "Remove a track from a playlist (use /playlist view to find the track number)")
+                .addOptions(
+                        option(OptionType.STRING, "name", true,
+                                "\u6b4c\u55ae\u540d\u7a31",
+                                "\u6b4c\u5355\u540d\u79f0",
+                                "Playlist name").setAutoComplete(true),
+                        option(OptionType.INTEGER, "index", true,
+                                "\u6b4c\u66f2\u7de8\u865f\uff08\u5f9e 1 \u958b\u59cb\uff09",
+                                "\u6b4c\u66f2\u7f16\u53f7\uff08\u4ece 1 \u5f00\u59cb\uff09",
+                                "Track number (starting at 1)")
                                 .setRequiredRange(1, 10000)
                 );
-        SubcommandData export = new SubcommandData(zh ? "\u532f\u51fa" : "export",
-                zh ? "\u7522\u751f 6 \u4f4d\u6578\u4ee3\u78bc\u4f9b\u8de8\u4f3a\u670d\u5668\u532f\u5165" : "Generate a 6-digit code for cross-server import")
-                .addOptions(new OptionData(OptionType.STRING, "name", zh ? "\u6b4c\u55ae\u540d\u7a31" : "Playlist name", true)
-                        .setAutoComplete(true));
-        SubcommandData importSub = new SubcommandData(zh ? "\u532f\u5165" : "import",
-                zh ? "\u4f7f\u7528 6 \u4f4d\u6578\u4ee3\u78bc\u532f\u5165\u6b4c\u55ae" : "Import playlist using a 6-digit code")
+        SubcommandData export = subcommand("export",
+                "\u7522\u751f 6 \u4f4d\u6578\u4ee3\u78bc\u4f9b\u8de8\u4f3a\u670d\u5668\u532f\u5165",
+                "\u751f\u6210 6 \u4f4d\u6570\u5b57\u4ee3\u7801\uff0c\u4f9b\u8de8\u670d\u52a1\u5668\u5bfc\u5165",
+                "Generate a 6-digit code for importing on another server")
+                .addOptions(option(OptionType.STRING, "name", true,
+                        "\u6b4c\u55ae\u540d\u7a31",
+                        "\u6b4c\u5355\u540d\u79f0",
+                        "Playlist name").setAutoComplete(true));
+        SubcommandData importSub = subcommand("import",
+                "\u4f7f\u7528 6 \u4f4d\u6578\u4ee3\u78bc\u532f\u5165\u6b4c\u55ae",
+                "\u4f7f\u7528 6 \u4f4d\u6570\u5b57\u4ee3\u7801\u5bfc\u5165\u6b4c\u5355",
+                "Import a playlist using a 6-digit code")
                 .addOptions(
-                        new OptionData(OptionType.STRING, "code", zh ? "\u516d\u4f4d\u6578\u4ee3\u78bc" : "6-digit code", true),
-                        new OptionData(OptionType.STRING, "name", zh ? "\u65b0\u6b4c\u55ae\u540d\u7a31\uff08\u9078\u586b\uff09" : "New playlist name (optional)", false)
+                        option(OptionType.STRING, "code", true,
+                                "\u516d\u4f4d\u6578\u4ee3\u78bc",
+                                "\u516d\u4f4d\u6570\u5b57\u4ee3\u7801",
+                                "6-digit code"),
+                        option(OptionType.STRING, "name", false,
+                                "\u65b0\u6b4c\u55ae\u540d\u7a31\uff08\u9078\u586b\uff09",
+                                "\u65b0\u6b4c\u5355\u540d\u79f0\uff08\u9009\u586b\uff09",
+                                "New playlist name (optional)")
                 );
-        return Commands.slash(commandName, zh ? "\u6b4c\u55ae\u7ba1\u7406" : "Playlist management")
+        return slash(CommandNames.CMD_PLAYLIST,
+                "\u6b4c\u55ae\u7ba1\u7406",
+                "\u6b4c\u5355\u7ba1\u7406",
+                "Manage playlists")
                 .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
                 .addSubcommands(save, load, add, delete, list, view, removeTrack, export, importSub);
     }
 
     private SlashCommandData buildDeleteCommand() {
-        return Commands.slash(CommandNames.CMD_DELETE, "Delete messages")
+        return slash(CommandNames.CMD_DELETE,
+                "\u522a\u9664\u8a0a\u606f",
+                "\u5220\u9664\u6d88\u606f",
+                "Delete messages")
                 .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MESSAGE_MANAGE))
                 .addOptions(
-                        new OptionData(OptionType.STRING, "type", "Delete type", true)
-                                .addChoices(
-                                        new Command.Choice(CommandOptions.CHANNEL, CommandOptions.CHANNEL),
-                                        new Command.Choice("user", "user")
-                                ),
-                        new OptionData(OptionType.CHANNEL, CommandOptions.CHANNEL, "Text channel", false)
+                        option(OptionType.STRING, "type", true,
+                                "\u522a\u9664\u985e\u578b",
+                                "\u5220\u9664\u7c7b\u578b",
+                                "Deletion type")
+                                .addChoice(CommandOptions.CHANNEL, CommandOptions.CHANNEL)
+                                .addChoice(CommandOptions.USER, CommandOptions.USER),
+                        option(OptionType.CHANNEL, CommandOptions.CHANNEL, false,
+                                "\u6587\u5b57\u983b\u9053",
+                                "\u6587\u5b57\u9891\u9053",
+                                "Text channel")
                                 .setChannelTypes(ChannelType.TEXT),
-                        new OptionData(OptionType.USER, "user", "Target user", false),
-                        new OptionData(OptionType.STRING, "time", "Duration like 24h or 13d23h59m59s (max 14d, default 24h)", false),
-                        new OptionData(OptionType.INTEGER, "amount", "1-99", false).setRequiredRange(1, 99)
+                        option(OptionType.USER, CommandOptions.USER, false,
+                                "\u76ee\u6a19\u4f7f\u7528\u8005",
+                                "\u76ee\u6807\u7528\u6237",
+                                "Target user"),
+                        option(OptionType.STRING, "time", false,
+                                "\u6642\u9593\u7bc4\u570d\uff0c\u4f8b\u5982 24h \u6216 13d23h59m59s\uff08\u4e0a\u9650 14d\uff0c\u9810\u8a2d 24h\uff09",
+                                "\u65f6\u95f4\u8303\u56f4\uff0c\u4f8b\u5982 24h \u6216 13d23h59m59s\uff08\u4e0a\u9650 14d\uff0c\u9ed8\u8ba4 24h\uff09",
+                                "Duration, e.g. 24h or 13d23h59m59s (max 14d, default 24h)"),
+                        option(OptionType.INTEGER, "amount", false,
+                                "\u8a0a\u606f\u6578\u91cf\uff081\u201399\uff09",
+                                "\u6d88\u606f\u6570\u91cf\uff081\u201399\uff09",
+                                "Number of messages (1 to 99)").setRequiredRange(1, 99)
                 );
     }
 
-    private SlashCommandData buildDeleteCommandZh() {
-        return Commands.slash(CommandNames.CMD_DELETE_ZH, "\u522a\u9664\u8a0a\u606f")
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MESSAGE_MANAGE))
-                .addOptions(
-                        new OptionData(OptionType.STRING, "type", "\u522a\u9664\u985e\u578b", true)
-                                .addChoices(
-                                        new Command.Choice(SUB_DELETE_CHANNEL_ZH, CommandOptions.CHANNEL),
-                                        new Command.Choice(SUB_DELETE_USER_ZH, "user")
-                                ),
-                        new OptionData(OptionType.CHANNEL, CommandOptions.CHANNEL, "\u6587\u5b57\u983b\u9053", false)
-                                .setChannelTypes(ChannelType.TEXT),
-                        new OptionData(OptionType.USER, "user", "\u76ee\u6a19\u4f7f\u7528\u8005", false),
-                        new OptionData(OptionType.STRING, "time", "\u6642\u9593\u7bc4\u570d\uff0c\u4f8b\u5982 24h \u6216 13d23h59m59s\uff08\u4e0a\u9650 14d\uff0c\u9810\u8a2d 24h\uff09", false),
-                        new OptionData(OptionType.INTEGER, "amount", "1-99", false).setRequiredRange(1, 99)
-                );
-    }
-
-    // The settings command is now defined directly in buildCommands() without any options.
-
-    private static OptionData localizedOptionName(OptionData option, String zhTwName, String zhCnName) {
-        return option
-                .setNameLocalization(DiscordLocale.CHINESE_TAIWAN, zhTwName)
-                .setNameLocalization(DiscordLocale.CHINESE_CHINA, zhCnName);
-    }
-
-    private static SubcommandData localizedSubcommandName(SubcommandData subcommand, String zhTwName, String zhCnName) {
-        return subcommand
-                .setNameLocalization(DiscordLocale.CHINESE_TAIWAN, zhTwName)
-                .setNameLocalization(DiscordLocale.CHINESE_CHINA, zhCnName);
-    }
-
-
-    private OptionData buildWarningsActionOption(boolean zh) {
-        OptionData option = new OptionData(OptionType.STRING, CommandOptions.ACTION,
-                zh ? "\u8b66\u544a\u7ba1\u7406" : "Manage warning counts", true)
-                .addChoices(
-                        new Command.Choice(zh ? "\u589e\u52a0" : "add", "add"),
-                        new Command.Choice(zh ? "\u6e1b\u5c11" : "remove", "remove"),
-                        new Command.Choice(zh ? "\u67e5\u770b" : "view", "view"),
-                        new Command.Choice(zh ? "\u6e05\u9664" : "clear", "clear")
-                );
-        if (zh) {
-            option.setNameLocalization(DiscordLocale.CHINESE_TAIWAN, "\u9078\u9805");
-            option.setNameLocalization(DiscordLocale.CHINESE_CHINA, "\u9009\u9879");
-        }
-        return option;
-    }
-
-    private OptionData buildAntiDuplicateActionOption(boolean zh) {
-        OptionData option = new OptionData(OptionType.STRING, CommandOptions.ACTION,
-                zh ? "\u9632\u91cd\u8907\u8a0a\u606f\u5075\u6e2c\u8a2d\u5b9a" : "Duplicate message detection settings", true)
-                .addChoices(
-                        new Command.Choice(zh ? SUB_GENERIC_ENABLE_ZH : "enable", "enable"),
-                        new Command.Choice(zh ? SUB_GENERIC_STATUS_ZH : "status", "status")
-                );
-        if (zh) {
-            option.setNameLocalization(DiscordLocale.CHINESE_TAIWAN, "\u9078\u9805");
-            option.setNameLocalization(DiscordLocale.CHINESE_CHINA, "\u9009\u9879");
-        }
-        return option;
-    }
-
-    private SlashCommandData buildWarningsCommand(String commandName) {
-        boolean zh = CommandNames.CMD_WARNINGS_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u7ba1\u7406\u8b66\u544a\u6b21\u6578" : "Manage warning counts")
+    private SlashCommandData buildWarningsCommand() {
+        return slash(CommandNames.CMD_WARNINGS,
+                "\u7ba1\u7406\u8b66\u544a\u6b21\u6578",
+                "\u7ba1\u7406\u8b66\u544a\u6b21\u6570",
+                "Manage warning counts")
                 .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MODERATE_MEMBERS))
                 .addOptions(
-                        buildWarningsActionOption(zh),
-                        new OptionData(OptionType.USER, "user", zh ? "\u76ee\u6a19\u4f7f\u7528\u8005" : "Target user", false),
-                        new OptionData(OptionType.INTEGER, "amount", zh ? "\u8b66\u544a\u6578\u91cf" : "Warning amount", false).setRequiredRange(1, 50)
+                        option(OptionType.STRING, CommandOptions.ACTION, true,
+                                "\u8b66\u544a\u7ba1\u7406\u64cd\u4f5c",
+                                "\u8b66\u544a\u7ba1\u7406\u64cd\u4f5c",
+                                "Warning management action")
+                                .addChoice("add", "add")
+                                .addChoice("remove", "remove")
+                                .addChoice("view", "view")
+                                .addChoice("clear", "clear"),
+                        option(OptionType.USER, CommandOptions.USER, false,
+                                "\u76ee\u6a19\u4f7f\u7528\u8005",
+                                "\u76ee\u6807\u7528\u6237",
+                                "Target user"),
+                        option(OptionType.INTEGER, "amount", false,
+                                "\u8b66\u544a\u6578\u91cf",
+                                "\u8b66\u544a\u6570\u91cf",
+                                "Number of warnings").setRequiredRange(1, 50)
                 );
     }
 
-    private SlashCommandData buildAntiDuplicateCommand(String commandName) {
-        boolean zh = CommandNames.CMD_ANTI_DUPLICATE_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u91cd\u8907\u8a0a\u606f\u5075\u6e2c\u8a2d\u5b9a" : "Duplicate message detection settings")
+    private SlashCommandData buildAntiDuplicateCommand() {
+        return slash(CommandNames.CMD_ANTI_DUPLICATE,
+                "\u91cd\u8907\u8a0a\u606f\u5075\u6e2c\u8a2d\u5b9a",
+                "\u91cd\u590d\u6d88\u606f\u68c0\u6d4b\u8bbe\u7f6e",
+                "Configure duplicate message detection")
                 .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER))
                 .addOptions(
-                        buildAntiDuplicateActionOption(zh),
-                        new OptionData(OptionType.BOOLEAN, CommandOptions.VALUE, "true or false", false)
+                        option(OptionType.STRING, CommandOptions.ACTION, true,
+                                "\u555f\u7528\u5075\u6e2c\u6216\u67e5\u770b\u72c0\u614b",
+                                "\u5f00\u542f\u68c0\u6d4b\u6216\u67e5\u770b\u72b6\u6001",
+                                "Enable detection or check its status")
+                                .addChoice("enable", "enable")
+                                .addChoice("status", "status"),
+                        option(OptionType.BOOLEAN, CommandOptions.VALUE, false,
+                                "\u662f\u5426\u555f\u7528\u5075\u6e2c",
+                                "\u662f\u5426\u542f\u7528\u68c0\u6d4b",
+                                "Whether detection is enabled")
                 );
     }
 
-    private SlashCommandData buildHoneypotCommand(String commandName) {
-        boolean zh = CommandNames.CMD_HONEYPOT_ZH.equals(commandName);
-        return Commands.slash(commandName, zh ? "\u5efa\u7acb\u5bc6\u7f50\u6587\u5b57\u983b\u9053" : "Create a honeypot text channel")
-                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER));
-    }
-
-    private SlashCommandData buildMinecraftStatusCommand(String commandName) {
-        boolean zh = CommandNames.CMD_MINECRAFT_STATUS_ZH.equals(commandName);
-        OptionData addressOption = new OptionData(
-                OptionType.STRING,
-                "address",
-                zh ? "\u4f3a\u670d\u5668\u4f4d\u5740\uff08\u4e0d\u8981\u542b http:// \u6216 https://\uff09" : "Server address (without http:// or https://)",
-                true
-        );
-        OptionData typeOption = new OptionData(OptionType.STRING, "type", zh ? "\u4f3a\u670d\u5668\u985e\u578b" : "Server type", false)
-                .addChoices(
-                        new Command.Choice("JAVA", "JAVA"),
-                        new Command.Choice("BEDROCK", "BEDROCK")
-                );
-        return Commands.slash(commandName, zh ? "\u67e5\u8a62 Minecraft \u4f3a\u670d\u5668\u72c0\u614b" : "Query Minecraft server status")
+    private SlashCommandData buildMinecraftStatusCommand() {
+        OptionData addressOption = option(OptionType.STRING, "address", true,
+                "\u4f3a\u670d\u5668\u4f4d\u5740\uff08\u4e0d\u542b http:// \u6216 https://\uff09",
+                "\u670d\u52a1\u5668\u5730\u5740\uff08\u4e0d\u542b http:// \u6216 https://\uff09",
+                "Server address without http:// or https://");
+        OptionData typeOption = option(OptionType.STRING, "type", false,
+                "\u4f3a\u670d\u5668\u7248\u672c",
+                "\u670d\u52a1\u5668\u7248\u672c",
+                "Server edition")
+                .addChoice("JAVA", "JAVA")
+                .addChoice("BEDROCK", "BEDROCK");
+        return slash(CommandNames.CMD_MINECRAFT_STATUS,
+                "\u67e5\u8a62 Minecraft \u4f3a\u670d\u5668\u72c0\u614b",
+                "\u67e5\u8be2 Minecraft \u670d\u52a1\u5668\u72b6\u6001",
+                "Check the status of a Minecraft server")
                 .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
                 .addOptions(addressOption, typeOption);
+    }
+
+    private static SlashCommandData slash(String name, String zhTw, String zhCn, String en) {
+        return Commands.slash(name, zhTw).setDescriptionLocalizations(descriptionLocalizations(zhCn, en));
+    }
+
+    private static SubcommandData subcommand(String name, String zhTw, String zhCn, String en) {
+        return new SubcommandData(name, zhTw).setDescriptionLocalizations(descriptionLocalizations(zhCn, en));
+    }
+
+    private static OptionData option(OptionType type, String name, boolean required, String zhTw, String zhCn, String en) {
+        return new OptionData(type, name, zhTw, required).setDescriptionLocalizations(descriptionLocalizations(zhCn, en));
+    }
+
+    private static Map<DiscordLocale, String> descriptionLocalizations(String zhCn, String en) {
+        return Map.of(
+                DiscordLocale.CHINESE_CHINA, zhCn,
+                DiscordLocale.ENGLISH_US, en,
+                DiscordLocale.ENGLISH_UK, en
+        );
     }
 }

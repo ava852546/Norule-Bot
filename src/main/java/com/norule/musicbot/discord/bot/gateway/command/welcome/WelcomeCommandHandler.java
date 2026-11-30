@@ -27,7 +27,6 @@ import java.util.function.Supplier;
 
 public final class WelcomeCommandHandler {
     private static final String WELCOME_MODAL_ID = "welcome-modal";
-    private static final String OPTION_WELCOME_CHANNEL_ZH = "頻道";
 
     private final GuildSettingsService settingsService;
     private final Supplier<I18nService> i18n;
@@ -84,9 +83,6 @@ public final class WelcomeCommandHandler {
             }
         }
         var channelOption = event.getOption("channel");
-        if (channelOption == null) {
-            channelOption = event.getOption(OPTION_WELCOME_CHANNEL_ZH);
-        }
         if (channelOption != null) {
             if (channelOption.getAsChannel().getType() != ChannelType.TEXT) {
                 event.reply(i18n.get().t(lang, "settings.validation_expected_text_channel")).setEphemeral(true).queue();

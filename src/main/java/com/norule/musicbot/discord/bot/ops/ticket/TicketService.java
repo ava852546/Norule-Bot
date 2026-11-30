@@ -2,6 +2,8 @@ package com.norule.musicbot.discord.bot.ops.ticket;
 
 import com.norule.musicbot.config.domain.GuildDomainConfigAdapter;
 import com.norule.musicbot.config.domain.TicketConfig;
+import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
+import com.norule.musicbot.discord.bot.gateway.command.CommandOptions;
 import com.norule.musicbot.domain.discord.DiscordEmbedSanitizer;
 import com.norule.musicbot.i18n.*;
 
@@ -10,6 +12,7 @@ import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.IMentionable;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.PermissionOverride;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
@@ -22,6 +25,8 @@ import net.dv8tion.jda.api.events.interaction.component.EntitySelectInteractionE
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.exceptions.PermissionException;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.components.selections.EntitySelectMenu;
@@ -30,8 +35,11 @@ import net.dv8tion.jda.api.components.selections.StringSelectMenu;
 import net.dv8tion.jda.api.components.label.Label;
 import net.dv8tion.jda.api.components.textinput.TextInput;
 import net.dv8tion.jda.api.components.textinput.TextInputStyle;
+import net.dv8tion.jda.api.managers.channel.concrete.TextChannelManager;
 import net.dv8tion.jda.api.modals.Modal;
 import net.dv8tion.jda.api.utils.FileUpload;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.awt.Color;
 import java.nio.file.Files;
@@ -39,11 +47,13 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -52,7 +62,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 public class TicketService {
-    private static final String CMD_TICKET_ZH = "\u5ba2\u670d\u55ae";
+    private static final Logger LOG = LoggerFactory.getLogger(TicketService.class);
+    private static final long VIEW_CHANNEL = Permission.VIEW_CHANNEL.getRawValue();
+    private static final long TICKET_ACCESS = Permission.getRaw(
+            Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND, Permission.MESSAGE_HISTORY);
+    private static final long OWNER_ACCESS = TICKET_ACCESS | Permission.getRaw(
+            Permission.MESSAGE_ATTACH_FILES, Permission.MESSAGE_EMBED_LINKS, Permission.USE_APPLICATION_COMMANDS);
+    private static final long SUPPORT_ACCESS = OWNER_ACCESS | Permission.MESSAGE_MANAGE.getRawValue();
+    private static final long BOT_ACCESS = TICKET_ACCESS | Permission.getRaw(
+            Permission.MESSAGE_ATTACH_FILES, Permission.MESSAGE_EMBED_LINKS, Permission.MANAGE_CHANNEL);
     private static final String OPEN_BUTTON_ID = "ticket_open";
     private static final String OPEN_BUTTON_OPTION_PREFIX = "ticket_open_option_";
     private static final String OPEN_PANEL_SELECT_ID = "ticket_open_panel_select";
@@ -94,6 +112,7 @@ public class TicketService {
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final Map<String, OpenRequest> openRequests = new ConcurrentHashMap<>();
     private final Map<String, ManageRequest> manageRequests = new ConcurrentHashMap<>();
+    private final Map<Long, Set<Long>> addedTicketMembers = new ConcurrentHashMap<>();
     private volatile net.dv8tion.jda.api.JDA jda;
 
     public TicketService(GuildDomainConfigAdapter configAdapter,
@@ -117,6 +136,7 @@ public class TicketService {
         jda = null;
         openRequests.clear();
         manageRequests.clear();
+        addedTicketMembers.clear();
     }
 
     public synchronized void onReady(ReadyEvent event) {
@@ -142,21 +162,24 @@ public class TicketService {
         ticketService.touchTicketMessage(guildId, channelId, event.getAuthor().getIdLong());
     }
 
-        public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
+    void onSlashCommandInteraction(SlashCommandInteractionEvent event, String commandName, String lang) {
         if (event.getGuild() == null) {
             return;
         }
-        String name = canonicalCommandName(event.getName());
-        if (!"ticket".equals(name)) {
+        if (CommandNames.CMD_CLOSE.equals(commandName)) {
+            openCloseModal(event, lang);
             return;
         }
-        String lang = configAdapter.getLanguage(event.getGuild().getIdLong());
         String sub = event.getSubcommandName();
-        if ((sub == null || sub.isBlank()) && event.getOption("action") != null) {
-            sub = event.getOption("action").getAsString();
+        if ((sub == null || sub.isBlank()) && event.getOption(CommandOptions.ACTION) != null) {
+            sub = event.getOption(CommandOptions.ACTION).getAsString();
         }
-        if (sub == null) {
+        if (sub == null || CommandNames.SUB_TICKET_MENU.equals(sub)) {
             openActionMenu(event, lang);
+            return;
+        }
+        if (CommandNames.SUB_TICKET_ADD.equals(sub)) {
+            handleAddMember(event, lang);
             return;
         }
         if (ACTION_ENABLE.equals(sub)) {
@@ -215,29 +238,7 @@ public class TicketService {
             return;
         }
         if (ACTION_CLOSE.equals(sub)) {
-            if (event.getChannelType() != ChannelType.TEXT) {
-                event.reply(i18n.t(lang, "settings.validation_expected_text_channel")).setEphemeral(true).queue();
-                return;
-            }
-            TextChannel channel = event.getChannel().asTextChannel();
-            com.norule.musicbot.TicketService.TicketRecord record = ticketService.getTicket(event.getGuild().getIdLong(), channel.getIdLong());
-            if (record == null || record.isClosed()) {
-                event.reply(i18n.t(lang, "ticket.not_ticket_channel")).setEphemeral(true).queue();
-                return;
-            }
-            if (!canCloseTicket(event.getMember(), record)) {
-                event.reply(i18n.t(lang, "ticket.close_no_permission")).setEphemeral(true).queue();
-                return;
-            }
-            TextInput reasonInput = TextInput.create("reason", TextInputStyle.PARAGRAPH)
-                    .setRequired(false)
-                    .setPlaceholder(i18n.t(lang, "ticket.close_reason_placeholder"))
-                    .setMaxLength(500)
-                    .build();
-            Modal modal = Modal.create(CLOSE_MODAL_PREFIX + channel.getId(), i18n.t(lang, "ticket.close_modal_title"))
-                    .addComponents(Label.of(i18n.t(lang, "ticket.close_modal_label"), reasonInput))
-                    .build();
-            event.replyModal(modal).queue();
+            openCloseModal(event, lang);
             return;
         }
         if (ACTION_LIMIT.equals(sub)) {
@@ -291,7 +292,83 @@ public class TicketService {
         event.reply(i18n.t(lang, "general.unknown_command")).setEphemeral(true).queue();
     }
 
-        public void onButtonInteraction(ButtonInteractionEvent event) {
+    private void openCloseModal(SlashCommandInteractionEvent event, String lang) {
+        if (event.getChannelType() != ChannelType.TEXT) {
+            event.reply(i18n.t(lang, "settings.validation_expected_text_channel")).setEphemeral(true).queue();
+            return;
+        }
+        TextChannel channel = event.getChannel().asTextChannel();
+        var record = ticketService.getTicket(event.getGuild().getIdLong(), channel.getIdLong());
+        if (record == null) {
+            event.reply(i18n.t(lang, "ticket.not_ticket_channel")).setEphemeral(true).queue();
+            return;
+        }
+        if (!canCloseTicket(event.getMember(), record)) {
+            event.reply(i18n.t(lang, "ticket.close_no_permission")).setEphemeral(true).queue();
+            return;
+        }
+        event.replyModal(buildCloseModal(channel, lang)).queue();
+    }
+
+    private Modal buildCloseModal(TextChannel channel, String lang) {
+        TextInput reasonInput = TextInput.create("reason", TextInputStyle.PARAGRAPH)
+                .setRequired(false)
+                .setPlaceholder(i18n.t(lang, "ticket.close_reason_placeholder"))
+                .setMaxLength(500)
+                .build();
+        return Modal.create(CLOSE_MODAL_PREFIX + channel.getId(), i18n.t(lang, "ticket.close_modal_title"))
+                .addComponents(Label.of(i18n.t(lang, "ticket.close_modal_label"), reasonInput))
+                .build();
+    }
+
+    private void handleAddMember(SlashCommandInteractionEvent event, String lang) {
+        if (event.getChannelType() != ChannelType.TEXT) {
+            event.reply(i18n.t(lang, "settings.validation_expected_text_channel")).setEphemeral(true).queue();
+            return;
+        }
+        var option = event.getOption(CommandOptions.USER);
+        Member target = option == null ? null : option.getAsMember();
+        if (target == null) {
+            event.reply(i18n.t(lang, "ticket.add_invalid_member")).setEphemeral(true).queue();
+            return;
+        }
+        Guild guild = event.getGuild();
+        TextChannel channel = event.getChannel().asTextChannel();
+        Member actor = event.getMember();
+        event.deferReply(true).queue(hook -> submitWork(() -> {
+            String result = addTicketMember(guild, channel, actor, target);
+            hook.editOriginal(i18n.t(lang, result, Map.of("user", target.getAsMention())))
+                    .setAllowedMentions(List.of()).queue();
+        }));
+    }
+
+    String addTicketMember(Guild guild, TextChannel channel, Member actor, Member target) {
+        long channelId = channel.getIdLong();
+        var record = ticketService.getTicket(guild.getIdLong(), channelId);
+        if (record == null) {
+            return "ticket.not_ticket_channel";
+        }
+        if (record.isClosed()) {
+            return "ticket.add_closed";
+        }
+        if (!canCloseTicket(actor, record)) {
+            return "ticket.add_no_permission";
+        }
+        if (target.getGuild().getIdLong() != guild.getIdLong()) {
+            return "ticket.add_invalid_member";
+        }
+        try {
+            channel.upsertPermissionOverride(target).grant(OWNER_ACCESS).timeout(30, TimeUnit.SECONDS).complete();
+            addedTicketMembers.computeIfAbsent(channelId, ignored -> new HashSet<>()).add(target.getIdLong());
+            return "ticket.add_success";
+        } catch (ErrorResponseException | PermissionException | CompletionException | IllegalStateException | RejectedExecutionException error) {
+            LOG.warn("Ticket member update failed: guildId={}, channelId={}, error={}",
+                    guild.getIdLong(), channelId, error.getClass().getSimpleName());
+            return "ticket.channel_update_failed";
+        }
+    }
+
+    public void onButtonInteraction(ButtonInteractionEvent event) {
         if (event.getGuild() == null) {
             return;
         }
@@ -355,7 +432,7 @@ public class TicketService {
                 return;
             }
             com.norule.musicbot.TicketService.TicketRecord record = ticketService.getTicket(event.getGuild().getIdLong(), channel.getIdLong());
-            if (record == null || record.isClosed()) {
+            if (record == null) {
                 event.reply(i18n.t(lang, "ticket.not_ticket_channel")).setEphemeral(true).queue();
                 return;
             }
@@ -363,15 +440,7 @@ public class TicketService {
                 event.reply(i18n.t(lang, "ticket.close_no_permission")).setEphemeral(true).queue();
                 return;
             }
-            TextInput reasonInput = TextInput.create("reason", TextInputStyle.PARAGRAPH)
-                    .setRequired(false)
-                    .setPlaceholder(i18n.t(lang, "ticket.close_reason_placeholder"))
-                    .setMaxLength(500)
-                    .build();
-            Modal modal = Modal.create(CLOSE_MODAL_PREFIX + channel.getId(), i18n.t(lang, "ticket.close_modal_title"))
-                    .addComponents(Label.of(i18n.t(lang, "ticket.close_modal_label"), reasonInput))
-                    .build();
-            event.replyModal(modal).queue();
+            event.replyModal(buildCloseModal(channel, lang)).queue();
             return;
         }
         if (id.startsWith(REOPEN_BUTTON_PREFIX)) {
@@ -390,7 +459,7 @@ public class TicketService {
             }
             long channelId = parseChannelIdFromButton(id, REOPEN_BUTTON_PREFIX, channel.getIdLong());
             com.norule.musicbot.TicketService.TicketRecord record = ticketService.getTicket(event.getGuild().getIdLong(), channelId);
-            if (record == null) {
+            if (record == null || !record.isClosed() || channelId != channel.getIdLong()) {
                 event.reply(i18n.t(lang, "ticket.not_ticket_channel")).setEphemeral(true).queue();
                 return;
             }
@@ -399,9 +468,8 @@ public class TicketService {
                 return;
             }
             event.reply(i18n.t(lang, "ticket.reopening")).setEphemeral(true).queue(
-                    success -> submitWork(() -> reopenTicketChannel(event.getGuild(), channel, record)),
-                    error -> {
-                    }
+                    hook -> submitWork(() -> reopenTicketChannel(event.getGuild(), channel, record,
+                            key -> hook.editOriginal(i18n.t(lang, key)).queue()))
             );
             return;
         }
@@ -618,7 +686,7 @@ public class TicketService {
             }
             TextChannel channel = event.getChannel().asTextChannel();
             com.norule.musicbot.TicketService.TicketRecord record = ticketService.getTicket(event.getGuild().getIdLong(), channel.getIdLong());
-            if (record == null || record.isClosed()) {
+            if (record == null) {
                 event.editMessageEmbeds(actionResultEmbed(lang, i18n.t(lang, "ticket.not_ticket_channel"), new Color(231, 76, 60)).build())
                         .setComponents()
                         .queue();
@@ -630,15 +698,7 @@ public class TicketService {
                         .queue();
                 return;
             }
-            TextInput reasonInput = TextInput.create("reason", TextInputStyle.PARAGRAPH)
-                    .setRequired(false)
-                    .setPlaceholder(i18n.t(lang, "ticket.close_reason_placeholder"))
-                    .setMaxLength(500)
-                    .build();
-            Modal modal = Modal.create(CLOSE_MODAL_PREFIX + channel.getId(), i18n.t(lang, "ticket.close_modal_title"))
-                    .addComponents(Label.of(i18n.t(lang, "ticket.close_modal_label"), reasonInput))
-                    .build();
-            event.replyModal(modal).queue();
+            event.replyModal(buildCloseModal(channel, lang)).queue();
             return;
         }
         if (ACTION_LIMIT.equals(action)) {
@@ -866,7 +926,7 @@ public class TicketService {
             }
             TextChannel channel = event.getChannel().asTextChannel();
             com.norule.musicbot.TicketService.TicketRecord record = ticketService.getTicket(event.getGuild().getIdLong(), channel.getIdLong());
-            if (record == null || record.isClosed()) {
+            if (record == null) {
                 event.reply(i18n.t(lang, "ticket.not_ticket_channel")).setEphemeral(true).queue();
                 return;
             }
@@ -875,8 +935,11 @@ public class TicketService {
                 return;
             }
             String reason = event.getValue("reason") == null ? "" : event.getValue("reason").getAsString().trim();
-            event.reply(i18n.t(lang, "ticket.closing")).setEphemeral(true).queue();
-            submitWork(() -> closeTicketChannel(event.getGuild(), channel, record, event.getUser().getAsTag(), event.getUser().getIdLong(), reason, false));
+            event.reply(i18n.t(lang, "ticket.closing")).setEphemeral(true).queue(
+                    hook -> submitWork(() -> closeTicketChannel(event.getGuild(), channel, record,
+                            event.getUser().getAsTag(), event.getUser().getIdLong(), reason, false,
+                            key -> hook.editOriginal(i18n.t(lang, key)).queue()))
+            );
             return;
         }
         if (LIMIT_MODAL_ID.equals(modalId)) {
@@ -1290,28 +1353,14 @@ public class TicketService {
         createAction = createAction.addRolePermissionOverride(
                 guild.getPublicRole().getIdLong(),
                 0L,
-                Permission.getRaw(Permission.VIEW_CHANNEL)
+                VIEW_CHANNEL
         ).addMemberPermissionOverride(
                 member.getIdLong(),
-                Permission.getRaw(
-                        Permission.VIEW_CHANNEL,
-                        Permission.MESSAGE_SEND,
-                        Permission.MESSAGE_HISTORY,
-                        Permission.MESSAGE_ATTACH_FILES,
-                        Permission.MESSAGE_EMBED_LINKS,
-                        Permission.USE_APPLICATION_COMMANDS
-                ),
+                OWNER_ACCESS,
                 0L
         ).addMemberPermissionOverride(
                 guild.getSelfMember().getIdLong(),
-                Permission.getRaw(
-                        Permission.VIEW_CHANNEL,
-                        Permission.MESSAGE_SEND,
-                        Permission.MESSAGE_HISTORY,
-                        Permission.MESSAGE_ATTACH_FILES,
-                        Permission.MESSAGE_EMBED_LINKS,
-                        Permission.MANAGE_CHANNEL
-                ),
+                BOT_ACCESS,
                 0L
         );
 
@@ -1322,15 +1371,7 @@ public class TicketService {
             }
             createAction = createAction.addRolePermissionOverride(
                     supportRole.getIdLong(),
-                    Permission.getRaw(
-                            Permission.VIEW_CHANNEL,
-                            Permission.MESSAGE_SEND,
-                            Permission.MESSAGE_HISTORY,
-                            Permission.MESSAGE_ATTACH_FILES,
-                            Permission.MESSAGE_EMBED_LINKS,
-                            Permission.MESSAGE_MANAGE,
-                            Permission.USE_APPLICATION_COMMANDS
-                    ),
+                    SUPPORT_ACCESS,
                     0L
             );
         }
@@ -1342,11 +1383,7 @@ public class TicketService {
             if (role.hasPermission(Permission.MANAGE_SERVER)) {
                 createAction = createAction.addRolePermissionOverride(
                         role.getIdLong(),
-                        Permission.getRaw(
-                                Permission.VIEW_CHANNEL,
-                                Permission.MESSAGE_SEND,
-                                Permission.MESSAGE_HISTORY
-                        ),
+                        TICKET_ACCESS,
                         0L
                 );
             }
@@ -1367,10 +1404,13 @@ public class TicketService {
                 summary
         );
         String welcome = applyWelcomeTemplate(resolveWelcomeMessage(cfg, option, lang), member.getAsMention(), finalType, summary, lang);
+        String commandHelp = "\n\n" + i18n.t(lang, "ticket.open_command_help");
+        String description = DiscordEmbedSanitizer.truncate(welcome,
+                DiscordEmbedSanitizer.DESCRIPTION_MAX_LENGTH - commandHelp.length()) + commandHelp;
         EmbedBuilder welcomeEmbed = new EmbedBuilder()
                 .setColor(new Color(88, 101, 242))
                 .setTitle(DiscordEmbedSanitizer.sanitizeTitle(resolvePanelTitle(cfg, option, lang)))
-                .setDescription(DiscordEmbedSanitizer.sanitizeDescription(welcome))
+                .setDescription(DiscordEmbedSanitizer.sanitizeDescription(description))
                 .addField(
                         DiscordEmbedSanitizer.sanitizeFieldName(i18n.t(lang, "ticket.field_type")),
                         DiscordEmbedSanitizer.sanitizeFieldValue(finalType),
@@ -1395,36 +1435,24 @@ public class TicketService {
         ticketService.touchTicketMessage(guild.getIdLong(), channel.getIdLong(), member.getIdLong());
     }
 
-    private void closeTicketChannel(Guild guild,
-                                    TextChannel channel,
-                                    com.norule.musicbot.TicketService.TicketRecord record,
-                                    String closedBy,
-                                    Long closedByUserId,
-                                    String reason,
-                                    boolean autoClosed) {
-        if (guild == null || channel == null || record == null) {
+    void closeTicketChannel(Guild guild, TextChannel channel, com.norule.musicbot.TicketService.TicketRecord record,
+                            String closedBy, Long closedByUserId, String reason, boolean autoClosed, Consumer<String> reply) {
+        var current = ticketService.getTicket(guild.getIdLong(), channel.getIdLong());
+        if (current == null || current.isClosed() != record.isClosed() || current.getClosedAt() != record.getClosedAt()) {
+            reply.accept("ticket.not_ticket_channel");
+            return;
+        }
+        if (autoClosed && current.getLastInteractionAt() != record.getLastInteractionAt()) {
             return;
         }
         String lang = configAdapter.getLanguage(guild.getIdLong());
-        TicketCategoryPair categories = ensureTicketCategories(guild, lang);
-        if (categories.closedCategory != null) {
-            channel.getManager().setParent(categories.closedCategory).queue(success -> {
-            }, error -> {
-            });
+        if (!updateTicketChannelAccess(guild, channel, current.getOwnerId(), true, lang)) {
+            reply.accept("ticket.channel_update_failed");
+            return;
         }
-
-        channel.upsertPermissionOverride(guild.getPublicRole())
-                .deny(Permission.VIEW_CHANNEL)
-                .queue(success -> {
-                }, error -> {
-                });
-        Member owner = guild.getMemberById(record.getOwnerId());
-        if (owner != null) {
-            channel.upsertPermissionOverride(owner)
-                    .deny(Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND, Permission.MESSAGE_HISTORY)
-                    .queue(success -> {
-                    }, error -> {
-                    });
+        if (current.isClosed()) {
+            reply.accept("ticket.closed_access_updated");
+            return;
         }
 
         String finalReason = reason == null || reason.isBlank()
@@ -1436,7 +1464,7 @@ public class TicketService {
                 finalReason,
                 autoClosed ? null : closedByUserId
         );
-        Path transcriptFile = ticketService.writeTranscriptHtml(guild.getIdLong(), guild.getName(), channel, closedRecord == null ? record : closedRecord, closedBy);
+        Path transcriptFile = ticketService.writeTranscriptHtml(guild.getIdLong(), guild.getName(), channel, closedRecord == null ? current : closedRecord, closedBy);
         if (transcriptFile != null) {
             ticketService.setTranscriptPath(guild.getIdLong(), channel.getIdLong(), transcriptFile.toAbsolutePath().normalize().toString());
         }
@@ -1461,15 +1489,16 @@ public class TicketService {
                     .addFiles(FileUpload.fromData(transcriptFile.toFile()))
                     .queue(msg -> {
                         String transcriptUrl = msg.getAttachments().isEmpty() ? "" : msg.getAttachments().get(0).getUrl();
-                        notifyParticipantsByDm(guild, closedRecord == null ? record : closedRecord, transcriptFile, transcriptUrl, lang);
+                        notifyParticipantsByDm(guild, closedRecord == null ? current : closedRecord, transcriptFile, transcriptUrl, lang);
                         sendClosedManageActions(guild, channel, lang);
                     }, error -> channel.sendMessageEmbeds(closedEmbed.build()).queue(s -> sendClosedManageActions(guild, channel, lang)));
         } else {
             channel.sendMessageEmbeds(closedEmbed.build()).queue(s -> {
-                notifyParticipantsByDm(guild, closedRecord == null ? record : closedRecord, null, "", lang);
+                notifyParticipantsByDm(guild, closedRecord == null ? current : closedRecord, null, "", lang);
                 sendClosedManageActions(guild, channel, lang);
             });
         }
+        reply.accept("ticket.closed_title");
     }
 
     private void sendClosedManageActions(Guild guild, TextChannel channel, String lang) {
@@ -1486,60 +1515,96 @@ public class TicketService {
                 });
     }
 
-    private void reopenTicketChannel(Guild guild, TextChannel channel, com.norule.musicbot.TicketService.TicketRecord record) {
-        if (guild == null || channel == null || record == null) {
+    void reopenTicketChannel(Guild guild, TextChannel channel, com.norule.musicbot.TicketService.TicketRecord record,
+                             Consumer<String> reply) {
+        var current = ticketService.getTicket(guild.getIdLong(), channel.getIdLong());
+        if (current == null || !current.isClosed() || current.getClosedAt() != record.getClosedAt()) {
+            reply.accept("ticket.not_ticket_channel");
             return;
         }
         String lang = configAdapter.getLanguage(guild.getIdLong());
-        TicketCategoryPair categories = ensureTicketCategories(guild, lang);
-        if (categories.openCategory != null) {
-            channel.getManager().setParent(categories.openCategory).queue(success -> {
-            }, error -> {
-            });
-        }
-        channel.upsertPermissionOverride(guild.getPublicRole())
-                .deny(Permission.VIEW_CHANNEL)
-                .queue(success -> {
-                }, error -> {
-                });
-        Member owner = guild.getMemberById(record.getOwnerId());
-        if (owner != null) {
-            channel.upsertPermissionOverride(owner)
-                    .grant(
-                            Permission.VIEW_CHANNEL,
-                            Permission.MESSAGE_SEND,
-                            Permission.MESSAGE_HISTORY,
-                            Permission.MESSAGE_ATTACH_FILES,
-                            Permission.MESSAGE_EMBED_LINKS,
-                            Permission.USE_APPLICATION_COMMANDS
-                    )
-                    .queue(success -> {
-                    }, error -> {
-                    });
-        }
-        for (Long roleId : configAdapter.getTicket(guild.getIdLong()).getSupportRoleIds()) {
-            Role supportRole = guild.getRoleById(roleId);
-            if (supportRole == null || supportRole.isPublicRole()) {
-                continue;
-            }
-            channel.upsertPermissionOverride(supportRole)
-                    .grant(
-                            Permission.VIEW_CHANNEL,
-                            Permission.MESSAGE_SEND,
-                            Permission.MESSAGE_HISTORY,
-                            Permission.MESSAGE_ATTACH_FILES,
-                            Permission.MESSAGE_EMBED_LINKS,
-                            Permission.MESSAGE_MANAGE,
-                            Permission.USE_APPLICATION_COMMANDS
-                    )
-                    .queue(success -> {
-                    }, error -> {
-                    });
+        if (!updateTicketChannelAccess(guild, channel, current.getOwnerId(), false, lang)) {
+            reply.accept("ticket.channel_update_failed");
+            return;
         }
         ticketService.reopenTicket(guild.getIdLong(), record.getChannelId());
         channel.sendMessage(i18n.t(lang, "ticket.reopened")).queue(success -> {
         }, error -> {
         });
+        reply.accept("ticket.reopened");
+    }
+
+    private boolean updateTicketChannelAccess(Guild guild, TextChannel channel, long ownerId, boolean closed, String lang) {
+        try {
+            TicketCategoryPair categories = ensureTicketCategories(guild, lang);
+            Category parent = closed ? categories.closedCategory : categories.openCategory;
+            List<Long> supportRoleIds = configAdapter.getTicket(guild.getIdLong()).getSupportRoleIds();
+            TextChannelManager manager = configureTicketChannelAccess(guild, channel, ownerId, closed, supportRoleIds);
+            if (parent != null) {
+                manager.setParent(parent);
+            }
+            // Send the category and overwrites together and wait before changing the stored ticket state.
+            manager.timeout(30, TimeUnit.SECONDS).complete();
+            return true;
+        } catch (ErrorResponseException | PermissionException | CompletionException | IllegalStateException | RejectedExecutionException error) {
+            Object detail = error instanceof ErrorResponseException response ? response.getErrorResponse()
+                    : error instanceof PermissionException missing ? missing.getPermission() : error.getClass().getSimpleName();
+            LOG.warn("Ticket channel update failed: guildId={}, channelId={}, closed={}, error={}",
+                    guild.getIdLong(), channel.getIdLong(), closed, detail);
+            return false;
+        }
+    }
+
+    private static TextChannelManager configureTicketChannelAccess(Guild guild, TextChannel channel, long ownerId,
+                                                                   boolean closed, List<Long> supportRoleIds) {
+        TextChannelManager manager = channel.getManager();
+        Map<Long, PermissionOverride> overrides = new HashMap<>();
+        for (PermissionOverride override : channel.getPermissionOverrides()) {
+            overrides.put(override.getIdLong(), override);
+        }
+
+        long publicRoleId = guild.getPublicRole().getIdLong();
+        long botId = guild.getSelfMember().getIdLong();
+        updateTicketOverride(manager, overrides.remove(publicRoleId), publicRoleId, false, 0L, VIEW_CHANNEL, 0L);
+        updateTicketOverride(manager, overrides.remove(botId), botId, true, BOT_ACCESS, 0L, 0L);
+        // A member-level denial would also block an owner who holds a support role.
+        updateTicketOverride(manager, overrides.remove(ownerId), ownerId, true,
+                closed ? 0L : OWNER_ACCESS, 0L, closed ? TICKET_ACCESS : 0L);
+
+        for (Role role : guild.getRoles()) {
+            if (role.isPublicRole()) {
+                continue;
+            }
+            long roleId = role.getIdLong();
+            long allow = supportRoleIds.contains(roleId) ? SUPPORT_ACCESS : 0L;
+            if (allow == 0L && (role.hasPermission(Permission.MANAGE_SERVER) || role.hasPermission(Permission.MANAGE_CHANNEL))) {
+                allow = TICKET_ACCESS;
+            }
+            if (allow != 0L) {
+                updateTicketOverride(manager, overrides.remove(roleId), roleId, false, allow, 0L, 0L);
+            }
+        }
+        for (PermissionOverride override : overrides.values()) {
+            if ((override.getAllowedRaw() & VIEW_CHANNEL) != 0L) {
+                updateTicketOverride(manager, override, override.getIdLong(), override.isMemberOverride(), 0L, 0L, VIEW_CHANNEL);
+            }
+        }
+        return manager;
+    }
+
+    private static void updateTicketOverride(TextChannelManager manager, PermissionOverride existing, long id, boolean member,
+                                             long grant, long deny, long inherit) {
+        long previousAllowed = existing == null ? 0L : existing.getAllowedRaw();
+        long previousDenied = existing == null ? 0L : existing.getDeniedRaw();
+        long allowed = (previousAllowed & ~(deny | inherit)) | grant;
+        long denied = (previousDenied & ~(grant | inherit)) | deny;
+        if ((allowed | denied) == 0L) {
+            manager.removePermissionOverride(id);
+        } else if (member) {
+            manager.putMemberPermissionOverride(id, allowed, denied);
+        } else {
+            manager.putRolePermissionOverride(id, allowed, denied);
+        }
     }
 
     private void deleteTicketChannel(Guild guild, TextChannel channel, long channelId) {
@@ -1598,10 +1663,8 @@ public class TicketService {
         if (member == null || record == null) {
             return false;
         }
-        return member.getIdLong() == record.getOwnerId()
-                || member.hasPermission(Permission.MANAGE_CHANNEL)
-                || member.hasPermission(Permission.MANAGE_SERVER)
-                || isSupportMember(member, member.getGuild().getIdLong());
+        return (!record.isClosed() && member.getIdLong() == record.getOwnerId())
+                || canManageClosedActions(member, member.getGuild().getIdLong());
     }
 
     private boolean canManageClosedActions(Member member, long guildId) {
@@ -1703,7 +1766,7 @@ public class TicketService {
                     ticketService.closeTicket(guild.getIdLong(), record.getChannelId(), "Auto closed (channel missing)");
                     continue;
                 }
-                closeTicketChannel(guild, channel, record, "AutoClose", null, "", true);
+                closeTicketChannel(guild, channel, record, "AutoClose", null, "", true, ignored -> {});
             }
         }
     }
@@ -1815,10 +1878,6 @@ public class TicketService {
             return configured.trim();
         }
         return fallback == null ? "" : fallback;
-    }
-
-    private String canonicalCommandName(String name) {
-        return CMD_TICKET_ZH.equals(name) ? "ticket" : name;
     }
 
     private String boolText(String lang, boolean value) {

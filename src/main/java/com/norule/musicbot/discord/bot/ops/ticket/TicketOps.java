@@ -1,5 +1,6 @@
 package com.norule.musicbot.discord.bot.ops.ticket;
 
+import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
@@ -36,10 +37,10 @@ public final class TicketOps {
     }
 
     public boolean handleSlash(SlashCommandInteractionEvent event, String commandName, String lang) {
-        if (!"ticket".equals(commandName)) {
+        if (!CommandNames.CMD_TICKET.equals(commandName) && !CommandNames.CMD_CLOSE.equals(commandName)) {
             return false;
         }
-        commandHandler.handle(event);
+        commandHandler.handle(event, commandName, lang);
         return true;
     }
 

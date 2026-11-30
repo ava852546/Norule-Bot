@@ -27,8 +27,6 @@ import java.util.concurrent.ConcurrentHashMap;
 public class MessageStatsEventService {
     private static final int PAGE_SIZE = 10;
     private static final int QUERY_LIMIT = 100;
-    private static final String CMD_STATS_ZH = "\u7d71\u8a08";
-    private static final String CMD_LEADERBOARD_ZH = "\u6392\u884c\u699c";
     private static final String LEADERBOARD_SELECT_ID = "stats:leaderboard:type";
     private static final String LEADERBOARD_PAGE_BTN_PREFIX = "stats:leaderboard:page:";
     private static final String LEADERBOARD_REFRESH_BTN_PREFIX = "stats:leaderboard:refresh:";
@@ -81,11 +79,11 @@ public class MessageStatsEventService {
         }
         rememberLang(event.getGuild().getIdLong(), event.getUserLocale());
         String command = event.getName();
-        if ("stats".equals(command) || CMD_STATS_ZH.equals(command)) {
+        if ("stats".equals(command)) {
             handleStats(event);
             return;
         }
-        if ("top".equals(command) || CMD_LEADERBOARD_ZH.equals(command)) {
+        if ("top".equals(command)) {
             handleLeaderboard(event);
         }
     }

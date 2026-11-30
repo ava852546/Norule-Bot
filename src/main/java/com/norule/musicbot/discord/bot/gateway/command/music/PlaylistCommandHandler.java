@@ -66,7 +66,7 @@ public final class PlaylistCommandHandler implements AutoCloseable {
 
     public void handlePlaylistSlash(SlashCommandInteractionEvent event, String lang) {
         DeferredInteractionResponse.acknowledge(event, () -> event.deferReply(true), "EPHEMERAL", "playlist",
-                interactionWork.deadlines(), "load".equals(routeMapper.canonicalPlaylistSubcommand(event.getSubcommandName()))
+                interactionWork.deadlines(), "load".equals(event.getSubcommandName())
                         ? java.time.Duration.ofMinutes(11) : java.time.Duration.ofSeconds(60),
                 hook -> hook.editOriginal(owner.musicText(lang, "playlist_operation_failed")),
                 response -> interactionWork.command(() -> response.run(() -> dispatchPlaylistSlash(event, lang, response))));
@@ -74,7 +74,7 @@ public final class PlaylistCommandHandler implements AutoCloseable {
 
     private void dispatchPlaylistSlash(SlashCommandInteractionEvent event, String lang, DeferredInteractionResponse interactionResponse) {
         owner.logCommandUsage(event.getGuild(), event.getMember(), "/" + routeMapper.buildSlashRoute(event), event.getChannel().getIdLong());
-        String sub = routeMapper.canonicalPlaylistSubcommand(event.getSubcommandName());
+        String sub = event.getSubcommandName();
         if (sub == null || sub.isBlank()) {
             replyPlaylistListOverview(event, lang, interactionResponse);
             return;
@@ -682,7 +682,7 @@ public final class PlaylistCommandHandler implements AutoCloseable {
     public void handlePlaylistAutocomplete(CommandAutoCompleteInteractionEvent event) {
         long createdAt = event.getTimeCreated().toInstant().toEpochMilli();
         if (!interactionWork.claim(event.getIdLong(), createdAt, event.isAcknowledged())) return;
-        String sub = routeMapper.canonicalPlaylistSubcommand(event.getSubcommandName());
+        String sub = event.getSubcommandName();
         String focused = event.getFocusedOption().getValue().toLowerCase(Locale.ROOT).trim();
         long guildId = event.getGuild() == null ? 0L : event.getGuild().getIdLong();
         long startedAt = System.currentTimeMillis();

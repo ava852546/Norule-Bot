@@ -1,6 +1,5 @@
 package com.norule.musicbot.discord.bot.gateway.command.music;
 
-import com.norule.musicbot.discord.bot.gateway.command.routing.DiscordCommandRouteMapper;
 import com.norule.musicbot.domain.music.MusicDataService;
 import com.norule.musicbot.domain.music.MusicPlayerService;
 import com.norule.musicbot.i18n.I18nService;
@@ -19,7 +18,6 @@ public class MusicStatsCommandHandler {
     private final MusicTextResolver textResolver;
     private final Supplier<I18nService> i18n;
     private final MusicPlayerService musicService;
-    private final DiscordCommandRouteMapper routeMapper = new DiscordCommandRouteMapper();
 
     public MusicStatsCommandHandler(MusicTextResolver textResolver, Supplier<I18nService> i18n, MusicPlayerService musicService) {
         this.textResolver = textResolver;
@@ -37,7 +35,7 @@ public class MusicStatsCommandHandler {
     }
 
     public void handleMusicSlash(SlashCommandInteractionEvent event, String lang) {
-        String sub = routeMapper.canonicalMusicSubcommand(event.getSubcommandName());
+        String sub = event.getSubcommandName();
         if (sub == null || sub.isBlank()) {
             event.replyEmbeds(musicStatsEmbed(event.getGuild(), lang).build()).queue();
             return;

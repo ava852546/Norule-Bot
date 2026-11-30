@@ -202,13 +202,13 @@ music:
   playlist_name_conflict: "歌单 `{name}` 已存在，由 `{owner}` 创建。请更改名称。"
   playlist_delete_not_owner: "歌单 `{name}` 由 `{owner}` 创建，只有创建者可以删除或覆盖。"
   playlist_track_remove_confirm_title: "删除歌单歌曲"
-  playlist_track_remove_confirm_desc: "确定要从歌单 `{name}` 删除第 {index} 首歌吗？\n`{title}`\n\n提示：请先使用 `/歌单 查看 name:{name}` 确认编号。"
+  playlist_track_remove_confirm_desc: "确定要从歌单 `{name}` 删除第 {index} 首歌吗？\n`{title}`\n\n提示：请先使用 `/playlist view name:{name}` 确认编号。"
   playlist_track_remove_success: "已从歌单 `{name}` 删除第 {index} 首：`{title}`（剩余 `{count}` 首）。"
   playlist_track_remove_cancelled: "已取消删除歌单歌曲。"
   playlist_track_remove_expired: "此操作已过期，请重新执行指令。"
   playlist_track_remove_not_owner: "歌单 `{name}` 由 `{owner}` 创建，只有创建者可以编辑歌单内容。"
   playlist_track_remove_invalid_index: "歌曲编号 `{index}` 无效，此歌单共有 `{count}` 首。"
-  playlist_track_remove_hint: "请先使用 `/歌单 查看 name:{name}` 查看歌曲编号，再重新尝试删除。"
+  playlist_track_remove_hint: "请先使用 `/playlist view name:{name}` 查看歌曲编号，再重新尝试删除。"
   playlist_title: "已保存歌单"
   playlist_desc: "这个服务器已保存的歌单。"
   playlist_field: "歌单列表"
@@ -245,70 +245,59 @@ help:
   category_general: "常规"
   content_music: |
     主要播放
-    `/join`、`/play query:<keyword or URL>`、`/music-panel`
-    `/加入`、`/播放 query:<关键词或URL>`、`/音樂面板`
+    `/join`、`/play query:<关键词或网址>`、`/music-panel`
 
     播放控制
     `/skip`、`/stop`、`/leave`、`/repeat mode:<off|single|all>`
-    `/跳過`、`/停止`、`/離開`、`/循環`
 
     音量与信息
     `/volume value:<1-100>`、`/history`、`/music stats`
-    `/音量 value:<1-100>`、`/播放歷史`、`/音樂 統計`
 
     歌单
     `/playlist save|load|add|delete|list|view|remove-track|export|import`
-    `/歌單 儲存|載入|新增歌曲|刪除|列表|查看|刪除歌曲|匯出|匯入`
 
     功能介绍
     音乐面板支持播放控制、音量调整、循环模式、自动推荐、封面显示、播放历史与音乐统计。
   content_settings: |
     服务器设置
-    `/settings` 或 `/設定` 会打开交互式设置菜单。
+    `/settings` 会打开交互式设置菜单。
     可从菜单管理信息、重载、重置、模板、模块、日志、音乐、两种接龙游戏与语言。
 
     欢迎消息
     `/welcome`
     `/welcome action:enable|status`
-    `/welcome channel:<text-channel>`
-    `/歡迎訊息`
-    `/歡迎訊息 action:啟用|狀態`
-    `/歡迎訊息 頻道:<文字頻道>`
+    `/welcome channel:<文字频道>`
 
     功能介绍
     可管理模块开关、通知模板、日志频道、音乐设置、数字接龙、语言与欢迎消息内容。
   content_moderation: |
     消息清理
     `/delete-messages type:<channel|user> [channel] [user] [time] [amount]`
-    `/刪除訊息 type:<channel|user> [頻道] [user] [time] [amount]`
 
     警告系统
     `/warnings action:add|remove|view|clear`
-    `/警告 action:增加|減少|查看|清除`
 
     防刷屏
     `/anti-duplicate action:enable|status`
-    `/防洗頻 action:啟用|狀態`
 
     功能介绍
     可快速清理消息、管理警告记录，并检查或启用重复消息检测。
   content_private_room: |
     触发设置
-    打开 `/settings` 或 `/設定`，再从音乐设置选择私人包厢触发语音频道。
+    打开 `/settings`，再从音乐设置选择私人包厢触发语音频道。
 
     包厢控制
     `/private-room-settings`
-    `/包廂設定`
 
     可用操作
     上锁、解锁、设置人数上限、重命名、转让房主。
   content_game: |
     状态指令
-    `/number-chain`、`/數字接龍`
-    `/wordchain`、`/英文接龍`
+    `/number-chain`
+    `/wordchain`
 
     游戏设置
-    打开 `/settings` 或 `/設定`，再选择数字接龙或英文接龙。
+    打开 `/settings`，再选择数字接龙或英文接龙。
 
     可用操作
     - 设置文字频道
@@ -321,16 +310,17 @@ help:
     - 输入错误会将进度重置回 1
   content_ticket: |
     客服单管理
-    `/ticket` 或 `/客服單` 会打开交互式客服单菜单。
+    `/ticket menu` 会打开交互式工单菜单。
+    使用 `/ticket add user:<成员>` 将成员加入当前工单，或用 `/close` 关闭工单。
 
     功能介绍
     可发送客服单面板、关闭客服单、设置每位用户上限、管理黑名单，并支持交互菜单与输入窗口。
   content_general: |
-    - `/help`、`/說明`：帮助；`/ping`、`/延遲`：延迟
+    - `/help`：帮助；`/ping`：延迟
     - `/user-info`、`/role-info`、`/server-info`：Discord 信息
     - `/stats`、`/top`：活动统计与排行榜
     - `/url`、`/mcstatus`、`/report`：短网址、Minecraft 状态与反馈
-    - 打开 `/settings` 或 `/設定` 切换语言及管理服务器设置
+    - 打开 `/settings` 切换语言及管理服务器设置
   tip_title: "快速提示"
   tip_body: "可使用下拉菜单或下方按钮，在常规、音乐、设置、管理、私人包厢、游戏、客服单之间快速切换。"
 
@@ -754,7 +744,18 @@ word_chain:
   rules_summary: "成员必须发送以上一个单词结尾字母开头的有效英文单词；重复使用过的单词不允许。"
 
 ticket:
-  disabled: "工单系统当前已停用。请使用 `/設定 選項:模組開關` 开启工单功能。"
+  action_menu_title: "工单管理"
+  action_menu_desc: "请从下方菜单选择要执行的操作。"
+  action_menu_placeholder: "选择工单操作"
+  action_enable_desc: "启用或停用此服务器的工单功能。"
+  action_status_desc: "查看启用状态、面板频道、开单上限和黑名单人数。"
+  action_panel_desc: "选择文字频道并发送工单面板。"
+  action_close_desc: "关闭当前频道的工单。"
+  action_limit_desc: "设置每位用户可同时开启的工单数量。"
+  action_blacklist_add_desc: "禁止指定用户创建工单。"
+  action_blacklist_remove_desc: "解除指定用户的开单限制。"
+  action_blacklist_list_desc: "查看当前被禁止开单的用户。"
+  disabled: "工单系统当前已停用。请打开 `/settings`，在模块开关中启用工单功能。"
   result_set_enabled: "工单状态已更新：{status}"
   result_status: "工单状态：{status}\n面板频道：{channel}\n每位用户上限：{limit}\n黑名单数量：{blacklist}"
   panel_title: "工单中心"
@@ -775,12 +776,19 @@ ticket:
   open_modal_label: "问题摘要"
   opened_title: "工单已创建"
   opened_reply: "工单已创建：{channel}"
+  open_command_help: "使用 `/ticket add` 并在 `user` 选项选择 @用户，即可添加其他成员。\n使用 `/close` 关闭此工单。"
+  add_invalid_member: "请选择此服务器的成员。"
+  add_closed: "此工单已关闭，无法添加成员。"
+  add_no_permission: "你没有权限将成员加入此工单。"
+  add_success: "已将 {user} 加入此工单。"
   field_type: "类型"
   field_summary: "摘要"
   close_button: "关闭工单"
   close_no_permission: "你没有权限关闭此工单。"
   not_ticket_channel: "这不是工单频道。"
   closing: "正在关闭工单，请稍候..."
+  channel_update_failed: "Discord 未确认工单频道更新。请检查机器人是否能管理频道及其权限，然后重试。"
+  closed_access_updated: "此已关闭工单现在仅限管理人员和客服支持身份组访问。"
   close_modal_title: "关闭工单"
   close_modal_label: "关闭原因"
   close_reason_placeholder: "选填，留空会使用默认原因"

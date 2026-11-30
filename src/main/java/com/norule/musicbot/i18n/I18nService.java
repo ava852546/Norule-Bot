@@ -9,8 +9,11 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class I18nService {
+    private static final Pattern RETIRED_SLASH_NAME = Pattern.compile("`/[a-z-]*\\p{IsHan}");
+
     private final String defaultLanguage;
     private final Map<String, Map<String, String>> bundles;
 
@@ -202,9 +205,25 @@ public class I18nService {
             merged.putAll(base);
         }
         if (override != null && !override.isEmpty()) {
-            merged.putAll(override);
+            override.forEach((key, value) -> {
+                // Older installations copied the default guide and prompts into local language files.
+                if (!merged.containsKey(key) || !hasRetiredCommandSyntax(key, value)) {
+                    merged.put(key, value);
+                }
+            });
         }
         return merged;
+    }
+
+    private static boolean hasRetiredCommandSyntax(String key, String value) {
+        if ("help.content_ticket".equals(key) && value.contains("`/ticket action:")) {
+            return true;
+        }
+        return (key.startsWith("help.content_")
+                || "music.playlist_track_remove_confirm_desc".equals(key)
+                || "music.playlist_track_remove_hint".equals(key)
+                || "ticket.disabled".equals(key))
+                && RETIRED_SLASH_NAME.matcher(value).find();
     }
 
     private static String normalize(String language) {
