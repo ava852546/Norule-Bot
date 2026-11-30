@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.app;
 
 import com.norule.musicbot.discord.bot.ops.music.MusicDiagnosticsOps;
+import com.norule.musicbot.discord.bot.gateway.command.selfrole.SelfRoleCommandHandler;
 import com.norule.musicbot.service.music.MusicDiagnosticsHistoryService;
 import com.norule.musicbot.discord.bot.gateway.command.meta.DevMusicInfoCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.panel.MusicPanelRefreshService;
@@ -63,6 +64,7 @@ class CommandHandlerRegistry {
     private final WordChainCommandHandler wordChainCommandHandler;
     private final ReportCommandHandler reportCommandHandler;
     private final QuestNotificationCommandHandler questNotificationCommandHandler;
+    private final SelfRoleCommandHandler selfRoleCommandHandler;
 
     CommandHandlerRegistry(MusicCommandService service,
                            MusicPanelController musicPanelController,
@@ -81,6 +83,7 @@ class CommandHandlerRegistry {
                 id -> service.settingsService().readSettings(id).getMusic().isAutoplayEnabled(), panelRefreshService, diagnosticsHistory,
                 new MusicDiagnosticsOps(service.musicService(), diagnosticsHistory));
         this.settingsCommandHandler = new SettingsCommandHandler(service);
+        this.selfRoleCommandHandler = new SelfRoleCommandHandler(service::selfRoleOps, service::i18nService, service.scheduler());
         this.helpCommandHandler = new HelpCommandHandler(service);
         this.pingCommandHandler = new PingCommandHandler(service::i18nService, service.scheduler());
         this.welcomeCommandHandler = new WelcomeCommandHandler(service.settingsService(), service::i18nService, boolTextHelper, welcomeTextPreviewer);
@@ -136,5 +139,6 @@ class CommandHandlerRegistry {
     NumberChainCommandHandler numberChainCommandHandler() { return numberChainCommandHandler; }
     WordChainCommandHandler wordChainCommandHandler() { return wordChainCommandHandler; }
     ReportCommandHandler reportCommandHandler() { return reportCommandHandler; }
+    SelfRoleCommandHandler selfRoleCommandHandler() { return selfRoleCommandHandler; }
     QuestNotificationCommandHandler questNotificationCommandHandler() { return questNotificationCommandHandler; }
 }

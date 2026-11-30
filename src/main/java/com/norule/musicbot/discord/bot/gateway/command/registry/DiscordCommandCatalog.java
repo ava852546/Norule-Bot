@@ -13,6 +13,7 @@ import net.dv8tion.jda.api.interactions.commands.build.Commands;
 import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import net.dv8tion.jda.api.interactions.commands.build.SlashCommandData;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
+import net.dv8tion.jda.api.interactions.commands.build.SubcommandGroupData;
 
 import java.util.List;
 import java.util.Map;
@@ -167,6 +168,7 @@ public final class DiscordCommandCatalog {
                         "Check the English word chain status")
                         .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
                 buildTicketCommand(),
+                buildSelfRoleCommand(),
                 slash(CommandNames.CMD_CLOSE,
                         "\u95dc\u9589\u76ee\u524d\u983b\u9053\u7684\u5ba2\u670d\u55ae",
                         "\u5173\u95ed\u5f53\u524d\u9891\u9053\u7684\u5de5\u5355",
@@ -227,6 +229,85 @@ public final class DiscordCommandCatalog {
                 "Report a bug or send feedback to the developers")
                 .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
                 .addOptions(typeOption);
+    }
+
+    private SlashCommandData buildSelfRoleCommand() {
+        return slash(CommandNames.CMD_ROLE, "\u81ea\u52a9\u8eab\u5206\u7d44", "\u81ea\u52a9\u8eab\u4efd\u7ec4", "Self-assignable roles")
+                .setContexts(InteractionContextType.GUILD)
+                .setDefaultPermissions(DefaultMemberPermissions.ENABLED)
+                .addSubcommandGroups(
+                        new SubcommandGroupData(CommandNames.ROLE_PANEL, "\u7ba1\u7406\u8eab\u5206\u7d44\u9762\u677f")
+                        .setDescriptionLocalizations(descriptionLocalizations("\u7ba1\u7406\u8eab\u4efd\u7ec4\u9762\u677f", "Manage role panels"))
+                        .addSubcommands(subcommand(CommandNames.ROLE_CREATE, "\u5efa\u7acb\u9762\u677f", "\u521b\u5efa\u9762\u677f", "Create a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.STRING, CommandOptions.NAME, true, "\u9762\u677f\u540d\u7a31", "\u9762\u677f\u540d\u79f0", "Panel name").setMaxLength(80),
+                                        option(OptionType.STRING, CommandOptions.LAYOUT, false, "\u5143\u4ef6\u5916\u89c0", "\u7ec4\u4ef6\u5916\u89c2", "Component layout").addChoice("BUTTONS", "BUTTONS").addChoice("SELECT", "SELECT"),
+                                        option(OptionType.STRING, CommandOptions.MODE, false, "\u9818\u53d6\u6a21\u5f0f", "\u9886\u53d6\u6a21\u5f0f", "Assignment mode").addChoice("TOGGLE", "TOGGLE").addChoice("SINGLE", "SINGLE").addChoice("MULTIPLE", "MULTIPLE").addChoice("ADD_ONLY", "ADD_ONLY").addChoice("REMOVE_ONLY", "REMOVE_ONLY")),
+                                subcommand(CommandNames.ROLE_EDIT, "\u7de8\u8f2f\u9762\u677f", "\u7f16\u8f91\u9762\u677f", "Edit a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.STRING, CommandOptions.NAME, false, "\u9762\u677f\u540d\u7a31", "\u9762\u677f\u540d\u79f0", "Panel name").setMaxLength(80),
+                                        option(OptionType.STRING, CommandOptions.LAYOUT, false, "\u5143\u4ef6\u5916\u89c0", "\u7ec4\u4ef6\u5916\u89c2", "Component layout").addChoice("BUTTONS", "BUTTONS").addChoice("SELECT", "SELECT"),
+                                        option(OptionType.STRING, CommandOptions.MODE, false, "\u9818\u53d6\u6a21\u5f0f", "\u9886\u53d6\u6a21\u5f0f", "Assignment mode").addChoice("TOGGLE", "TOGGLE").addChoice("SINGLE", "SINGLE").addChoice("MULTIPLE", "MULTIPLE").addChoice("ADD_ONLY", "ADD_ONLY").addChoice("REMOVE_ONLY", "REMOVE_ONLY"),
+                                        option(OptionType.INTEGER, CommandOptions.MIN, false, "\u6700\u4f4e\u6301\u6709\u6578", "\u6700\u4f4e\u6301\u6709\u6570", "Minimum roles held").setRequiredRange(0, 25),
+                                        option(OptionType.INTEGER, CommandOptions.MAX, false, "\u6700\u9ad8\u6301\u6709\u6578", "\u6700\u9ad8\u6301\u6709\u6570", "Maximum roles held").setRequiredRange(1, 25),
+                                        option(OptionType.CHANNEL, CommandOptions.CHANNEL, false, "\u767c\u5e03\u983b\u9053", "\u53d1\u5e03\u9891\u9053", "Publication channel").setChannelTypes(ChannelType.TEXT, ChannelType.NEWS),
+                                        option(OptionType.STRING, CommandOptions.TITLE, false, "\u9762\u677f\u6a19\u984c", "\u9762\u677f\u6807\u9898", "Panel title").setMaxLength(256),
+                                        option(OptionType.STRING, CommandOptions.DESCRIPTION, false, "\u9762\u677f\u63cf\u8ff0", "\u9762\u677f\u63cf\u8ff0", "Panel description").setMaxLength(4000),
+                                        option(OptionType.STRING, CommandOptions.COLOR, false, "\u5341\u516d\u9032\u4f4d\u984f\u8272", "\u5341\u516d\u8fdb\u5236\u989c\u8272", "Hex color").setMaxLength(7),
+                                        option(OptionType.STRING, CommandOptions.IMAGE, false, "\u5716\u7247 HTTPS \u7db2\u5740", "\u56fe\u7247 HTTPS \u7f51\u5740", "HTTPS image URL").setMaxLength(1024),
+                                        option(OptionType.STRING, CommandOptions.THUMBNAIL, false, "\u7e2e\u5716 HTTPS \u7db2\u5740", "\u7f29\u7565\u56fe HTTPS \u7f51\u5740", "HTTPS thumbnail URL").setMaxLength(1024),
+                                        option(OptionType.STRING, CommandOptions.FOOTER, false, "\u9762\u677f\u9801\u5c3e", "\u9762\u677f\u9875\u5c3e", "Panel footer").setMaxLength(1000),
+                                        option(OptionType.STRING, CommandOptions.PLACEHOLDER, false, "\u9078\u55ae\u63d0\u793a\u6587\u5b57", "\u83dc\u5355\u63d0\u793a\u6587\u5b57", "Menu placeholder").setMaxLength(150)),
+                                subcommand(CommandNames.ROLE_DELETE, "\u522a\u9664\u9762\u677f", "\u5220\u9664\u9762\u677f", "Delete a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32)),
+                                subcommand(CommandNames.ROLE_LIST, "\u5217\u51fa\u9762\u677f", "\u5217\u51fa\u9762\u677f", "List role panels"),
+                                subcommand(CommandNames.ROLE_PUBLISH, "\u767c\u5e03\u9762\u677f", "\u53d1\u5e03\u9762\u677f", "Publish a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.CHANNEL, CommandOptions.CHANNEL, false, "\u767c\u5e03\u983b\u9053", "\u53d1\u5e03\u9891\u9053", "Publication channel").setChannelTypes(ChannelType.TEXT, ChannelType.NEWS)),
+                                subcommand(CommandNames.ROLE_REFRESH, "\u66f4\u65b0\u9762\u677f\u8a0a\u606f", "\u66f4\u65b0\u9762\u677f\u6d88\u606f", "Refresh the panel message")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32)),
+                                subcommand(CommandNames.ROLE_ENABLE, "\u555f\u7528\u9762\u677f", "\u542f\u7528\u9762\u677f", "Enable a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32)),
+                                subcommand(CommandNames.ROLE_DISABLE, "\u505c\u7528\u9762\u677f", "\u505c\u7528\u9762\u677f", "Disable a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32)),
+                                subcommand(CommandNames.ROLE_CLONE, "\u8907\u88fd\u9762\u677f", "\u590d\u5236\u9762\u677f", "Clone a role panel")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.STRING, CommandOptions.NEW_ID, true, "\u65b0\u9762\u677f ID", "\u65b0\u9762\u677f ID", "New panel ID").setMaxLength(32),
+                                        option(OptionType.STRING, CommandOptions.NAME, true, "\u9762\u677f\u540d\u7a31", "\u9762\u677f\u540d\u79f0", "Panel name").setMaxLength(80))),
+                        new SubcommandGroupData(CommandNames.ROLE_ITEM, "\u7ba1\u7406\u9762\u677f\u9078\u9805")
+                        .setDescriptionLocalizations(descriptionLocalizations("\u7ba1\u7406\u9762\u677f\u9009\u9879", "Manage panel options"))
+                        .addSubcommands(subcommand(CommandNames.ROLE_ADD, "\u65b0\u589e\u8eab\u5206\u7d44\u9078\u9805", "\u6dfb\u52a0\u8eab\u4efd\u7ec4\u9009\u9879", "Add a role option")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.ROLE, CommandOptions.ROLE, true, "\u76ee\u6a19\u8eab\u5206\u7d44", "\u76ee\u6807\u8eab\u4efd\u7ec4", "Target role"),
+                                        option(OptionType.STRING, CommandOptions.LABEL, false, "\u986f\u793a\u6587\u5b57", "\u663e\u793a\u6587\u5b57", "Display label").setMaxLength(80),
+                                        option(OptionType.STRING, CommandOptions.STYLE, false, "\u6309\u9215\u984f\u8272", "\u6309\u94ae\u989c\u8272", "Button style").addChoice("PRIMARY", "PRIMARY").addChoice("SECONDARY", "SECONDARY").addChoice("SUCCESS", "SUCCESS").addChoice("DANGER", "DANGER"),
+                                        option(OptionType.STRING, CommandOptions.EMOJI, false, "\u8868\u60c5\u7b26\u865f", "\u8868\u60c5\u7b26\u53f7", "Button or menu emoji").setMaxLength(100),
+                                        option(OptionType.BOOLEAN, CommandOptions.ENABLED, false, "\u662f\u5426\u555f\u7528", "\u662f\u5426\u542f\u7528", "Whether the option is enabled"),
+                                        option(OptionType.INTEGER, CommandOptions.CAPACITY, false, "\u6301\u6709\u4eba\u6578\u4e0a\u9650\uff0c0 \u70ba\u4e0d\u9650", "\u6301\u6709\u4eba\u6570\u4e0a\u9650\uff0c0 \u4e3a\u4e0d\u9650", "Maximum role holders, 0 for unlimited").setRequiredRange(0, 10000000),
+                                        option(OptionType.INTEGER, CommandOptions.POSITION, false, "\u6392\u5217\u4f4d\u7f6e", "\u6392\u5217\u4f4d\u7f6e", "Display position").setRequiredRange(1, 25)),
+                                subcommand(CommandNames.ROLE_EDIT, "\u7de8\u8f2f\u8eab\u5206\u7d44\u9078\u9805", "\u7f16\u8f91\u8eab\u4efd\u7ec4\u9009\u9879", "Edit a role option")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.ROLE, CommandOptions.ROLE, true, "\u76ee\u6a19\u8eab\u5206\u7d44", "\u76ee\u6807\u8eab\u4efd\u7ec4", "Target role"),
+                                        option(OptionType.STRING, CommandOptions.LABEL, false, "\u986f\u793a\u6587\u5b57", "\u663e\u793a\u6587\u5b57", "Display label").setMaxLength(80),
+                                        option(OptionType.STRING, CommandOptions.STYLE, false, "\u6309\u9215\u984f\u8272", "\u6309\u94ae\u989c\u8272", "Button style").addChoice("PRIMARY", "PRIMARY").addChoice("SECONDARY", "SECONDARY").addChoice("SUCCESS", "SUCCESS").addChoice("DANGER", "DANGER"),
+                                        option(OptionType.STRING, CommandOptions.EMOJI, false, "\u8868\u60c5\u7b26\u865f", "\u8868\u60c5\u7b26\u53f7", "Button or menu emoji").setMaxLength(100),
+                                        option(OptionType.BOOLEAN, CommandOptions.ENABLED, false, "\u662f\u5426\u555f\u7528", "\u662f\u5426\u542f\u7528", "Whether the option is enabled"),
+                                        option(OptionType.INTEGER, CommandOptions.CAPACITY, false, "\u6301\u6709\u4eba\u6578\u4e0a\u9650\uff0c0 \u70ba\u4e0d\u9650", "\u6301\u6709\u4eba\u6570\u4e0a\u9650\uff0c0 \u4e3a\u4e0d\u9650", "Maximum role holders, 0 for unlimited").setRequiredRange(0, 10000000),
+                                        option(OptionType.INTEGER, CommandOptions.POSITION, false, "\u6392\u5217\u4f4d\u7f6e", "\u6392\u5217\u4f4d\u7f6e", "Display position").setRequiredRange(1, 25)),
+                                subcommand(CommandNames.ROLE_REMOVE, "\u79fb\u9664\u8eab\u5206\u7d44\u9078\u9805", "\u79fb\u9664\u8eab\u4efd\u7ec4\u9009\u9879", "Remove a role option")
+                                .addOptions(option(OptionType.STRING, CommandOptions.PANEL, true, "\u9762\u677f ID", "\u9762\u677f ID", "Panel ID").setMaxLength(32),
+                                        option(OptionType.ROLE, CommandOptions.ROLE, true, "\u76ee\u6a19\u8eab\u5206\u7d44", "\u76ee\u6807\u8eab\u4efd\u7ec4", "Target role"))),
+                        new SubcommandGroupData(CommandNames.ROLE_RULE, "\u7ba1\u7406\u9818\u53d6\u898f\u5247")
+                        .setDescriptionLocalizations(descriptionLocalizations("\u7ba1\u7406\u9886\u53d6\u89c4\u5219", "Manage role rules"))
+                        .addSubcommands(subcommand(CommandNames.ROLE_CONFIGURE, "\u6aa2\u8996\u6216\u66f4\u65b0\u898f\u5247", "\u67e5\u770b\u6216\u66f4\u65b0\u89c4\u5219", "View or update rules")
+                                .addOptions(option(OptionType.STRING, CommandOptions.CONFIG, false, "\u898f\u5247 JSON\uff0c\u7559\u7a7a\u67e5\u770b\u8a2d\u5b9a", "\u89c4\u5219 JSON\uff0c\u7559\u7a7a\u67e5\u770b\u8bbe\u7f6e", "Rules JSON. Omit to view current settings").setMaxLength(6000))))
+                .addSubcommands(
+                        subcommand(CommandNames.ROLE_LIST, "\u67e5\u770b\u53ef\u9818\u53d6\u7684\u8eab\u5206\u7d44", "\u67e5\u770b\u53ef\u9886\u53d6\u7684\u8eab\u4efd\u7ec4", "List available roles"),
+                        subcommand(CommandNames.ROLE_STATUS, "\u67e5\u770b\u5df2\u6301\u6709\u7684\u8eab\u5206\u7d44", "\u67e5\u770b\u5df2\u6301\u6709\u7684\u8eab\u4efd\u7ec4", "Show your self-assignable roles"),
+                        subcommand(CommandNames.ROLE_LOGS, "\u67e5\u770b\u8eab\u5206\u7d44\u64cd\u4f5c\u7d00\u9304", "\u67e5\u770b\u8eab\u4efd\u7ec4\u64cd\u4f5c\u8bb0\u5f55", "View role activity")
+                                .addOptions(option(OptionType.USER, CommandOptions.USER, false, "\u7be9\u9078\u4f7f\u7528\u8005", "\u7b5b\u9009\u7528\u6237", "Filter by user"),
+                                        option(OptionType.ROLE, CommandOptions.ROLE, false, "\u76ee\u6a19\u8eab\u5206\u7d44", "\u76ee\u6807\u8eab\u4efd\u7ec4", "Target role"),
+                                        option(OptionType.INTEGER, CommandOptions.SINCE_DAYS, false, "\u67e5\u8a62\u6700\u8fd1\u5e7e\u5929", "\u67e5\u8be2\u6700\u8fd1\u51e0\u5929", "Days to search").setRequiredRange(1, 365)));
     }
 
     private SlashCommandData buildTicketCommand() {

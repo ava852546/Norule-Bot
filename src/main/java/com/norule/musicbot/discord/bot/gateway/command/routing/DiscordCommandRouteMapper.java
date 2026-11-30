@@ -94,6 +94,7 @@ public class DiscordCommandRouteMapper {
                 || CommandNames.CMD_CLOSE.equals(name)
                 || "user-info".equals(name)
                 || "role-info".equals(name)
+                || CommandNames.CMD_ROLE.equals(name)
                 || "server-info".equals(name)
                 || "url".equals(name)
                 || "mcstatus".equals(name)

@@ -34,6 +34,7 @@ import com.norule.musicbot.discord.gateway.signals.TrackLoadFailedSignal;
 import com.norule.musicbot.domain.stats.MessageStatsService;
 import com.norule.musicbot.domain.stats.MySqlMessageStatsRepository;
 import com.norule.musicbot.domain.stats.SqliteMessageStatsRepository;
+import com.norule.musicbot.service.stats.GuildActivityService;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.norule.musicbot.web.infra.WebSettings;
 import com.norule.musicbot.shorturl.MySqlShortUrlRepository;
@@ -152,6 +153,7 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<TicketService> TICKET_SERVICE = new AtomicReference<>();
     private static final AtomicReference<ShortUrlService> SHORT_URL_SERVICE = new AtomicReference<>();
     private static final AtomicReference<MySqlMessageStatsRepository> MYSQL_STATS_REPOSITORY = new AtomicReference<>();
+    private static final AtomicReference<MessageStatsListener> MESSAGE_STATS_LISTENER = new AtomicReference<>();
     private static final AtomicReference<MessageLogCacheRepository> MESSAGE_LOG_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<DuplicateMessageCacheRepository> DUPLICATE_MESSAGE_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<PrivateRoomCacheRepository> PRIVATE_ROOM_CACHE_REPOSITORY = new AtomicReference<>();
@@ -239,6 +241,10 @@ public final class RuntimeBootstrap {
         TICKET_SERVICE.set(ticketService);
         SHORT_URL_SERVICE.set(shortUrlService);
         MessageStatsListener messageStatsListener = createMessageStatsListener(statsConfig, config, baseDir);
+        if (messageStatsListener != null) {
+            MESSAGE_STATS_LISTENER.set(messageStatsListener);
+            playerService.setTrackStartedListener(messageStatsListener.activityTracker()::trackMusic);
+        }
         MessageLogCacheRepository messageLogCacheRepository = createMessageLogCacheRepository(statsConfig, baseDir);
         DuplicateMessageCacheRepository duplicateMessageCacheRepository = createDuplicateMessageCacheRepository(statsConfig, baseDir);
         PrivateRoomCacheRepository privateRoomCacheRepository = createPrivateRoomCacheRepository(statsConfig, baseDir);
@@ -268,6 +274,14 @@ public final class RuntimeBootstrap {
                 wordChainOps,
                 provisioningState
         );
+        try {
+            var selfRoleDatabase = sharedSqliteDatabase != null ? sharedSqliteDatabase
+                    : new SqliteDatabase(guildSettingsPath.resolve("self-roles.db"));
+            musicCommandListener.initializeSelfRoles(new com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps(
+                    new com.norule.musicbot.storage.sqlite.SelfRoleSqliteRepository(selfRoleDatabase)));
+        } catch (RuntimeException failure) {
+            logWarn("[NoRule] self-role storage unavailable", failure);
+        }
         try {
             musicCommandListener.initializeMusicDiagnostics(new MusicDiagnosticsSqliteRepository(provisioningDatabase));
         } catch (RuntimeException unavailable) {
@@ -894,6 +908,11 @@ public final class RuntimeBootstrap {
                     i18nService
             );
             server.setMusicPanelStatusResolver(musicCommandListener::musicPanelStatus);
+            server.setSelfRoleOps(musicCommandListener.selfRoleOps());
+            MessageStatsListener statsListener = MESSAGE_STATS_LISTENER.get();
+            if (statsListener != null) {
+                server.setGuildActivityService(statsListener.activityService());
+            }
             WEB_SERVER.set(server);
         }
         server.syncWithConfig();
@@ -957,12 +976,11 @@ public final class RuntimeBootstrap {
 
     private static MessageStatsListener createMessageStatsListener(StatsConfig stats, BotConfig config, Path baseDir) {
         try {
-            MessageStatsService service;
             if (STORAGE_SQLITE.equalsIgnoreCase(stats.getStorage())) {
                 Path sqlitePath = resolveDataPath(baseDir, stats.getSqlite().getPath());
                 SqliteMessageStatsRepository repository = new SqliteMessageStatsRepository(sqlitePath);
-                service = new MessageStatsService(repository);
                 logInfo("[NoRule] Message stats storage: sqlite (" + sqlitePath + ")");
+                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()));
             } else {
                 StatsConfig.Mysql mysql = stats.getMysql();
                 String jdbcUrl = getEnvOrDefault(ENV_MYSQL_JDBC_URL, mysql.getJdbcUrl());
@@ -971,10 +989,9 @@ public final class RuntimeBootstrap {
                 int poolSize = parseIntEnv(ENV_MYSQL_POOL_SIZE, mysql.getPoolSize());
                 MySqlMessageStatsRepository repository = new MySqlMessageStatsRepository(jdbcUrl, username, password, poolSize);
                 MYSQL_STATS_REPOSITORY.set(repository);
-                service = new MessageStatsService(repository);
                 logInfo("[NoRule] Message stats storage: mysql");
+                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()));
             }
-            return new MessageStatsListener(service);
         } catch (Exception e) {
             logWarn("[NoRule] Message stats disabled: " + e.getMessage(), e);
             if (config.isDebug()) {
@@ -1070,6 +1087,7 @@ public final class RuntimeBootstrap {
     }
 
     private static void closeStatsRepositories() {
+        closeQuietly(MESSAGE_STATS_LISTENER.getAndSet(null), "guild activity tracking");
         closeQuietly(MYSQL_STATS_REPOSITORY.getAndSet(null), "message-stats repository");
         closeQuietly(MESSAGE_LOG_CACHE_REPOSITORY.getAndSet(null), "message-log cache repository");
         closeQuietly(DUPLICATE_MESSAGE_CACHE_REPOSITORY.getAndSet(null), "duplicate-message cache repository");

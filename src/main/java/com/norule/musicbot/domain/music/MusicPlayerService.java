@@ -177,6 +177,7 @@ public class MusicPlayerService {
     private final boolean spotifySourceEnabled;
     private final boolean directHttpSourceEnabled;
     private volatile BiConsumer<Long, PlaybackFailure> playbackFailureListener;
+    private volatile BiConsumer<Long, MusicDataService.PlaybackEntry> trackStartedListener;
     private volatile LongPredicate autoplayEnabledChecker = guildId -> true;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(8))
@@ -835,6 +836,10 @@ public class MusicPlayerService {
 
     public void setPlaybackFailureListener(BiConsumer<Long, PlaybackFailure> playbackFailureListener) {
         this.playbackFailureListener = playbackFailureListener;
+    }
+
+    public void setTrackStartedListener(BiConsumer<Long, MusicDataService.PlaybackEntry> listener) {
+        this.trackStartedListener = listener;
     }
 
     /** Additional runtime subscribers; leaves the existing per-guild panel subscriber intact. */
@@ -2243,6 +2248,10 @@ public class MusicPlayerService {
         MusicDataService.PlaybackEntry entry = snapshotTrack(track);
         if (entry != null) {
             musicDataService.recordTrackStarted(guildId, entry);
+            var listener = trackStartedListener;
+            if (listener != null) {
+                listener.accept(guildId, entry);
+            }
         }
     }
 

@@ -49,7 +49,8 @@ public class MessageStatsEventService {
         if (author.isBot() || event.isWebhookMessage()) {
             return;
         }
-        statsService.trackMessage(event.getGuild().getIdLong(), author.getIdLong(), event.getMessageIdLong());
+        statsService.trackMessage(event.getGuild().getIdLong(), author.getIdLong(),
+                event.getMessageIdLong(), event.getChannel().getIdLong());
     }
 
     public void onGuildVoiceUpdate(GuildVoiceUpdateEvent event) {

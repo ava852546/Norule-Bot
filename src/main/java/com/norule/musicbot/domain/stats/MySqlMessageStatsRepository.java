@@ -1,5 +1,6 @@
 package com.norule.musicbot.domain.stats;
 
+import com.norule.musicbot.infra.stats.JdbcGuildActivityRepository;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
@@ -53,6 +54,7 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
     private static final String SQL_GET_TOP_VOICE = "SELECT user_id, voice_seconds FROM guild_user_message_counts WHERE guild_id = ? ORDER BY voice_seconds DESC LIMIT ?";
 
     private final HikariDataSource dataSource;
+    private final JdbcGuildActivityRepository activity;
 
     public MySqlMessageStatsRepository(String jdbcUrl, String username, String password, int maxPoolSize) {
         HikariConfig config = new HikariConfig();
@@ -69,6 +71,7 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
         config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
         config.addDataSourceProperty("rewriteBatchedStatements", "true");
         this.dataSource = new HikariDataSource(config);
+        this.activity = new JdbcGuildActivityRepository(dataSource::getConnection, true);
         try {
             initializeSchema(dataSource);
         } catch (RuntimeException | Error failure) {
@@ -77,11 +80,16 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
         }
     }
 
-    private static void initializeSchema(DataSource dataSource) {
+    public GuildActivityRepository activity() {
+        return activity;
+    }
+
+    private void initializeSchema(DataSource dataSource) {
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.execute(SQL_CREATE_COUNTS);
             statement.execute(SQL_CREATE_PROCESSED);
+            activity.initialize(statement);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize stats schema", e);
         }
@@ -89,6 +97,11 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
 
     @Override
     public boolean incrementIfNewMessage(long guildId, long userId, long messageId) {
+        return incrementIfNewMessage(guildId, userId, messageId, 0);
+    }
+
+    @Override
+    public boolean incrementIfNewMessage(long guildId, long userId, long messageId, long channelId) {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try (PreparedStatement insertProcessed = connection.prepareStatement(SQL_INSERT_PROCESSED);
@@ -105,6 +118,7 @@ public class MySqlMessageStatsRepository implements MessageStatsRepository, Auto
                 incrementCount.setLong(1, guildId);
                 incrementCount.setLong(2, userId);
                 incrementCount.executeUpdate();
+                activity.recordMessageChannel(connection, guildId, channelId, messageId);
                 connection.commit();
                 return true;
             } catch (SQLException e) {

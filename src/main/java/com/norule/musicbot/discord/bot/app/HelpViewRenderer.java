@@ -38,6 +38,8 @@ class HelpViewRenderer {
             case "moderation" -> eb.addField(service.i18nService().t(lang, "help.category_moderation"), service.i18nService().t(lang, "help.content_moderation"), false);
             case "private-room" -> eb.addField(service.i18nService().t(lang, "help.category_private_room"), service.i18nService().t(lang, "help.content_private_room"), false);
             case "ticket" -> eb.addField(service.i18nService().t(lang, "help.category_ticket"), service.i18nService().t(lang, "help.content_ticket"), false);
+            case CommandNames.CMD_ROLE -> eb.addField(service.i18nService().t(lang, "self_role.help_title"),
+                    service.i18nService().t(lang, "self_role.help_description"), false);
             case "game" -> eb.addField(service.i18nService().t(lang, "help.category_game"), service.i18nService().t(lang, "help.content_game"), false);
             default -> eb.addField(service.i18nService().t(lang, "help.category_general"), service.i18nService().t(lang, "help.content_general"), false);
         }
@@ -55,7 +57,8 @@ class HelpViewRenderer {
                         SelectOption.of(service.i18nService().t(lang, "help.category_moderation"), "moderation"),
                         SelectOption.of(service.i18nService().t(lang, "help.category_private_room"), "private-room"),
                         SelectOption.of(service.i18nService().t(lang, "help.category_ticket"), "ticket"),
-                        SelectOption.of(service.i18nService().t(lang, "help.category_game"), "game")
+                        SelectOption.of(service.i18nService().t(lang, "help.category_game"), "game"),
+                        SelectOption.of(service.i18nService().t(lang, "self_role.help_title"), CommandNames.CMD_ROLE)
                 )
                 .build();
     }
@@ -73,7 +76,8 @@ class HelpViewRenderer {
     List<Button> helpButtonsSecondary(String lang, String selectedCategory) {
         return List.of(
                 categoryButton(lang, "game", selectedCategory, service.i18nService().t(lang, "help.category_game")),
-                categoryButton(lang, "ticket", selectedCategory, service.i18nService().t(lang, "help.category_ticket"))
+                categoryButton(lang, "ticket", selectedCategory, service.i18nService().t(lang, "help.category_ticket")),
+                categoryButton(lang, CommandNames.CMD_ROLE, selectedCategory, service.i18nService().t(lang, "self_role.help_title"))
         );
     }
 

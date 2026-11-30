@@ -25,6 +25,7 @@ public final class ButtonOps {
         if (event.getGuild() == null) {
             return;
         }
+        if (owner.selfRoleCommandHandler().button(event, owner.runtimeConfigSnapshot().getDefaultLanguage())) return;
         TicketOps ticketOps = owner.ticketOps();
         if (ticketOps != null && ticketOps.handleButton(event)) {
             return;

@@ -10,6 +10,7 @@ import com.norule.musicbot.*;
 import com.norule.musicbot.ops.minecraft.MinecraftStatusOps;
 import com.norule.musicbot.web.adapter.DiscordOAuthClient;
 import com.norule.musicbot.web.controller.GuildSettingsController;
+import com.norule.musicbot.service.stats.GuildActivityService;
 import com.norule.musicbot.web.controller.MinecraftStatusController;
 import com.norule.musicbot.web.controller.ShortUrlController;
 import com.norule.musicbot.web.controller.TicketTranscriptController;
@@ -84,11 +85,26 @@ import java.util.function.Supplier;
     private final String webAssetVersion = String.valueOf(System.currentTimeMillis());
 
     private volatile HttpServer server;
+    private volatile GuildActivityService guildActivityService;
     private volatile int bindPort = -1;
     private volatile java.util.function.Function<Guild, MusicPanelModeResolver.Selection> musicPanelStatusResolver;
 
+    private volatile com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps selfRoleOps;
+
+    public void setSelfRoleOps(com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps ops) { selfRoleOps = ops; }
+
+    public com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps selfRoleOps() { return selfRoleOps; }
+
     public void setMusicPanelStatusResolver(java.util.function.Function<Guild, MusicPanelModeResolver.Selection> resolver) {
         this.musicPanelStatusResolver = java.util.Objects.requireNonNull(resolver);
+    }
+
+    public void setGuildActivityService(GuildActivityService service) {
+        this.guildActivityService = service;
+    }
+
+    public GuildActivityService guildActivityService() {
+        return guildActivityService;
     }
 
     public MusicPanelModeResolver.Selection musicPanelStatus(Guild guild) {

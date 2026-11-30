@@ -13,6 +13,10 @@ public class MessageStatsService {
         repository.incrementIfNewMessage(guildId, userId, messageId);
     }
 
+    public void trackMessage(long guildId, long userId, long messageId, long channelId) {
+        repository.incrementIfNewMessage(guildId, userId, messageId, channelId);
+    }
+
     public long getUserMessageCount(long guildId, long userId) {
         return repository.getMessageCount(guildId, userId);
     }

@@ -16,6 +16,7 @@ import com.norule.musicbot.discord.bot.service.stats.MessageStatsEventService;
 import com.norule.musicbot.discord.bot.gateway.InteractionGateway;
 import com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor;
 import com.norule.musicbot.discord.bot.ops.meta.DevOps;
+import com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps;
 import com.norule.musicbot.discord.bot.ops.wordchain.WordChainOps;
 import com.norule.musicbot.discord.bot.service.meta.DevService;
 import com.norule.musicbot.discord.gateway.InMemorySignals;
@@ -24,6 +25,11 @@ import com.norule.musicbot.domain.music.MusicPlayerService;
 import com.norule.musicbot.service.music.MusicCommandChannelProvisioningService;
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
+import net.dv8tion.jda.api.events.guild.member.GuildMemberRoleAddEvent;
+import net.dv8tion.jda.api.events.guild.member.GuildMemberRoleRemoveEvent;
+import net.dv8tion.jda.api.entities.Role;
+
+import java.util.stream.Collectors;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -31,6 +37,10 @@ import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.EntitySelectInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.message.MessageDeleteEvent;
+import net.dv8tion.jda.api.events.message.MessageBulkDeleteEvent;
+import net.dv8tion.jda.api.events.channel.ChannelDeleteEvent;
+import net.dv8tion.jda.api.events.role.RoleDeleteEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 
@@ -110,6 +120,10 @@ public class MusicCommandListener extends ListenerAdapter {
         this.rateLimits = new DiscordRateLimitInterceptor(service.backgroundRest(), service.devMusicInfoCommandHandler()::observeRateLimit);
     }
 
+    public void initializeSelfRoles(SelfRoleOps ops) { service.initializeSelfRoles(ops); }
+
+    public SelfRoleOps selfRoleOps() { return service.selfRoleOps(); }
+
     public void initializeMusicDiagnostics(MusicDiagnosticsSqliteRepository repository) {
         service.devMusicInfoCommandHandler().initialize(repository);
     }
@@ -151,6 +165,7 @@ public class MusicCommandListener extends ListenerAdapter {
     @Override
     public void onReady(ReadyEvent event) {
         service.onReady(event);
+        if (selfRoleOps() != null) selfRoleOps().maintain(event.getJDA());
     }
 
     @Override
@@ -165,6 +180,44 @@ public class MusicCommandListener extends ListenerAdapter {
     @Override
     public void onGuildLeave(GuildLeaveEvent event) {
         service.onGuildLeave(event);
+        if (selfRoleOps() != null) selfRoleOps().left(event.getGuild().getId());
+    }
+
+    @Override
+    public void onGuildMemberRoleAdd(GuildMemberRoleAddEvent event) {
+        if (selfRoleOps() != null) selfRoleOps().memberRolesChanged(event.getGuild(), event.getUser().getId(),
+                event.getRoles().stream().map(Role::getId).collect(Collectors.toSet()));
+    }
+
+    @Override
+    public void onGuildMemberRoleRemove(GuildMemberRoleRemoveEvent event) {
+        if (selfRoleOps() != null) selfRoleOps().memberRolesChanged(event.getGuild(), event.getUser().getId(),
+                event.getRoles().stream().map(Role::getId).collect(Collectors.toSet()));
+    }
+
+    @Override
+    public void onRoleDelete(RoleDeleteEvent event) {
+        if (selfRoleOps() != null) selfRoleOps().roleDeleted(event.getGuild(), event.getRole().getId());
+    }
+
+    @Override
+    public void onChannelDelete(ChannelDeleteEvent event) {
+        if (selfRoleOps() != null && event.isFromGuild()) {
+            selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(), java.util.Set.of());
+        }
+    }
+
+    @Override
+    public void onMessageDelete(MessageDeleteEvent event) {
+        if (selfRoleOps() != null && event.isFromGuild()) {
+            selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(), java.util.Set.of(event.getMessageId()));
+        }
+    }
+
+    @Override
+    public void onMessageBulkDelete(MessageBulkDeleteEvent event) {
+        if (selfRoleOps() != null) selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(),
+                java.util.Set.copyOf(event.getMessageIds()));
     }
 
     @Override

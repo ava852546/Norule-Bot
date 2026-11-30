@@ -31,11 +31,15 @@ import java.util.Objects;
 public final class GuildSettingsWebService {
     private final WebControlServer owner;
     private final TicketTranscriptWebService ticketTranscriptWebService;
+    private final SelfRoleWebService selfRoleWebService;
+    private final GuildActivityWebService guildActivityWebService;
     private final CsrfProtectionService csrfProtectionService = new CsrfProtectionService();
 
     public GuildSettingsWebService(WebControlServer owner) {
         this.owner = owner;
         this.ticketTranscriptWebService = new TicketTranscriptWebService(owner);
+        this.selfRoleWebService = new SelfRoleWebService(owner);
+        this.guildActivityWebService = new GuildActivityWebService(owner);
     }
 
     public void handleApiGuildRoute(HttpExchange exchange) throws IOException {
@@ -71,6 +75,12 @@ public final class GuildSettingsWebService {
             return;
         }
 
+        if ("self-role".equals(segments[1])) {
+            selfRoleWebService.handle(exchange, guild, session.userId,
+                    segments.length == 2 ? "" : segments.length == 3 ? segments[2] : "unknown");
+            return;
+        }
+
         Member member = owner.resolveMember(guild, owner.parseLong(session.userId, -1L));
         if (member == null) {
             owner.sendJson(exchange, 403, DataObject.empty().put("error", "You are not in this guild"));
@@ -82,6 +92,10 @@ public final class GuildSettingsWebService {
         }
 
         String section = segments[1];
+        if ("analytics".equals(section) && segments.length == 2) {
+            guildActivityWebService.handle(exchange, guild, member);
+            return;
+        }
         if ("music".equals(section)) {
             handleMusicRoute(exchange, guild, member, segments);
             return;

@@ -49,6 +49,8 @@ import com.norule.musicbot.*;
 import com.norule.musicbot.discord.bot.infra.CommandRegistrar;
 import com.norule.musicbot.ops.minecraft.MinecraftStatusOps;
 import com.norule.musicbot.discord.bot.ops.ticket.TicketOps;
+import com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps;
+import com.norule.musicbot.discord.bot.gateway.command.selfrole.SelfRoleCommandHandler;
 import com.norule.musicbot.discord.bot.ops.wordchain.WordChainOps;
 
 import net.dv8tion.jda.api.EmbedBuilder;
@@ -137,6 +139,7 @@ public class MusicCommandService extends ListenerAdapter {
     private final InteractionRouter interactionRouter;
     private final WordChainOps wordChainOps;
     private final TicketOps ticketOps;
+    private volatile SelfRoleOps selfRoleOps;
     private final MessageStatsEventService statsEventService;
     private final ShortUrlService shortUrlService;
     private final GuildDomainConfigAdapter ticketConfigAdapter;
@@ -325,6 +328,12 @@ public class MusicCommandService extends ListenerAdapter {
         return shortUrlService;
     }
 
+    public SelfRoleOps selfRoleOps() { return selfRoleOps; }
+
+    public void initializeSelfRoles(SelfRoleOps ops) { this.selfRoleOps = ops; }
+
+    public SelfRoleCommandHandler selfRoleCommandHandler() { return commandHandlers.selfRoleCommandHandler(); }
+
     public TicketOps ticketOps() {
         return ticketOps;
     }
@@ -382,6 +391,7 @@ public class MusicCommandService extends ListenerAdapter {
 
     public void shutdown() {
         ticketOps.close();
+        if (selfRoleOps != null) selfRoleOps.close();
         musicService.shutdownLoads();
         prefixCommandRouter.close();
         musicService.setDiagnosticsListener(ignored -> {});

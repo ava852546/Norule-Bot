@@ -15,6 +15,8 @@ const tabs = computed<DashboardTabDefinition[]>(() => [
   { id: 'welcome', labelKey: 'tabs_welcome', fallback: '歡迎訊息', caption: dashboard.i18n.t('dashboard_nav_welcome_caption', '新成員迎賓流程'), icon: '06' },
   { id: 'numberChain', labelKey: 'tabs_numberChain', fallback: '數字接龍', caption: dashboard.i18n.t('dashboard_nav_number_chain_caption', '頻道與遊戲進度'), icon: '07' },
   { id: 'ticket', labelKey: 'tabs_ticket', fallback: '票券系統', caption: dashboard.i18n.t('dashboard_nav_ticket_caption', '客服流程與歷史'), icon: '08' },
+  { id: 'selfRole', labelKey: 'self_role_title_section', fallback: '', caption: dashboard.i18n.t('self_role_nav', ''), icon: '10' },
+  { id: 'analytics', labelKey: 'tabs_analytics', fallback: '活動分析', caption: dashboard.i18n.t('analytics_nav_caption', '活躍人數與成員留存'), icon: '09' },
 ])
 
 function requestLogout() {

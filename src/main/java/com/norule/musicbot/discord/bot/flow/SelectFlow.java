@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.flow;
 
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import net.dv8tion.jda.api.events.interaction.component.EntitySelectInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 
@@ -14,7 +15,8 @@ public final class SelectFlow {
     }
 
     public void runString(StringSelectInteractionEvent event) {
-        if (!rateGate.allow(event.getMessageIdLong())) {
+        if (!event.getComponentId().startsWith(ComponentIds.SELF_ROLE_SELECT_PREFIX)
+                && !rateGate.allow(event.getMessageIdLong())) {
             event.deferEdit().queue();
             return;
         }

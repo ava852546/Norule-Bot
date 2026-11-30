@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.flow;
 
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import com.norule.musicbot.discord.gateway.FlowContext;
 import com.norule.musicbot.discord.gateway.FlowStep;
 import com.norule.musicbot.discord.gateway.Intent;
@@ -36,7 +37,10 @@ public final class SlashFlow {
     }
 
     private boolean localeGate(SlashCommandInteractionEvent event, FlowContext context) {
-        context.put("lang", owner.lang(event.getGuild().getIdLong()));
+        String lang = CommandNames.CMD_ROLE.equals(event.getName())
+                ? event.getUserLocale().getLocale()
+                : owner.lang(event.getGuild().getIdLong());
+        context.put("lang", lang);
         return true;
     }
 

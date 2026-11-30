@@ -4,6 +4,9 @@ public final class ComponentIds {
     private ComponentIds() {
     }
 
+    public static final String SELF_ROLE_BUTTON_PREFIX = "selfrole:button:";
+    public static final String SELF_ROLE_SELECT_PREFIX = "selfrole:select:";
+    public static final String SELF_ROLE_CLEAR_PREFIX = "selfrole:clear:";
     public static final String HELP_SELECT_ID = "help:select";
     public static final String HELP_BUTTON_PREFIX = "help:cat:";
     public static final String SETTINGS_INFO_SELECT_ID = "settings:info:select";

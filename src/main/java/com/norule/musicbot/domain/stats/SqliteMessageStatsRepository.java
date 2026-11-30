@@ -1,5 +1,7 @@
 package com.norule.musicbot.domain.stats;
 
+import com.norule.musicbot.infra.stats.JdbcGuildActivityRepository;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -52,6 +54,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     private static final String SQL_GET_TOP_VOICE = "SELECT user_id, voice_seconds FROM guild_user_message_counts WHERE guild_id = ? ORDER BY voice_seconds DESC LIMIT ?";
 
     private final String jdbcUrl;
+    private final JdbcGuildActivityRepository activity;
 
     public SqliteMessageStatsRepository(Path dbFilePath) {
         try {
@@ -68,7 +71,12 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
             throw new IllegalStateException("Failed to prepare sqlite directory", e);
         }
         this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize();
+        this.activity = new JdbcGuildActivityRepository(() -> DriverManager.getConnection(jdbcUrl), false);
         initializeSchema();
+    }
+
+    public GuildActivityRepository activity() {
+        return activity;
     }
 
     private void initializeSchema() {
@@ -76,6 +84,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
              Statement statement = connection.createStatement()) {
             statement.execute(SQL_CREATE_COUNTS);
             statement.execute(SQL_CREATE_PROCESSED);
+            activity.initialize(statement);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize sqlite stats schema (jdbc=" + jdbcUrl + ")", e);
         }
@@ -83,6 +92,11 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
 
     @Override
     public boolean incrementIfNewMessage(long guildId, long userId, long messageId) {
+        return incrementIfNewMessage(guildId, userId, messageId, 0);
+    }
+
+    @Override
+    public boolean incrementIfNewMessage(long guildId, long userId, long messageId, long channelId) {
         try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
             connection.setAutoCommit(false);
             try (PreparedStatement insertProcessed = connection.prepareStatement(SQL_INSERT_PROCESSED);
@@ -99,6 +113,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
                 incrementCount.setLong(1, guildId);
                 incrementCount.setLong(2, userId);
                 incrementCount.executeUpdate();
+                activity.recordMessageChannel(connection, guildId, channelId, messageId);
                 connection.commit();
                 return true;
             } catch (SQLException e) {

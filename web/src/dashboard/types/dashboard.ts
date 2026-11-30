@@ -7,6 +7,32 @@ export type DashboardTab =
   | 'welcome'
   | 'numberChain'
   | 'ticket'
+  | 'analytics'
+  | 'selfRole'
+
+export interface ActivityCounts {
+  activeMembers: number
+  messages: number
+  voiceMillis: number
+  musicPlays: number
+}
+
+export interface ActivityDay extends ActivityCounts {
+  date: string
+  joined: number
+  left: number
+  eligible7: number
+  retained7: number
+  eligible30: number
+  retained30: number
+}
+
+export interface GuildActivityReport {
+  timezone: string
+  daily: ActivityDay[]
+  hourly: Array<ActivityCounts & { hour: number }>
+  channels: Array<Pick<ActivityCounts, 'messages' | 'voiceMillis'> & { id: string; name: string }>
+}
 
 export interface UserProfile {
   id: string

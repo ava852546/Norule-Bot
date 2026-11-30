@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.ops;
 
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import com.norule.musicbot.discord.bot.gateway.command.routing.DiscordCommandRouteMapper;
 import com.norule.musicbot.discord.bot.ops.guild.GuildConfigOps;
 import com.norule.musicbot.discord.bot.ops.meta.MetaOps;
@@ -36,8 +37,15 @@ public final class SlashOps {
             event.reply("Guild only.").setEphemeral(true).queue();
             return;
         }
-        String lang = owner.lang(event.getGuild().getIdLong());
         String commandName = event.getName();
+        if (CommandNames.CMD_ROLE.equals(commandName)) {
+            owner.selfRoleCommandHandler().slash(event, owner.runtimeConfigSnapshot().getDefaultLanguage(),
+                    () -> owner.lang(event.getGuild().getIdLong()),
+                    () -> owner.logCommandUsage(event.getGuild(), event.getMember(), "/" + routeMapper.buildSlashRoute(event),
+                            event.getChannelIdLong()));
+            return;
+        }
+        String lang = owner.lang(event.getGuild().getIdLong());
         if (routeMapper.isKnownSlashCommand(commandName) && !"playlist".equals(commandName)) {
             owner.logCommandUsage(event.getGuild(), event.getMember(), "/" + routeMapper.buildSlashRoute(event), event.getChannel().getIdLong());
         }
