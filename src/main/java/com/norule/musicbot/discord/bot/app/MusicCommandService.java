@@ -24,6 +24,7 @@ import com.norule.musicbot.discord.bot.gateway.command.meta.InfoCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.meta.PingCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.minecraft.MinecraftStatusCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicStatsCommandHandler;
+import com.norule.musicbot.discord.bot.gateway.command.leveling.LevelCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.registry.DiscordCommandCatalog;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import com.norule.musicbot.discord.bot.gateway.panel.MusicPanelController;
@@ -334,6 +335,8 @@ public class MusicCommandService extends ListenerAdapter {
 
     public SelfRoleCommandHandler selfRoleCommandHandler() { return commandHandlers.selfRoleCommandHandler(); }
 
+    public LevelCommandHandler levelCommandHandler() { return commandHandlers.levelCommandHandler(); }
+
     public TicketOps ticketOps() {
         return ticketOps;
     }
@@ -397,6 +400,7 @@ public class MusicCommandService extends ListenerAdapter {
         musicService.setDiagnosticsListener(ignored -> {});
         commandHandlers.devMusicInfoCommandHandler().close();
         commandHandlers.playlistCommandHandler().close();
+        commandHandlers.levelCommandHandler().close();
         musicPanelRuntime.close();
         backgroundRest.close();
         scheduler.shutdownNow();

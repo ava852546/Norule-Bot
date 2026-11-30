@@ -7,6 +7,12 @@ interface ApiErrorPayload {
 
 let csrfToken = ''
 
+export class DashboardApiError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message)
+  }
+}
+
 export async function dashboardApi<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {})
   headers.set('Accept', 'application/json')
@@ -29,7 +35,7 @@ export async function dashboardApi<T>(url: string, options: RequestInit = {}): P
   if (!response.ok) {
     if (response.status === 401) csrfToken = ''
     const errorPayload = payload as ApiErrorPayload | null
-    throw new Error(errorPayload?.error || errorPayload?.message || `${response.status} ${response.statusText}`)
+    throw new DashboardApiError(errorPayload?.error || errorPayload?.message || `${response.status} ${response.statusText}`, errorPayload?.errorCode)
   }
 
   if (url.split('?', 1)[0] === '/api/me') {

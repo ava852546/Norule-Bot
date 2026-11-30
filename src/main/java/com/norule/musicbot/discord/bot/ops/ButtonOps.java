@@ -31,6 +31,7 @@ public final class ButtonOps {
             return;
         }
         String lang = owner.lang(event.getGuild().getIdLong());
+        if (owner.levelCommandHandler().button(event, lang)) return;
         if (wordChainOps != null && wordChainOps.handleButton(event, lang)) {
             return;
         }

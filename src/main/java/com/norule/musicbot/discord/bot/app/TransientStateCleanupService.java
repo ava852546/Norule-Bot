@@ -39,6 +39,7 @@ class TransientStateCleanupService {
         service.playlistCommandHandler().cleanupExpiredRequests(now);
         service.settingsCommandHandler().cleanupExpiredRequests(now);
         service.reportCommandHandler().cleanupExpiredRequests(now);
+        service.levelCommandHandler().cleanupExpiredRequests(now);
         if (service.selfRoleOps() != null) service.selfRoleOps().maintain(service.currentJda());
         service.musicService().cleanupTransientCaches(nowMillis);
     }

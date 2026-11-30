@@ -301,7 +301,7 @@ function createDashboardStore() {
   async function loadInitialSettings() {
     if (!state.selectedGuildId) return
     const guildId = state.selectedGuildId
-    const section = state.currentTab === 'analytics' || state.currentTab === 'selfRole' ? 'general' : state.currentTab
+    const section = isIndependentTab(state.currentTab) ? 'general' : state.currentTab
     state.loadingSection = true
     try {
       const data = await dashboardApi<Partial<DashboardSettings>>(`/api/guild/${guildId}/settings`)
@@ -400,13 +400,17 @@ function createDashboardStore() {
     state.guildDirectoryOpen = false
   }
 
+  function isIndependentTab(tab: DashboardTab) {
+    return tab === 'analytics' || tab === 'selfRole' || tab === 'leveling'
+  }
+
   async function switchTab(tab: DashboardTab) {
     if (state.loadingSection || state.saving) return
     state.atHome = false
     state.currentTab = tab
     state.sidebarOpen = false
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}#${tab}`)
-    if (tab !== 'analytics' && tab !== 'selfRole' && state.selectedGuildId && !state.loadedSections.has(tab)) {
+    if (!isIndependentTab(tab) && state.selectedGuildId && !state.loadedSections.has(tab)) {
       await loadSection(tab)
     }
     if (tab === 'ticket' && !state.ticketHistoryLoaded) {
@@ -422,7 +426,7 @@ function createDashboardStore() {
   }
 
   async function loadSection(section: DashboardTab, force = false) {
-    if (section === 'analytics' || section === 'selfRole' || !state.selectedGuildId || state.loadingSection) return
+    if (isIndependentTab(section) || !state.selectedGuildId || state.loadingSection) return
     if (!force && state.loadedSections.has(section)) return
     if (force && state.dirtySections.has(section) && !confirmDiscard([section])) return
     state.loadingSection = true

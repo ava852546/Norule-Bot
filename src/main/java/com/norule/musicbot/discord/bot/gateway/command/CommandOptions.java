@@ -15,6 +15,9 @@ public final class CommandOptions {
     public static final String SOURCE_CHANNEL = "source-channel";
     public static final String NOTIFICATION_CHANNEL = "notification-channel";
     public static final String ROLE = "role";
+    public static final String LEVEL = "level";
+    public static final String AMOUNT = "amount";
+    public static final String PERIOD = "period";
     public static final String PANEL = "panel";
     public static final String NEW_ID = "new-id";
     public static final String NAME = "name";

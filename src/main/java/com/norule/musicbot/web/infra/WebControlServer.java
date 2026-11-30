@@ -11,6 +11,7 @@ import com.norule.musicbot.ops.minecraft.MinecraftStatusOps;
 import com.norule.musicbot.web.adapter.DiscordOAuthClient;
 import com.norule.musicbot.web.controller.GuildSettingsController;
 import com.norule.musicbot.service.stats.GuildActivityService;
+import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.web.controller.MinecraftStatusController;
 import com.norule.musicbot.web.controller.ShortUrlController;
 import com.norule.musicbot.web.controller.TicketTranscriptController;
@@ -86,6 +87,7 @@ import java.util.function.Supplier;
 
     private volatile HttpServer server;
     private volatile GuildActivityService guildActivityService;
+    private volatile LevelingService levelingService;
     private volatile int bindPort = -1;
     private volatile java.util.function.Function<Guild, MusicPanelModeResolver.Selection> musicPanelStatusResolver;
 
@@ -106,6 +108,10 @@ import java.util.function.Supplier;
     public GuildActivityService guildActivityService() {
         return guildActivityService;
     }
+
+    public void setLevelingService(LevelingService service) { this.levelingService = service; }
+
+    public LevelingService levelingService() { return levelingService; }
 
     public MusicPanelModeResolver.Selection musicPanelStatus(Guild guild) {
         if (musicPanelStatusResolver != null) return musicPanelStatusResolver.apply(guild);

@@ -1,0 +1,979 @@
+package com.norule.musicbot.storage.sqlite;
+
+import com.norule.musicbot.domain.leveling.LevelFormula;
+import com.norule.musicbot.domain.leveling.LevelOptions;
+import com.norule.musicbot.domain.leveling.LevelRepository;
+import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.leveling.LevelSettings.Notification;
+import com.norule.musicbot.domain.leveling.LevelSettings.RewardMode;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+public final class LevelingSqliteRepository implements LevelRepository {
+    private static final int PROFILE_BATCH_SIZE = 256;
+    private final SqliteDatabase database;
+
+    public LevelingSqliteRepository(SqliteDatabase database) {
+        this.database = database;
+        database.initializeSchema();
+        write(connection -> {
+            try (Statement schema = connection.createStatement()) {
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_settings (
+                            guild_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                            zone TEXT NOT NULL, quadratic INTEGER NOT NULL, linear INTEGER NOT NULL,
+                            base INTEGER NOT NULL, maximum_level INTEGER NOT NULL,
+                            text_min INTEGER NOT NULL, text_max INTEGER NOT NULL, text_cooldown INTEGER NOT NULL,
+                            text_length INTEGER NOT NULL, text_cap INTEGER NOT NULL, text_repeat INTEGER NOT NULL,
+                            text_symbols INTEGER NOT NULL, voice_rate INTEGER NOT NULL, voice_humans INTEGER NOT NULL,
+                            voice_cap INTEGER NOT NULL, voice_muted INTEGER NOT NULL, voice_self_deaf INTEGER NOT NULL,
+                            voice_server_deaf INTEGER NOT NULL, voice_stage INTEGER NOT NULL, voice_private INTEGER NOT NULL,
+                            excluded_channels TEXT NOT NULL, excluded_roles TEXT NOT NULL
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_profiles (
+                            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                            text_xp INTEGER NOT NULL DEFAULT 0 CHECK (text_xp >= 0),
+                            voice_xp INTEGER NOT NULL DEFAULT 0 CHECK (voice_xp >= 0),
+                            manual_xp INTEGER NOT NULL DEFAULT 0,
+                            total_xp INTEGER GENERATED ALWAYS AS (text_xp + voice_xp + manual_xp) STORED,
+                            level INTEGER NOT NULL DEFAULT 0, last_text_xp_at INTEGER, last_activity_at INTEGER,
+                            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                            present INTEGER NOT NULL DEFAULT 1, membership_at INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (guild_id, user_id), CHECK (total_xp >= 0 AND typeof(total_xp) = 'integer')
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_daily_stats (
+                            guild_id INTEGER NOT NULL, day TEXT NOT NULL, user_id INTEGER NOT NULL,
+                            text_xp INTEGER NOT NULL, voice_xp INTEGER NOT NULL, leveled_up INTEGER NOT NULL,
+                            PRIMARY KEY (guild_id, day, user_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_xp_transactions (
+                            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, event_key TEXT NOT NULL,
+                            source TEXT NOT NULL, occurred_at INTEGER NOT NULL, amount INTEGER NOT NULL,
+                            fingerprint TEXT, PRIMARY KEY (guild_id, event_key)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_audit_logs (
+                            id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+                            action TEXT NOT NULL, occurred_at INTEGER NOT NULL, detail TEXT NOT NULL
+                        )
+                        """);
+                schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_audit ON level_audit_logs(guild_id, id DESC)");
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_delivery_settings (
+                            guild_id INTEGER PRIMARY KEY, reward_mode TEXT NOT NULL, destination TEXT NOT NULL,
+                            channel_id INTEGER NOT NULL, embed INTEGER NOT NULL, notice_when TEXT NOT NULL,
+                            milestone INTEGER NOT NULL, color INTEGER NOT NULL, image TEXT NOT NULL,
+                            mention INTEGER NOT NULL, template TEXT NOT NULL
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_rewards (
+                            guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, level INTEGER NOT NULL,
+                            PRIMARY KEY (guild_id, role_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_reward_grants (
+                            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role_id INTEGER NOT NULL,
+                            PRIMARY KEY (guild_id, user_id, role_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_notification_outbox (
+                            guild_id INTEGER NOT NULL, job_key TEXT NOT NULL, user_id INTEGER NOT NULL,
+                            kind TEXT NOT NULL, generation INTEGER NOT NULL, attempts INTEGER NOT NULL,
+                            due_at INTEGER NOT NULL, channel_id INTEGER NOT NULL, old_level INTEGER NOT NULL,
+                            level INTEGER NOT NULL, xp INTEGER NOT NULL, PRIMARY KEY (guild_id, job_key)
+                        )
+                        """);
+                schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_outbox_due ON level_notification_outbox(due_at)");
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_extra_settings (
+                            guild_id INTEGER PRIMARY KEY, voice_seconds INTEGER NOT NULL, multiplier_cap REAL NOT NULL,
+                            rank_background INTEGER NOT NULL, rank_accent INTEGER NOT NULL, rank_image TEXT NOT NULL
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_multipliers (
+                            guild_id INTEGER NOT NULL, position INTEGER NOT NULL, scope TEXT NOT NULL,
+                            target INTEGER NOT NULL, factor REAL NOT NULL, start_at TEXT, end_at TEXT,
+                            PRIMARY KEY (guild_id, position)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_excluded_members (
+                            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_voice_sessions (
+                            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, revision INTEGER NOT NULL,
+                            observed_at INTEGER NOT NULL, millis INTEGER NOT NULL, weighted_xp INTEGER NOT NULL,
+                            PRIMARY KEY (guild_id, user_id)
+                        )
+                        """);
+                schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_voice_observed ON level_voice_sessions(observed_at)");
+                schema.executeUpdate("""
+                        CREATE INDEX IF NOT EXISTS idx_level_recent_text ON level_xp_transactions
+                            (guild_id, user_id, fingerprint, occurred_at) WHERE fingerprint IS NOT NULL
+                        """);
+                for (Ranking ranking : Ranking.values()) {
+                    String column = xpColumn(ranking);
+                    schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_" + column
+                            + " ON level_profiles(guild_id, present, " + column + " DESC, user_id)");
+                }
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public List<Long> configuredGuilds() {
+        return read(connection -> {
+            try (Statement query = connection.createStatement();
+                 ResultSet rows = query.executeQuery("SELECT guild_id FROM level_settings")) {
+                List<Long> guilds = new ArrayList<>();
+                while (rows.next()) {
+                    guilds.add(rows.getLong(1));
+                }
+                return guilds;
+            }
+        });
+    }
+
+    @Override
+    public SettingsVersion settings(long guildId) {
+        return read(connection -> settings(connection, guildId));
+    }
+
+    private static SettingsVersion settings(Connection connection, long guildId) throws SQLException {
+        try (PreparedStatement query = prepare(connection, """
+                SELECT * FROM level_settings LEFT JOIN level_delivery_settings USING(guild_id) WHERE guild_id = ?
+                """, guildId);
+             ResultSet row = query.executeQuery()) {
+            if (!row.next()) {
+                return new SettingsVersion(LevelSettings.DEFAULT, 0);
+            }
+            LevelFormula formula = new LevelFormula(row.getInt("quadratic"), row.getInt("linear"),
+                    row.getInt("base"), row.getInt("maximum_level"));
+            var text = new LevelSettings.Text(row.getInt("text_min"), row.getInt("text_max"),
+                    row.getInt("text_cooldown"), row.getInt("text_length"), row.getInt("text_cap"),
+                    row.getInt("text_repeat"), row.getBoolean("text_symbols"));
+            var voice = new LevelSettings.Voice(row.getInt("voice_rate"), row.getInt("voice_humans"),
+                    row.getInt("voice_cap"), row.getBoolean("voice_muted"), row.getBoolean("voice_self_deaf"),
+                    row.getBoolean("voice_server_deaf"), row.getBoolean("voice_stage"), row.getBoolean("voice_private"));
+            RewardMode mode = row.getString("reward_mode") == null ? LevelSettings.DEFAULT.rewardMode()
+                    : RewardMode.valueOf(row.getString("reward_mode"));
+            Notification notification = row.getString("destination") == null ? LevelSettings.DEFAULT.notification()
+                    : new Notification(LevelSettings.Destination.valueOf(row.getString("destination")), row.getLong("channel_id"),
+                            row.getBoolean("embed"), LevelSettings.NoticeWhen.valueOf(row.getString("notice_when")),
+                            row.getInt("milestone"), row.getInt("color"), row.getString("image"), row.getBoolean("mention"),
+                            row.getString("template"));
+            var settings = new LevelSettings(row.getBoolean("enabled"), ZoneId.of(row.getString("zone")), formula, text, voice,
+                    ids(row.getString("excluded_channels")), ids(row.getString("excluded_roles")), mode, notification,
+                    options(connection, guildId));
+            return new SettingsVersion(settings, row.getLong("revision"));
+        }
+    }
+
+    private static LevelOptions options(Connection connection, long guildId) throws SQLException {
+        try (PreparedStatement query = prepare(connection, "SELECT * FROM level_extra_settings WHERE guild_id = ?", guildId);
+             ResultSet row = query.executeQuery()) {
+            if (!row.next()) return LevelOptions.DEFAULT;
+            var style = new LevelOptions.RankStyle(row.getInt("rank_background"), row.getInt("rank_accent"), row.getString("rank_image"));
+            List<LevelOptions.Multiplier> multipliers = new ArrayList<>();
+            try (PreparedStatement rules = prepare(connection, "SELECT * FROM level_multipliers WHERE guild_id = ? ORDER BY position", guildId);
+                 ResultSet multiplier = rules.executeQuery()) {
+                while (multiplier.next()) {
+                    String start = multiplier.getString("start_at");
+                    String end = multiplier.getString("end_at");
+                    multipliers.add(new LevelOptions.Multiplier(LevelOptions.Scope.valueOf(multiplier.getString("scope")),
+                            multiplier.getLong("target"), multiplier.getDouble("factor"), start == null ? null : Instant.parse(start),
+                            end == null ? null : Instant.parse(end)));
+                }
+            }
+            Set<Long> excluded = new HashSet<>();
+            try (PreparedStatement users = prepare(connection, "SELECT user_id FROM level_excluded_members WHERE guild_id = ?", guildId);
+                 ResultSet member = users.executeQuery()) {
+                while (member.next()) excluded.add(member.getLong(1));
+            }
+            return new LevelOptions(row.getInt("voice_seconds"), excluded, row.getDouble("multiplier_cap"), multipliers, style);
+        }
+    }
+
+    private static void saveOptions(Connection connection, long guildId, LevelOptions options) throws SQLException {
+        var style = options.rankStyle();
+        execute(connection, """
+                INSERT INTO level_extra_settings VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET voice_seconds=excluded.voice_seconds, multiplier_cap=excluded.multiplier_cap,
+                    rank_background=excluded.rank_background, rank_accent=excluded.rank_accent, rank_image=excluded.rank_image
+                """, guildId, options.voiceSettlementSeconds(), options.multiplierCap(), style.background(), style.accent(), style.image());
+        execute(connection, "DELETE FROM level_multipliers WHERE guild_id = ?", guildId);
+        int position = 0;
+        for (var m : options.multipliers()) {
+            execute(connection, "INSERT INTO level_multipliers VALUES (?, ?, ?, ?, ?, ?, ?)", guildId, position++, m.scope().name(),
+                    m.target(), m.factor(), m.start() == null ? null : m.start().toString(), m.end() == null ? null : m.end().toString());
+        }
+        execute(connection, "DELETE FROM level_excluded_members WHERE guild_id = ?", guildId);
+        for (long excluded : options.leaderboardExcludedMembers()) {
+            execute(connection, "INSERT INTO level_excluded_members VALUES (?, ?)", guildId, excluded);
+        }
+    }
+
+    @Override
+    public SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings value, Instant now) {
+        return write(connection -> {
+            SettingsVersion previous = settings(connection, guildId);
+            if (previous.revision() != revision) {
+                throw new java.util.ConcurrentModificationException("Level settings changed");
+            }
+            if (previous.settings().equals(value)) {
+                return previous;
+            }
+            LevelFormula formula = value.formula();
+            var text = value.text();
+            var voice = value.voice();
+            execute(connection, """
+                    INSERT INTO level_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        revision=excluded.revision, enabled=excluded.enabled, zone=excluded.zone,
+                        quadratic=excluded.quadratic, linear=excluded.linear, base=excluded.base,
+                        maximum_level=excluded.maximum_level, text_min=excluded.text_min, text_max=excluded.text_max,
+                        text_cooldown=excluded.text_cooldown, text_length=excluded.text_length, text_cap=excluded.text_cap,
+                        text_repeat=excluded.text_repeat, text_symbols=excluded.text_symbols, voice_rate=excluded.voice_rate,
+                        voice_humans=excluded.voice_humans, voice_cap=excluded.voice_cap, voice_muted=excluded.voice_muted,
+                        voice_self_deaf=excluded.voice_self_deaf, voice_server_deaf=excluded.voice_server_deaf,
+                        voice_stage=excluded.voice_stage, voice_private=excluded.voice_private,
+                        excluded_channels=excluded.excluded_channels, excluded_roles=excluded.excluded_roles
+                    """, guildId, revision + 1, value.enabled(), value.zone().getId(), formula.quadratic(), formula.linear(),
+                    formula.base(), formula.maximumLevel(), text.minimumXp(), text.maximumXp(), text.cooldownSeconds(),
+                    text.minimumLength(), text.dailyCap(), text.duplicateSeconds(), text.allowNonAlphanumeric(),
+                    voice.xpPerMinute(), voice.minimumHumans(), voice.dailyCap(), voice.allowSelfMute(),
+                    voice.allowSelfDeafen(), voice.allowServerDeafen(), voice.allowStage(), voice.allowPrivateRooms(),
+                    joinIds(value.excludedChannels()), joinIds(value.excludedRoles()));
+            Notification notice = value.notification();
+            execute(connection, """
+                    INSERT INTO level_delivery_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET reward_mode=excluded.reward_mode, destination=excluded.destination,
+                        channel_id=excluded.channel_id, embed=excluded.embed, notice_when=excluded.notice_when,
+                        milestone=excluded.milestone, color=excluded.color, image=excluded.image,
+                        mention=excluded.mention, template=excluded.template
+                    """, guildId, value.rewardMode().name(), notice.destination().name(), notice.channelId(), notice.embed(),
+                    notice.when().name(), notice.milestone(), notice.color(), notice.image(), notice.mention(), notice.template());
+            if (!previous.settings().options().equals(value.options())) saveOptions(connection, guildId, value.options());
+            boolean formulaChanged = !previous.settings().formula().equals(formula);
+            if (formulaChanged) {
+                formulaImpact(connection, guildId, formula, true);
+            }
+            if (value.enabled() && (!previous.settings().enabled() || formulaChanged || previous.settings().rewardMode() != value.rewardMode())) {
+                enqueueGuildRoles(connection, guildId, now.toEpochMilli());
+            }
+            if (!value.enabled()) {
+                execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ?", guildId);
+            }
+            audit(connection, guildId, actorId, "settings", now, Long.toString(revision + 1));
+            return new SettingsVersion(value, revision + 1);
+        });
+    }
+
+    @Override
+    public FormulaImpact previewFormula(long guildId, LevelFormula formula) {
+        return read(connection -> formulaImpact(connection, guildId, formula, false));
+    }
+
+    private static FormulaImpact formulaImpact(Connection connection, long guildId, LevelFormula formula, boolean apply)
+            throws SQLException {
+        long members = 0;
+        long increases = 0;
+        long decreases = 0;
+        long lastId = 0;
+        while (true) {
+            List<RankedMember> batch = new ArrayList<>(PROFILE_BATCH_SIZE);
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT user_id, level, total_xp FROM level_profiles
+                    WHERE guild_id = ? AND user_id > ? ORDER BY user_id LIMIT ?
+                    """, guildId, lastId, PROFILE_BATCH_SIZE); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    batch.add(new RankedMember(rows.getLong(1), rows.getInt(2), rows.getLong(3)));
+                }
+            }
+            if (batch.isEmpty()) {
+                return new FormulaImpact(members, increases, decreases);
+            }
+            for (RankedMember profile : batch) {
+                int newLevel = formula.levelFor(profile.xp());
+                members++;
+                increases += newLevel > profile.level() ? 1 : 0;
+                decreases += newLevel < profile.level() ? 1 : 0;
+                if (apply && newLevel != profile.level()) {
+                    execute(connection, "UPDATE level_profiles SET level = ? WHERE guild_id = ? AND user_id = ?",
+                            newLevel, guildId, profile.userId());
+                }
+            }
+            lastId = batch.getLast().userId();
+        }
+    }
+
+    @Override
+    public List<Award> award(List<Award> awards) {
+        return write(connection -> {
+            List<Award> granted = new ArrayList<>(awards.size());
+            var settings = new java.util.HashMap<Long, SettingsVersion>();
+            for (Award award : awards) {
+                SettingsVersion current = settings.get(award.guildId());
+                if (current == null) {
+                    current = settings(connection, award.guildId());
+                    settings.put(award.guildId(), current);
+                }
+                if (current.settings().enabled() && current.revision() == award.settingsRevision()
+                        && award(connection, award, current.settings())) {
+                    granted.add(award);
+                }
+            }
+            return List.copyOf(granted);
+        });
+    }
+
+    @Override
+    public List<VoiceProgress> recentVoiceProgress(Instant since, int limit) {
+        return read(connection -> {
+            List<VoiceProgress> progress = new ArrayList<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT voice.* FROM level_voice_sessions voice JOIN level_settings settings USING(guild_id)
+                    WHERE settings.enabled = 1 AND voice.revision = settings.revision AND voice.observed_at > ?
+                    ORDER BY voice.observed_at DESC LIMIT ?
+                    """, since.toEpochMilli(), limit); ResultSet row = query.executeQuery()) {
+                while (row.next()) {
+                    progress.add(new VoiceProgress(row.getLong("guild_id"), row.getLong("user_id"), LocalDate.parse(row.getString("day")),
+                            row.getLong("revision"), Instant.ofEpochMilli(row.getLong("observed_at")), row.getLong("millis"), row.getLong("weighted_xp")));
+                }
+            }
+            return List.copyOf(progress);
+        });
+    }
+
+    @Override
+    public void checkpointVoice(List<VoiceCheckpoint> checkpoints, Instant expireBefore) {
+        write(connection -> {
+            var guildSettings = new java.util.HashMap<Long, SettingsVersion>();
+            for (VoiceCheckpoint checkpoint : checkpoints) {
+                VoiceProgress progress = checkpoint.progress();
+                SettingsVersion current = guildSettings.get(progress.guildId());
+                if (current == null) {
+                    current = settings(connection, progress.guildId());
+                    guildSettings.put(progress.guildId(), current);
+                }
+                if (!current.settings().enabled() || current.revision() != progress.revision()) continue;
+                int updated = execute(connection, """
+                        INSERT INTO level_voice_sessions VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(guild_id, user_id) DO UPDATE SET day=excluded.day, revision=excluded.revision,
+                            observed_at=excluded.observed_at, millis=excluded.millis, weighted_xp=excluded.weighted_xp
+                        WHERE revision != excluded.revision OR observed_at < excluded.observed_at
+                        """, progress.guildId(), progress.userId(), progress.day().toString(), progress.revision(),
+                        progress.at().toEpochMilli(), progress.millis(), progress.weightedXp());
+                if (updated != 0 && checkpoint.award() != null) award(connection, checkpoint.award(), current.settings());
+            }
+            execute(connection, """
+                    DELETE FROM level_voice_sessions WHERE rowid IN (SELECT rowid FROM level_voice_sessions
+                        WHERE observed_at < ? ORDER BY observed_at LIMIT 256)
+                    """, expireBefore.toEpochMilli());
+            return null;
+        });
+    }
+
+    private static boolean award(Connection connection, Award award, LevelSettings rules) throws SQLException {
+        long guild = award.guildId();
+        long user = award.userId();
+        long at = award.occurredAt().toEpochMilli();
+        boolean text = award.source() == Source.TEXT;
+        String day = award.day().toString();
+        int previousLevel = 0;
+        long previousXp = 0;
+        long previousSourceXp = 0;
+        try (PreparedStatement query = prepare(connection, """
+                SELECT total_xp, text_xp, voice_xp, level, last_text_xp_at, present FROM level_profiles WHERE guild_id = ? AND user_id = ?
+                """, guild, user); ResultSet profile = query.executeQuery()) {
+            if (profile.next()) {
+                if (!profile.getBoolean("present")) {
+                    return false;
+                }
+                long lastText = profile.getLong("last_text_xp_at");
+                if (text && !profile.wasNull() && at - lastText < award.cooldownSeconds() * 1000L) {
+                    return false;
+                }
+                previousLevel = profile.getInt("level");
+                previousXp = profile.getLong("total_xp");
+                previousSourceXp = profile.getLong(text ? "text_xp" : "voice_xp");
+            }
+        }
+        if (text && award.fingerprint() != null && scalar(connection, """
+                SELECT EXISTS(SELECT 1 FROM level_xp_transactions
+                    WHERE guild_id = ? AND user_id = ? AND fingerprint = ? AND occurred_at > ?)
+                """, guild, user, award.fingerprint(), at - award.duplicateSeconds() * 1000L) == 1) {
+            return false;
+        }
+        String sourceColumn = text ? "text_xp" : "voice_xp";
+        long earned = scalar(connection, "SELECT " + sourceColumn
+                + " FROM level_daily_stats WHERE guild_id = ? AND day = ? AND user_id = ?", guild, day, user);
+        long available = Math.min(MAX_XP - previousXp, MAX_XP - previousSourceXp);
+        long amount = Math.min(award.amount(), Math.min(award.dailyCap() - earned, available));
+        if (amount <= 0 || execute(connection, """
+                INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount, fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id, event_key) DO NOTHING
+                """, guild, user, award.eventKey(), award.source().name(), at, amount, award.fingerprint()) == 0) {
+            return false;
+        }
+        int level = rules.formula().levelFor(previousXp + amount);
+        long textXp = text ? amount : 0;
+        long voiceXp = text ? 0 : amount;
+        execute(connection, """
+                INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, level, last_text_xp_at,
+                    last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    text_xp = text_xp + excluded.text_xp, voice_xp = voice_xp + excluded.voice_xp,
+                    level = excluded.level, last_text_xp_at = COALESCE(excluded.last_text_xp_at, last_text_xp_at),
+                    last_activity_at = MAX(COALESCE(last_activity_at, 0), excluded.last_activity_at),
+                    updated_at = MAX(updated_at, excluded.updated_at)
+                """, guild, user, textXp, voiceXp, level, text ? at : null, at, at, at);
+        execute(connection, """
+                INSERT INTO level_daily_stats VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, day, user_id) DO UPDATE SET text_xp = text_xp + excluded.text_xp,
+                    voice_xp = voice_xp + excluded.voice_xp, leveled_up = MAX(leveled_up, excluded.leveled_up)
+                """, guild, day, user, textXp, voiceXp, level > previousLevel);
+        if (earned + amount == award.dailyCap()) {
+            audit(connection, guild, 0, "xp_cap_reached", award.occurredAt(), user + " · " + award.source().name() + " · " + day);
+        }
+        if (level > previousLevel) {
+            if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_rewards WHERE guild_id = ? AND level <= ?)", guild, level) != 0) {
+                enqueueRoles(connection, guild, user, at);
+            }
+            Notification notice = rules.notification();
+            if (notice.destination() != LevelSettings.Destination.OFF
+                    && (notice.when() != LevelSettings.NoticeWhen.MILESTONE || level / notice.milestone() > previousLevel / notice.milestone())) {
+                execute(connection, """
+                        INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'NOTIFICATION', 1, 0, ?, ?, ?, ?, ?)
+                        ON CONFLICT(guild_id, job_key) DO NOTHING
+                        """, guild, "notice:" + award.eventKey(), user, at, award.channelId(), previousLevel, level, previousXp + amount);
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void membership(long guildId, long userId, boolean present, Instant observedAt) {
+        long at = observedAt.toEpochMilli();
+        write(connection -> {
+            long state = scalar(connection, "SELECT present + 1 FROM level_profiles WHERE guild_id = ? AND user_id = ?",
+                    guildId, userId);
+            if (state == 0) return null;
+            int changed = execute(connection, """
+                    UPDATE level_profiles SET present = ?, membership_at = ?
+                    WHERE guild_id = ? AND user_id = ? AND membership_at < ?
+                    """, present, at, guildId, userId, at);
+            if (changed != 0 && (state == 2) != present) {
+                if (present) {
+                    if (settings(connection, guildId).settings().enabled()) enqueueRoles(connection, guildId, userId, at);
+                } else {
+                    execute(connection, "DELETE FROM level_reward_grants WHERE guild_id = ? AND user_id = ?", guildId, userId);
+                    execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ?", guildId, userId);
+                }
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public MemberRank rank(long guildId, long userId) {
+        return read(connection -> {
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT profile.*, CASE WHEN profile.present = 1 AND profile.total_xp > 0 AND NOT EXISTS (
+                        SELECT 1 FROM level_excluded_members excluded WHERE excluded.guild_id = profile.guild_id
+                            AND excluded.user_id = profile.user_id) THEN
+                        1 + (SELECT COUNT(*) FROM level_profiles other WHERE other.guild_id = profile.guild_id
+                            AND other.present = 1 AND NOT EXISTS (SELECT 1 FROM level_excluded_members excluded
+                                WHERE excluded.guild_id = other.guild_id AND excluded.user_id = other.user_id)
+                            AND (other.total_xp > profile.total_xp
+                                OR (other.total_xp = profile.total_xp AND other.user_id < profile.user_id))) ELSE 0 END AS rank
+                    FROM level_profiles profile WHERE profile.guild_id = ? AND profile.user_id = ?
+                    """, guildId, userId); ResultSet row = query.executeQuery()) {
+                if (!row.next()) {
+                    return new MemberRank(new Profile(userId, 0, 0, 0, 0, true), 0);
+                }
+                return new MemberRank(profile(row, userId), row.getLong("rank"));
+            }
+        });
+    }
+
+    @Override
+    public Leaderboard leaderboard(long guildId, Ranking ranking, LocalDate from, LocalDate through, int page, int size) {
+        return leaderboard(guildId, ranking, from, through, page, size, 0);
+    }
+
+    @Override
+    public Leaderboard leaderboard(long guildId, Ranking ranking, LocalDate from, LocalDate through, int page, int size,
+                                   long targetUser) {
+        return read(connection -> {
+            String column = xpColumn(ranking);
+            String unexcluded = "NOT EXISTS (SELECT 1 FROM level_excluded_members excluded WHERE excluded.guild_id = profile.guild_id AND excluded.user_id = profile.user_id)";
+            String rowsSql = "SELECT user_id, level, " + column + " AS xp FROM level_profiles profile WHERE guild_id = ? AND present = 1 AND " + unexcluded;
+            Object[] parameters = {guildId};
+            if (from != null) {
+                String amount = ranking == Ranking.TOTAL ? "daily.text_xp + daily.voice_xp" : "daily." + column;
+                rowsSql = "SELECT profile.user_id, profile.level, SUM(" + amount + ") AS xp "
+                        + "FROM level_daily_stats daily JOIN level_profiles profile USING(guild_id, user_id) "
+                        + "WHERE daily.guild_id = ? AND profile.present = 1 AND daily.day BETWEEN ? AND ? AND " + unexcluded + " GROUP BY profile.user_id";
+                parameters = new Object[] {guildId, from.toString(), through.toString()};
+            }
+            long total = scalar(connection, "SELECT COUNT(*) FROM (" + rowsSql + ") WHERE xp > 0", parameters);
+            long position = 0;
+            if (targetUser > 0) {
+                Object[] rankParameters = Arrays.copyOf(parameters, parameters.length + 1);
+                rankParameters[parameters.length] = targetUser;
+                position = scalar(connection, "SELECT position FROM (SELECT user_id, ROW_NUMBER() OVER (ORDER BY xp DESC, user_id) AS position "
+                        + "FROM (" + rowsSql + ") WHERE xp > 0) WHERE user_id = ?", rankParameters);
+            }
+            long selected = position > 0 ? (position - 1) / size + 1 : page;
+            int clamped = (int) Math.min(selected, Math.max(1L, (total + size - 1) / size));
+            Object[] pageParameters = Arrays.copyOf(parameters, parameters.length + 2);
+            pageParameters[parameters.length] = size;
+            pageParameters[parameters.length + 1] = (clamped - 1L) * size;
+            List<RankedMember> result = new ArrayList<>(size);
+            try (PreparedStatement query = prepare(connection, "SELECT * FROM (" + rowsSql
+                    + ") WHERE xp > 0 ORDER BY xp DESC, user_id LIMIT ? OFFSET ?", pageParameters);
+                 ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new RankedMember(rows.getLong(1), rows.getInt(2), rows.getLong(3)));
+                }
+            }
+            return new Leaderboard(List.copyOf(result), total, clamped, size, position);
+        });
+    }
+
+    @Override
+    public List<DayStats> dailyStats(long guildId, LocalDate from, LocalDate through) {
+        return read(connection -> {
+            List<DayStats> days = new ArrayList<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT day, SUM(text_xp), SUM(voice_xp), SUM(leveled_up) FROM level_daily_stats
+                    WHERE guild_id = ? AND day BETWEEN ? AND ? GROUP BY day ORDER BY day
+                    """, guildId, from.toString(), through.toString()); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    days.add(new DayStats(LocalDate.parse(rows.getString(1)), rows.getLong(2), rows.getLong(3), rows.getLong(4)));
+                }
+            }
+            return List.copyOf(days);
+        });
+    }
+
+    @Override
+    public List<LevelCount> levelDistribution(long guildId) {
+        return read(connection -> {
+            List<LevelCount> counts = new ArrayList<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT level, COUNT(*) FROM level_profiles WHERE guild_id = ? AND present = 1 AND total_xp > 0
+                    GROUP BY level ORDER BY level
+                    """, guildId); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) counts.add(new LevelCount(rows.getInt(1), rows.getLong(2)));
+            }
+            return List.copyOf(counts);
+        });
+    }
+
+    @Override
+    public Profile adjust(long guildId, long actorId, long userId, Adjustment operation, long amount, String key, Instant now) {
+        return write(connection -> {
+            Profile previous = profile(connection, guildId, userId);
+            long total = switch (operation) {
+                case ADD -> Math.min(MAX_XP, previous.totalXp() + amount);
+                case REMOVE -> Math.max(0, previous.totalXp() - amount);
+                case SET -> amount;
+                case RESET -> 0;
+            };
+            long at = now.toEpochMilli();
+            int inserted = execute(connection, """
+                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
+                    VALUES (?, ?, ?, 'MANUAL', ?, ?) ON CONFLICT(guild_id, event_key) DO NOTHING
+                    """, guildId, userId, "manual:" + key, at, total - previous.totalXp());
+            if (inserted == 0) {
+                return previous;
+            }
+            LevelSettings rules = settings(connection, guildId).settings();
+            int level = rules.formula().levelFor(total);
+            long text = operation == Adjustment.RESET ? 0 : previous.textXp();
+            long voice = operation == Adjustment.RESET ? 0 : previous.voiceXp();
+            long manual = total - text - voice;
+            execute(connection, """
+                    INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                        text_xp = excluded.text_xp, voice_xp = excluded.voice_xp, manual_xp = excluded.manual_xp,
+                        level = excluded.level, updated_at = MAX(updated_at, excluded.updated_at)
+                    """, guildId, userId, text, voice, manual, level, at, at);
+            if (operation == Adjustment.RESET) {
+                execute(connection, "DELETE FROM level_daily_stats WHERE guild_id = ? AND user_id = ?", guildId, userId);
+                execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ? AND kind = 'NOTIFICATION'", guildId, userId);
+            }
+            if (rules.enabled() && previous.present() && (previous.level() != level || operation == Adjustment.RESET)) {
+                enqueueRoles(connection, guildId, userId, at);
+            }
+            audit(connection, guildId, actorId, "xp_" + operation.name().toLowerCase(java.util.Locale.ROOT), now,
+                    userId + " " + previous.totalXp() + " → " + total);
+            return new Profile(userId, text, voice, manual, level, previous.present());
+        });
+    }
+
+    @Override
+    public SettingsVersion resetGuild(long guildId, long actorId, long revision, String key, Instant now) {
+        return write(connection -> {
+            SettingsVersion version = settings(connection, guildId);
+            int inserted = execute(connection, """
+                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
+                    VALUES (?, 0, ?, 'MANUAL', ?, 0) ON CONFLICT(guild_id, event_key) DO NOTHING
+                    """, guildId, "reset:" + key, now.toEpochMilli());
+            if (inserted == 0) return version;
+            if (revision == 0 || revision != version.revision()) {
+                throw new java.util.ConcurrentModificationException("Level settings changed");
+            }
+            execute(connection, """
+                    UPDATE level_profiles SET text_xp = 0, voice_xp = 0, manual_xp = 0, level = 0,
+                        last_text_xp_at = NULL, last_activity_at = NULL, updated_at = ? WHERE guild_id = ?
+                    """, now.toEpochMilli(), guildId);
+            execute(connection, "DELETE FROM level_daily_stats WHERE guild_id = ?", guildId);
+            execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ?", guildId);
+            execute(connection, "UPDATE level_settings SET revision = revision + 1 WHERE guild_id = ?", guildId);
+            if (version.settings().enabled()) enqueueGuildRoles(connection, guildId, now.toEpochMilli());
+            audit(connection, guildId, actorId, "xp_reset_all", now, "");
+            return new SettingsVersion(version.settings(), revision + 1);
+        });
+    }
+
+    @Override
+    public SettingsVersion importProfiles(long guildId, long actorId, long revision, String key,
+                                         List<ImportedProfile> profiles, Set<Long> currentMembers, Instant now) {
+        return write(connection -> {
+            SettingsVersion version = settings(connection, guildId);
+            int inserted = execute(connection, """
+                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
+                    VALUES (?, 0, ?, 'MANUAL', ?, 0) ON CONFLICT(guild_id, event_key) DO NOTHING
+                    """, guildId, "import:" + key, now.toEpochMilli());
+            if (inserted == 0) return version;
+            if (revision == 0 || version.revision() != revision) {
+                throw new java.util.ConcurrentModificationException("Level settings changed");
+            }
+            long at = now.toEpochMilli();
+            for (ImportedProfile profile : profiles) {
+                boolean present = currentMembers.contains(profile.userId());
+                if (!present && scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_profiles WHERE guild_id = ? AND user_id = ? AND present = 0)",
+                        guildId, profile.userId()) == 0) {
+                    throw new IllegalArgumentException("Imported member does not belong to this guild");
+                }
+                int level = version.settings().formula().levelFor(profile.total());
+                execute(connection, """
+                        INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level,
+                            present, membership_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                            text_xp = excluded.text_xp, voice_xp = excluded.voice_xp, manual_xp = excluded.manual_xp,
+                            level = excluded.level, updated_at = excluded.updated_at,
+                            present = CASE WHEN excluded.present = 1 AND membership_at < excluded.membership_at THEN 1 ELSE present END,
+                            membership_at = CASE WHEN excluded.present = 1 THEN MAX(membership_at, excluded.membership_at) ELSE membership_at END
+                        """, guildId, profile.userId(), profile.textXp(), profile.voiceXp(), profile.manualXp(), level, present, at, at, at);
+                execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ? AND kind = 'NOTIFICATION'", guildId, profile.userId());
+                if (present && version.settings().enabled()) enqueueRoles(connection, guildId, profile.userId(), at);
+            }
+            execute(connection, "UPDATE level_settings SET revision = revision + 1 WHERE guild_id = ?", guildId);
+            audit(connection, guildId, actorId, "xp_import", now, Integer.toString(profiles.size()));
+            return new SettingsVersion(version.settings(), revision + 1);
+        });
+    }
+
+    @Override
+    public List<Profile> profiles(long guildId, long afterId, int limit) {
+        return read(connection -> {
+            List<Profile> result = new ArrayList<>(limit);
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT * FROM level_profiles WHERE guild_id = ? AND user_id > ? ORDER BY user_id LIMIT ?
+                    """, guildId, afterId, limit); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) result.add(profile(rows, rows.getLong("user_id")));
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override
+    public List<Audit> audits(long guildId, long beforeId, int limit) {
+        return read(connection -> {
+            List<Audit> result = new ArrayList<>(limit);
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT id, actor_id, action, occurred_at, detail FROM level_audit_logs
+                    WHERE guild_id = ? AND id < ? ORDER BY id DESC LIMIT ?
+                    """, guildId, beforeId, limit); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new Audit(rows.getLong(1), rows.getLong(2), rows.getString(3),
+                            Instant.ofEpochMilli(rows.getLong(4)), rows.getString(5)));
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override
+    public List<Reward> rewards(long guildId) {
+        return read(connection -> {
+            List<Reward> result = new ArrayList<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT level, role_id FROM level_rewards WHERE guild_id = ? ORDER BY level, role_id
+                    """, guildId); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new Reward(rows.getInt(1), rows.getLong(2)));
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override
+    public void updateReward(long guildId, long actorId, Reward reward, boolean add, Instant now) {
+        write(connection -> {
+            if (add && scalar(connection, "SELECT COUNT(*) FROM level_rewards WHERE guild_id = ?", guildId) >= 100
+                    && scalar(connection, "SELECT COUNT(*) FROM level_rewards WHERE guild_id = ? AND role_id = ?", guildId, reward.roleId()) == 0) {
+                throw new IllegalArgumentException("Too many level rewards");
+            }
+            int changed = add ? execute(connection, """
+                    INSERT INTO level_rewards(guild_id, role_id, level) VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, role_id) DO UPDATE SET level = excluded.level WHERE level != excluded.level
+                    """, guildId, reward.roleId(), reward.level()) : execute(connection, """
+                    DELETE FROM level_rewards WHERE guild_id = ? AND role_id = ? AND level = ?
+                    """, guildId, reward.roleId(), reward.level());
+            if (changed > 0) {
+                if (settings(connection, guildId).settings().enabled()) {
+                    enqueueGuildRoles(connection, guildId, now.toEpochMilli());
+                }
+                audit(connection, guildId, actorId, add ? "reward_add" : "reward_remove", now,
+                        reward.level() + " " + reward.roleId());
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public void syncRoles(long guildId, long userId, Instant now) {
+        write(connection -> {
+            if (settings(connection, guildId).settings().enabled() && profile(connection, guildId, userId).present()) {
+                enqueueRoles(connection, guildId, userId, now.toEpochMilli());
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public Set<Long> managedRoles(long guildId, long userId) {
+        return read(connection -> {
+            Set<Long> result = new HashSet<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT role_id FROM level_reward_grants WHERE guild_id = ? AND user_id = ?
+                    """, guildId, userId); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(rows.getLong(1));
+                }
+            }
+            return Set.copyOf(result);
+        });
+    }
+
+    @Override
+    public void roleGrant(long guildId, long userId, long roleId, boolean granted) {
+        write(connection -> granted ? execute(connection, """
+                INSERT INTO level_reward_grants SELECT ?, ?, ? WHERE EXISTS (
+                    SELECT 1 FROM level_profiles WHERE guild_id = ? AND user_id = ? AND present = 1)
+                ON CONFLICT DO NOTHING
+                """, guildId, userId, roleId, guildId, userId) : execute(connection, """
+                DELETE FROM level_reward_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                """, guildId, userId, roleId));
+    }
+
+    @Override
+    public List<Job> pendingJobs(Instant now, int limit) {
+        return read(connection -> {
+            List<Job> result = new ArrayList<>(limit);
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT * FROM level_notification_outbox pending WHERE due_at <= ? AND (pending.kind = 'ROLES' OR NOT EXISTS (
+                        SELECT 1 FROM level_notification_outbox roles WHERE roles.guild_id = pending.guild_id
+                            AND roles.job_key = 'roles:' || pending.user_id))
+                    ORDER BY due_at, kind DESC, guild_id, job_key LIMIT ?
+                    """, now.toEpochMilli(), limit); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new Job(rows.getLong("guild_id"), rows.getLong("user_id"), rows.getString("job_key"),
+                            JobKind.valueOf(rows.getString("kind")), rows.getLong("generation"), rows.getInt("attempts"),
+                            rows.getLong("channel_id"), rows.getInt("old_level"), rows.getInt("level"), rows.getLong("xp")));
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override
+    public boolean jobCurrent(Job job) {
+        return read(connection -> scalar(connection, """
+                SELECT EXISTS(SELECT 1 FROM level_notification_outbox WHERE guild_id = ? AND job_key = ? AND generation = ?)
+                """, job.guildId(), job.key(), job.generation()) != 0);
+    }
+
+    @Override
+    public void finishJob(Job job, Instant retryAt) {
+        write(connection -> retryAt == null ? execute(connection, """
+                DELETE FROM level_notification_outbox WHERE guild_id = ? AND job_key = ? AND generation = ?
+                """, job.guildId(), job.key(), job.generation()) : execute(connection, """
+                UPDATE level_notification_outbox SET attempts = attempts + 1, due_at = ?
+                WHERE guild_id = ? AND job_key = ? AND generation = ?
+                """, retryAt.toEpochMilli(), job.guildId(), job.key(), job.generation()));
+    }
+
+    private static void enqueueRoles(Connection connection, long guildId, long userId, long at) throws SQLException {
+        execute(connection, """
+                INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'ROLES', random(), 0, ?, 0, 0, 0, 0)
+                ON CONFLICT(guild_id, job_key) DO UPDATE SET generation = excluded.generation, attempts = 0,
+                    due_at = MIN(due_at, excluded.due_at)
+                """, guildId, "roles:" + userId, userId, at);
+    }
+
+    private static void enqueueGuildRoles(Connection connection, long guildId, long at) throws SQLException {
+        execute(connection, """
+                INSERT INTO level_notification_outbox
+                    SELECT guild_id, 'roles:' || user_id, user_id, 'ROLES', random(), 0, ?, 0, 0, 0, 0 FROM level_profiles
+                    WHERE guild_id = ? AND present = 1 AND (EXISTS (
+                        SELECT 1 FROM level_rewards reward WHERE reward.guild_id = level_profiles.guild_id
+                            AND reward.level <= level_profiles.level) OR EXISTS (
+                        SELECT 1 FROM level_reward_grants grants WHERE grants.guild_id = level_profiles.guild_id
+                            AND grants.user_id = level_profiles.user_id))
+                ON CONFLICT(guild_id, job_key) DO UPDATE SET generation = excluded.generation, attempts = 0,
+                    due_at = MIN(due_at, excluded.due_at)
+                """, at, guildId);
+    }
+
+    private static void audit(Connection connection, long guildId, long actorId, String action, Instant now, String detail)
+            throws SQLException {
+        execute(connection, "INSERT INTO level_audit_logs(guild_id, actor_id, action, occurred_at, detail) VALUES (?, ?, ?, ?, ?)",
+                guildId, actorId, action, now.toEpochMilli(), detail);
+    }
+
+    private static Profile profile(Connection connection, long guildId, long userId) throws SQLException {
+        try (PreparedStatement query = prepare(connection, "SELECT * FROM level_profiles WHERE guild_id = ? AND user_id = ?",
+                guildId, userId); ResultSet row = query.executeQuery()) {
+            return row.next() ? profile(row, userId) : new Profile(userId, 0, 0, 0, 0, true);
+        }
+    }
+
+    private static Profile profile(ResultSet row, long userId) throws SQLException {
+        return new Profile(userId, row.getLong("text_xp"), row.getLong("voice_xp"), row.getLong("manual_xp"),
+                row.getInt("level"), row.getBoolean("present"));
+    }
+
+    private static String xpColumn(Ranking ranking) {
+        return switch (ranking) {
+            case TOTAL -> "total_xp";
+            case TEXT -> "text_xp";
+            case VOICE -> "voice_xp";
+        };
+    }
+
+    private static Set<Long> ids(String value) {
+        return value.isEmpty() ? Set.of() : Arrays.stream(value.split(",")).map(Long::parseLong).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private static String joinIds(Set<Long> ids) {
+        return ids.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
+    }
+
+    private static long scalar(Connection connection, String sql, Object... parameters) throws SQLException {
+        try (PreparedStatement query = prepare(connection, sql, parameters); ResultSet row = query.executeQuery()) {
+            return row.next() ? row.getLong(1) : 0;
+        }
+    }
+
+    private static int execute(Connection connection, String sql, Object... parameters) throws SQLException {
+        try (PreparedStatement statement = prepare(connection, sql, parameters)) {
+            return statement.executeUpdate();
+        }
+    }
+
+    private static PreparedStatement prepare(Connection connection, String sql, Object... parameters) throws SQLException {
+        PreparedStatement statement = connection.prepareStatement(sql);
+        try {
+            for (int i = 0; i < parameters.length; i++) {
+                statement.setObject(i + 1, parameters[i]);
+            }
+            return statement;
+        } catch (SQLException failure) {
+            statement.close();
+            throw failure;
+        }
+    }
+
+    private <T> T read(SqlWork<T> work) {
+        return transaction("BEGIN", work);
+    }
+
+    private <T> T write(SqlWork<T> work) {
+        for (int retry = 0; ; retry++) {
+            try {
+                return transaction("BEGIN IMMEDIATE", work);
+            } catch (IllegalStateException failure) {
+                if (retry >= 2 || !(failure.getCause() instanceof SQLException sql)
+                        || ((sql.getErrorCode() & 0xff) != 5 && (sql.getErrorCode() & 0xff) != 6)) {
+                    throw failure;
+                }
+                try {
+                    Thread.sleep(50L * (retry + 1));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    private <T> T transaction(String begin, SqlWork<T> work) {
+        try (Connection connection = database.open(); Statement transaction = connection.createStatement()) {
+            transaction.execute("PRAGMA busy_timeout=1500");
+            transaction.execute(begin);
+            try {
+                T result = work.run(connection);
+                transaction.execute("COMMIT");
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    transaction.execute("ROLLBACK");
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Leveling database operation failed", failure);
+        }
+    }
+
+    @FunctionalInterface
+    private interface SqlWork<T> {
+        T run(Connection connection) throws SQLException;
+    }
+}

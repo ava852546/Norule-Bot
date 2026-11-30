@@ -35,6 +35,9 @@ import com.norule.musicbot.domain.stats.MessageStatsService;
 import com.norule.musicbot.domain.stats.MySqlMessageStatsRepository;
 import com.norule.musicbot.domain.stats.SqliteMessageStatsRepository;
 import com.norule.musicbot.service.stats.GuildActivityService;
+import com.norule.musicbot.service.leveling.LevelingService;
+import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
+import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelingEvents;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.norule.musicbot.web.infra.WebSettings;
 import com.norule.musicbot.shorturl.MySqlShortUrlRepository;
@@ -101,6 +104,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -154,6 +158,7 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<ShortUrlService> SHORT_URL_SERVICE = new AtomicReference<>();
     private static final AtomicReference<MySqlMessageStatsRepository> MYSQL_STATS_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<MessageStatsListener> MESSAGE_STATS_LISTENER = new AtomicReference<>();
+    private static final AtomicReference<LevelingService> LEVELING_SERVICE = new AtomicReference<>();
     private static final AtomicReference<MessageLogCacheRepository> MESSAGE_LOG_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<DuplicateMessageCacheRepository> DUPLICATE_MESSAGE_CACHE_REPOSITORY = new AtomicReference<>();
     private static final AtomicReference<PrivateRoomCacheRepository> PRIVATE_ROOM_CACHE_REPOSITORY = new AtomicReference<>();
@@ -240,10 +245,13 @@ public final class RuntimeBootstrap {
         ShortUrlService shortUrlService = createShortUrlService(config, baseDir);
         TICKET_SERVICE.set(ticketService);
         SHORT_URL_SERVICE.set(shortUrlService);
-        MessageStatsListener messageStatsListener = createMessageStatsListener(statsConfig, config, baseDir);
+        DiscordLevelingEvents levelingEvents = createLevelingEvents(sharedSqliteDatabase, guildSettingsPath, guildSettingsService);
+        MessageStatsListener messageStatsListener = createMessageStatsListener(statsConfig, config, baseDir, levelingEvents);
         if (messageStatsListener != null) {
             MESSAGE_STATS_LISTENER.set(messageStatsListener);
-            playerService.setTrackStartedListener(messageStatsListener.activityTracker()::trackMusic);
+            if (messageStatsListener.activityTracker() != null) {
+                playerService.setTrackStartedListener(messageStatsListener.activityTracker()::trackMusic);
+            }
         }
         MessageLogCacheRepository messageLogCacheRepository = createMessageLogCacheRepository(statsConfig, baseDir);
         DuplicateMessageCacheRepository duplicateMessageCacheRepository = createDuplicateMessageCacheRepository(statsConfig, baseDir);
@@ -274,6 +282,7 @@ public final class RuntimeBootstrap {
                 wordChainOps,
                 provisioningState
         );
+        musicCommandListener.initializeLeveling(LEVELING_SERVICE.get());
         try {
             var selfRoleDatabase = sharedSqliteDatabase != null ? sharedSqliteDatabase
                     : new SqliteDatabase(guildSettingsPath.resolve("self-roles.db"));
@@ -909,6 +918,7 @@ public final class RuntimeBootstrap {
             );
             server.setMusicPanelStatusResolver(musicCommandListener::musicPanelStatus);
             server.setSelfRoleOps(musicCommandListener.selfRoleOps());
+            server.setLevelingService(LEVELING_SERVICE.get());
             MessageStatsListener statsListener = MESSAGE_STATS_LISTENER.get();
             if (statsListener != null) {
                 server.setGuildActivityService(statsListener.activityService());
@@ -974,13 +984,31 @@ public final class RuntimeBootstrap {
         return cwdConfig;
     }
 
-    private static MessageStatsListener createMessageStatsListener(StatsConfig stats, BotConfig config, Path baseDir) {
+    private static DiscordLevelingEvents createLevelingEvents(SqliteDatabase shared, Path guildSettingsPath,
+                                                              GuildSettingsService guildSettingsService) {
+        LevelingService leveling = null;
+        try {
+            SqliteDatabase database = shared != null ? shared : new SqliteDatabase(guildSettingsPath.resolve("leveling.db"));
+            Clock clock = Clock.systemUTC();
+            leveling = new LevelingService(new LevelingSqliteRepository(database), clock);
+            var events = new DiscordLevelingEvents(leveling, clock, I18N_SERVICE::get, guildSettingsService::getLanguage);
+            LEVELING_SERVICE.set(leveling);
+            return events;
+        } catch (RuntimeException failure) {
+            closeQuietly(leveling, "leveling storage");
+            logWarn("[NoRule] Leveling storage unavailable", failure);
+            return null;
+        }
+    }
+
+    private static MessageStatsListener createMessageStatsListener(StatsConfig stats, BotConfig config, Path baseDir,
+                                                                   DiscordLevelingEvents leveling) {
         try {
             if (STORAGE_SQLITE.equalsIgnoreCase(stats.getStorage())) {
                 Path sqlitePath = resolveDataPath(baseDir, stats.getSqlite().getPath());
                 SqliteMessageStatsRepository repository = new SqliteMessageStatsRepository(sqlitePath);
                 logInfo("[NoRule] Message stats storage: sqlite (" + sqlitePath + ")");
-                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()));
+                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()), leveling);
             } else {
                 StatsConfig.Mysql mysql = stats.getMysql();
                 String jdbcUrl = getEnvOrDefault(ENV_MYSQL_JDBC_URL, mysql.getJdbcUrl());
@@ -990,14 +1018,14 @@ public final class RuntimeBootstrap {
                 MySqlMessageStatsRepository repository = new MySqlMessageStatsRepository(jdbcUrl, username, password, poolSize);
                 MYSQL_STATS_REPOSITORY.set(repository);
                 logInfo("[NoRule] Message stats storage: mysql");
-                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()));
+                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()), leveling);
             }
         } catch (Exception e) {
             logWarn("[NoRule] Message stats disabled: " + e.getMessage(), e);
             if (config.isDebug()) {
                 logDebug("[NoRule] Message stats bootstrap error stacktrace", e);
             }
-            return null;
+            return leveling == null ? null : new MessageStatsListener(null, null, leveling);
         }
     }
 
@@ -1087,6 +1115,7 @@ public final class RuntimeBootstrap {
     }
 
     private static void closeStatsRepositories() {
+        LEVELING_SERVICE.set(null);
         closeQuietly(MESSAGE_STATS_LISTENER.getAndSet(null), "guild activity tracking");
         closeQuietly(MYSQL_STATS_REPOSITORY.getAndSet(null), "message-stats repository");
         closeQuietly(MESSAGE_LOG_CACHE_REPOSITORY.getAndSet(null), "message-log cache repository");

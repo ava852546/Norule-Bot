@@ -22,6 +22,7 @@ import com.norule.musicbot.discord.bot.gateway.command.welcome.WelcomeTextPrevie
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText;
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicStatsCommandHandler;
+import com.norule.musicbot.discord.bot.gateway.command.leveling.LevelCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicTextResolver;
 import com.norule.musicbot.discord.bot.gateway.command.music.PlaylistCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.privateroom.PrivateRoomSettingsCommandHandler;
@@ -60,6 +61,7 @@ class CommandHandlerRegistry {
     private final UrlCommandHandler urlCommandHandler;
     private final MinecraftStatusCommandHandler minecraftStatusCommandHandler;
     private final MusicStatsCommandHandler musicStatsCommandHandler;
+    private final LevelCommandHandler levelCommandHandler;
     private final NumberChainCommandHandler numberChainCommandHandler;
     private final WordChainCommandHandler wordChainCommandHandler;
     private final ReportCommandHandler reportCommandHandler;
@@ -103,6 +105,7 @@ class CommandHandlerRegistry {
         this.minecraftStatusCommandHandler = new MinecraftStatusCommandHandler(minecraftStatusOps);
         MusicTextResolver musicTextResolver = new MusicTextResolver(service::i18nService);
         this.musicStatsCommandHandler = new MusicStatsCommandHandler(musicTextResolver, service::i18nService, service.musicService());
+        this.levelCommandHandler = new LevelCommandHandler(service::i18nService);
         SettingsUiText sharedUiText = new SettingsUiText(service::i18nService, service.moderationService());
         this.numberChainCommandHandler = new NumberChainCommandHandler(service.moderationService(), service::i18nService, sharedUiText);
         this.wordChainCommandHandler = service.wordChainOps() != null
@@ -136,6 +139,7 @@ class CommandHandlerRegistry {
     UrlCommandHandler urlCommandHandler() { return urlCommandHandler; }
     MinecraftStatusCommandHandler minecraftStatusCommandHandler() { return minecraftStatusCommandHandler; }
     MusicStatsCommandHandler musicStatsCommandHandler() { return musicStatsCommandHandler; }
+    LevelCommandHandler levelCommandHandler() { return levelCommandHandler; }
     NumberChainCommandHandler numberChainCommandHandler() { return numberChainCommandHandler; }
     WordChainCommandHandler wordChainCommandHandler() { return wordChainCommandHandler; }
     ReportCommandHandler reportCommandHandler() { return reportCommandHandler; }

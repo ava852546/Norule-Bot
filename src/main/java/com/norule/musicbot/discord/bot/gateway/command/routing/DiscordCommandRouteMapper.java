@@ -68,7 +68,8 @@ public class DiscordCommandRouteMapper {
     }
 
     public boolean isKnownSlashCommand(String name) {
-        return "help".equals(name)
+        return isLevelingCommand(name)
+                || "help".equals(name)
                 || "ping".equals(name)
                 || "welcome".equals(name)
                 || CommandNames.CMD_VOLUME.equals(name)
@@ -102,5 +103,10 @@ public class DiscordCommandRouteMapper {
                 || "top".equals(name)
                 || CommandNames.CMD_REPORT.equals(name)
                 || CommandNames.CMD_QUEST_NOTIFICATIONS.equals(name);
+    }
+
+    public boolean isLevelingCommand(String name) {
+        return CommandNames.CMD_RANK.equals(name) || CommandNames.CMD_LEVEL_LEADERBOARD.equals(name)
+                || CommandNames.CMD_LEVEL.equals(name) || CommandNames.CMD_XP.equals(name);
     }
 }

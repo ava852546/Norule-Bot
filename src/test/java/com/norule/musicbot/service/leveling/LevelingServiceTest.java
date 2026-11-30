@@ -1,0 +1,278 @@
+package com.norule.musicbot.service.leveling;
+
+import com.norule.musicbot.discord.bot.gateway.command.registry.DiscordCommandCatalog;
+import com.norule.musicbot.domain.leveling.LevelFormula;
+import com.norule.musicbot.domain.leveling.LevelOptions;
+import com.norule.musicbot.domain.leveling.LevelRepository;
+import com.norule.musicbot.domain.leveling.LevelRepository.Adjustment;
+import com.norule.musicbot.domain.leveling.LevelRepository.Award;
+import com.norule.musicbot.domain.leveling.LevelRepository.Ranking;
+import com.norule.musicbot.domain.leveling.LevelRepository.Source;
+import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ConcurrentModificationException;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class LevelingServiceTest {
+    private static final long GUILD = 42;
+    private static final long ADMIN = 501;
+    private static final Instant NOW = Instant.parse("2026-12-01T16:00:00Z");
+    private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+    @TempDir Path temp;
+    private SqliteDatabase database;
+    private LevelingSqliteRepository repository;
+
+    @BeforeEach
+    void createDatabase() {
+        database = new SqliteDatabase(temp.resolve("shared.db"));
+        repository = new LevelingSqliteRepository(database);
+    }
+
+    @Test
+    void formulaUsesCumulativeThresholdsAndCapsLevels() {
+        var formula = LevelFormula.DEFAULT;
+        assertEquals(0, formula.threshold(0));
+        assertEquals(100, formula.threshold(1));
+        assertEquals(255, formula.threshold(2));
+        assertEquals(475, formula.threshold(3));
+        assertEquals(2, formula.levelFor(474));
+        assertEquals(3, formula.levelFor(475));
+        assertEquals(formula.maximumLevel(), formula.levelFor(Long.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> new LevelFormula(-1, 0, 100, 100));
+    }
+
+    @Test
+    void textChecksNormalizedDuplicatesCooldownDailyCapAndGuildIsolation() {
+        var defaults = LevelSettings.DEFAULT;
+        var settings = new LevelSettings(true, ZoneId.of("Asia/Taipei"), defaults.formula(),
+                new LevelSettings.Text(20, 20, 60, 3, 30, 600, false), defaults.voice(),
+                Set.of(80L), Set.of(91L), defaults.rewardMode(), defaults.notification(), defaults.options());
+        try (var service = new LevelingService(repository, CLOCK)) {
+            service.text(GUILD, 1, 8, 0, Set.of(), 90, NOW, "disabled message");
+            service.saveSettings(GUILD, ADMIN, 0, settings);
+            service.text(GUILD, 1, 8, 80, Set.of(), 91, NOW, "blocked parent");
+            service.text(GUILD, 1, 8, 0, Set.of(91L), 92, NOW, "blocked role");
+            service.text(GUILD, 1, 8, 0, Set.of(), 93, NOW, "<:emoji:12345>");
+            service.text(GUILD, 1, 8, 0, Set.of(), 100, NOW, "ＴＥＳＴ　message");
+            service.text(GUILD, 1, 9, 0, Set.of(), 101, NOW.plusSeconds(45), "other channel");
+            service.text(GUILD, 1, 9, 0, Set.of(), 102, NOW.plusSeconds(60), " test\u200b   message ");
+            service.text(GUILD, 1, 9, 0, Set.of(), 100, NOW.plusSeconds(61), "replayed message id");
+            service.text(GUILD, 1, 9, 0, Set.of(), 103, NOW.plusSeconds(62), "another message");
+            service.text(GUILD + 1, 1, 9, 0, Set.of(), 105, NOW.plusSeconds(62), "different guild");
+        }
+        assertEquals(30, repository.rank(GUILD, 1).profile().textXp());
+        assertEquals(0, repository.rank(GUILD + 1, 1).profile().totalXp());
+        assertEquals(30, repository.dailyStats(GUILD, LocalDate.parse("2026-12-02"), LocalDate.parse("2026-12-02")).getFirst().textXp());
+        assertTrue(repository.dailyStats(GUILD, LocalDate.parse("2026-12-01"), LocalDate.parse("2026-12-01")).isEmpty());
+    }
+
+    @Test
+    void voiceAccumulatesOnlyObservedTimeAcrossChannelsAndStopsAtDisconnect() {
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var active = service.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true));
+            var voice = new VoiceXpService(service);
+            Map<Long, Set<Long>> eligible = Map.of(2L, Set.of(), 3L, Set.of());
+            voice.observe(GUILD, 1, active, eligible, NOW);
+            voice.observe(GUILD, 1, active, Map.of(), NOW.plusSeconds(30));
+            voice.observe(GUILD, 3, active, eligible, NOW.plusSeconds(30));
+            voice.observe(GUILD, 3, active, eligible, NOW.plusSeconds(30));
+            voice.observe(GUILD, 3, active, eligible, NOW.plusSeconds(60));
+            voice.discontinue(GUILD);
+            voice.observe(GUILD, 3, active, eligible, NOW.plusSeconds(600));
+            voice.observe(GUILD, 3, active, Map.of(), NOW.plusSeconds(659));
+        }
+        assertEquals(5, repository.rank(GUILD, 2).profile().voiceXp());
+        assertEquals(5, repository.rank(GUILD, 3).profile().voiceXp());
+        assertEquals(0, repository.rank(GUILD, 4).profile().voiceXp());
+    }
+
+    @Test
+    void voiceRestartsFromACommittedPartialMinuteWithoutCountingDowntime() {
+        Map<Long, Set<Long>> eligible = Map.of(2L, Set.of(), 3L, Set.of());
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var active = service.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true));
+            var voice = new VoiceXpService(service);
+            voice.observe(GUILD, 9, active, eligible, NOW);
+            voice.observe(GUILD, 9, active, eligible, NOW.plusSeconds(35));
+        }
+        assertEquals(0, repository.rank(GUILD, 2).profile().voiceXp());
+        try (var service = new LevelingService(new LevelingSqliteRepository(database), Clock.fixed(NOW.plusSeconds(100), ZoneOffset.UTC))) {
+            var voice = new VoiceXpService(service);
+            voice.observe(GUILD, 9, service.active(GUILD), eligible, NOW.plusSeconds(100));
+            voice.observe(GUILD, 9, service.active(GUILD), eligible, NOW.plusSeconds(125));
+        }
+        assertEquals(5, repository.rank(GUILD, 2).profile().voiceXp());
+    }
+
+    @Test
+    void replayedAwardAndConcurrentWritersOnlyGrantOnce() throws Exception {
+        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
+        var award = award(1, "same-event", revision);
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var other = new LevelingSqliteRepository(database);
+            var one = pool.submit(() -> { start.await(); repository.award(List.of(award)); return null; });
+            var two = pool.submit(() -> { start.await(); other.award(List.of(award)); return null; });
+            start.countDown();
+            one.get();
+            two.get();
+        }
+        assertEquals(150, repository.rank(GUILD, 1).profile().totalXp());
+        assertEquals(1, repository.rank(GUILD, 1).profile().level());
+        assertEquals(1, repository.dailyStats(GUILD, award.day(), award.day()).getFirst().levelUps());
+    }
+
+    @Test
+    void ledgerAndProfileRollBackWhenDailyStatisticsFail() throws Exception {
+        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.execute("CREATE TRIGGER leveling_test_abort BEFORE INSERT ON level_daily_stats BEGIN SELECT RAISE(ABORT, 'failed daily'); END");
+        }
+        var award = award(1, "atomic-event", revision);
+        assertThrows(IllegalStateException.class, () -> repository.award(List.of(award)));
+        assertEquals(0, repository.rank(GUILD, 1).profile().totalXp());
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.execute("DROP TRIGGER leveling_test_abort");
+        }
+        repository.award(List.of(award));
+        assertEquals(150, repository.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
+    void rankingUsesNumericTieBreakAndRetainsFormerMemberXp() {
+        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
+        var two = award(2, "two", revision);
+        var ten = award(10, "ten", revision);
+        repository.award(List.of(ten, two));
+        var board = repository.leaderboard(GUILD, Ranking.TOTAL, two.day(), two.day(), 1, 10);
+        assertEquals(List.of(2L, 10L), board.members().stream().map(LevelRepository.RankedMember::userId).toList());
+        assertEquals(2, repository.rank(GUILD, 10).rank());
+        repository.membership(GUILD, 2, false, NOW.plusSeconds(10));
+        assertEquals(1, repository.rank(GUILD, 10).rank());
+        assertEquals(0, repository.rank(GUILD, 2).rank());
+        assertEquals(150, repository.rank(GUILD, 2).profile().totalXp());
+        repository.membership(GUILD, 2, true, NOW.plusSeconds(20));
+        assertEquals(1, repository.rank(GUILD, 2).rank());
+    }
+
+    @Test
+    void revisionsGuardBulkChangesAndManualXpDoesNotInflateActivity() {
+        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
+        var award = award(4, "earned", revision);
+        repository.award(List.of(award));
+        repository.adjust(GUILD, ADMIN, 4, Adjustment.ADD, 200, "interaction", NOW);
+        repository.adjust(GUILD, ADMIN, 4, Adjustment.ADD, 200, "interaction", NOW);
+        assertEquals(350, repository.rank(GUILD, 4).profile().totalXp());
+        assertEquals(150, repository.dailyStats(GUILD, award.day(), award.day()).getFirst().textXp());
+        var formula = new LevelFormula(0, 0, 50, 100);
+        assertEquals(1, repository.previewFormula(GUILD, formula).increases());
+        assertThrows(ConcurrentModificationException.class, () -> repository.resetGuild(GUILD, ADMIN, 0, "stale", NOW));
+        assertEquals(350, repository.rank(GUILD, 4).profile().totalXp());
+        repository.resetGuild(GUILD, ADMIN, revision, "confirmed", NOW);
+        repository.award(List.of(award(4, "queued-before-reset", revision)));
+        assertEquals(0, repository.rank(GUILD, 4).profile().totalXp());
+        assertTrue(repository.dailyStats(GUILD, award.day(), award.day()).isEmpty());
+        assertEquals("xp_reset_all", repository.audits(GUILD, Long.MAX_VALUE, 10).getFirst().action());
+    }
+
+    @Test
+    void rewardAndNotificationJobsAreCommittedWithXpAndSurviveRestart() {
+        var defaults = LevelSettings.DEFAULT;
+        var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                LevelSettings.NoticeWhen.EVERY_LEVEL, 1, 0x2b9d8f, "", true, "{user} {level}");
+        var settings = new LevelSettings(true, defaults.zone(), defaults.formula(), defaults.text(), defaults.voice(),
+                defaults.excludedChannels(), defaults.excludedRoles(), defaults.rewardMode(), notice, defaults.options());
+        repository.updateReward(GUILD, ADMIN, new LevelRepository.Reward(1, 8), true, NOW);
+        var version = repository.saveSettings(GUILD, ADMIN, 0, settings, NOW);
+        var award = award(1, "with-outbox", version.revision());
+        repository.award(List.of(award, award));
+        var restarted = new LevelingSqliteRepository(database);
+        assertEquals(settings, restarted.settings(GUILD).settings());
+        var jobs = restarted.pendingJobs(NOW, 10);
+        assertEquals(List.of(LevelRepository.JobKind.ROLES), jobs.stream().map(LevelRepository.Job::kind).toList());
+        restarted.roleGrant(GUILD, 1, 8, true);
+        assertEquals(Set.of(8L), restarted.managedRoles(GUILD, 1));
+        restarted.finishJob(jobs.getFirst(), NOW.plusSeconds(5));
+        assertEquals(1, restarted.pendingJobs(NOW.plusSeconds(5), 10).stream()
+                .filter(job -> job.kind() == LevelRepository.JobKind.ROLES).findFirst().orElseThrow().attempts());
+        restarted.finishJob(jobs.getFirst(), null);
+        assertEquals(LevelRepository.JobKind.NOTIFICATION, restarted.pendingJobs(NOW, 10).getFirst().kind());
+        assertEquals(150, restarted.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
+    void levelingCommandsCoexistWithActivityCommandsAndSerialize() {
+        var commands = new DiscordCommandCatalog().buildCommands();
+        assertEquals(commands.size(), commands.stream().map(command -> command.getName()).distinct().count());
+        var names = commands.stream().map(command -> command.getName()).toList();
+        assertTrue(names.containsAll(List.of("rank", "leaderboard", "level", "xp", "stats", "top")));
+        commands.forEach(command -> assertNotNull(command.toData()));
+    }
+
+    @Test
+    void highestMultiplierPerScopeAndCapApplyWithoutRetroactiveChannelBoost() {
+        var defaults = LevelSettings.DEFAULT;
+        var options = new LevelOptions(30, Set.of(3L), 5, List.of(
+                new LevelOptions.Multiplier(LevelOptions.Scope.ROLE, 19, 2.0, null, null),
+                new LevelOptions.Multiplier(LevelOptions.Scope.ROLE, 20, 1.5, null, null),
+                new LevelOptions.Multiplier(LevelOptions.Scope.CHANNEL, 6, 3.0, null, null),
+                new LevelOptions.Multiplier(LevelOptions.Scope.VOICE_CHANNEL, 4, 3.0, null, null)),
+                new LevelOptions.RankStyle(0x111111, 0x19cc88, ""));
+        var settings = new LevelSettings(true, defaults.zone(), defaults.formula(), defaults.text(), defaults.voice(),
+                defaults.excludedChannels(), defaults.excludedRoles(), defaults.rewardMode(), defaults.notification(), options);
+        assertEquals(100, options.applyMultiplier(20, 6, Set.of(19L, 20L), false, NOW, ZoneOffset.UTC));
+        assertEquals(40, options.applyMultiplier(20, 5, Set.of(19L, 20L), false, NOW, ZoneOffset.UTC));
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var active = service.saveSettings(GUILD, ADMIN, 0, settings);
+            var voice = new VoiceXpService(service);
+            Map<Long, Set<Long>> participants = Map.of(2L, Set.of(), 3L, Set.of());
+            voice.observe(GUILD, 1, active, participants, NOW);
+            voice.observe(GUILD, 1, active, Map.of(), NOW.plusSeconds(30));
+            voice.observe(GUILD, 4, active, participants, NOW.plusSeconds(30));
+            voice.observe(GUILD, 4, active, participants, NOW.plusSeconds(60));
+        }
+        assertEquals(settings, repository.settings(GUILD).settings());
+        assertEquals(10, repository.rank(GUILD, 2).profile().voiceXp());
+        assertEquals(10, repository.rank(GUILD, 3).profile().voiceXp());
+        assertEquals(0, repository.rank(GUILD, 3).rank());
+        var board = repository.leaderboard(GUILD, Ranking.VOICE, null, null, 1, 1, 2);
+        assertEquals(1, board.targetRank());
+        assertEquals(1, board.total());
+    }
+
+    @Test
+    void importIsAtomicAndCannotInsertUsersFromOtherGuilds() {
+        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
+        var rows = List.of(new LevelRepository.ImportedProfile(1, 20, 90, 100), new LevelRepository.ImportedProfile(2, 20, 70, 120));
+        assertThrows(IllegalArgumentException.class, () -> repository.importProfiles(GUILD, ADMIN, revision, "only-one-valid", rows, Set.of(1L), NOW));
+        assertEquals(0, repository.rank(GUILD, 1).profile().totalXp());
+        var result = repository.importProfiles(GUILD, ADMIN, revision, "confirmed", rows, Set.of(1L, 2L), NOW);
+        assertEquals(revision + 1, result.revision());
+        assertEquals(210, repository.rank(GUILD, 1).profile().totalXp());
+        assertEquals(1, repository.rank(GUILD, 1).profile().level());
+        assertEquals(0, repository.rank(GUILD + 1, 1).profile().totalXp());
+        assertEquals("xp_import", repository.audits(GUILD, Long.MAX_VALUE, 1).getFirst().action());
+    }
+
+    private static Award award(long userId, String key, long revision) {
+        return new Award(GUILD, userId, 7, Source.TEXT, key, NOW, LocalDate.ofInstant(NOW, ZoneOffset.UTC),
+                150, 3_000, 60, 600, key, revision);
+    }
+}

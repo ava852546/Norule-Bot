@@ -8,6 +8,7 @@ export type DashboardTab =
   | 'numberChain'
   | 'ticket'
   | 'analytics'
+  | 'leveling'
   | 'selfRole'
 
 export interface ActivityCounts {

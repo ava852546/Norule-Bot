@@ -122,6 +122,10 @@ public class MusicCommandListener extends ListenerAdapter {
 
     public void initializeSelfRoles(SelfRoleOps ops) { service.initializeSelfRoles(ops); }
 
+    public void initializeLeveling(com.norule.musicbot.service.leveling.LevelingService leveling) {
+        service.levelCommandHandler().initialize(leveling);
+    }
+
     public SelfRoleOps selfRoleOps() { return service.selfRoleOps(); }
 
     public void initializeMusicDiagnostics(MusicDiagnosticsSqliteRepository repository) {

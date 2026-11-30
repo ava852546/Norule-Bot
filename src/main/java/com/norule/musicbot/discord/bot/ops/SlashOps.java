@@ -50,6 +50,11 @@ public final class SlashOps {
             owner.logCommandUsage(event.getGuild(), event.getMember(), "/" + routeMapper.buildSlashRoute(event), event.getChannel().getIdLong());
         }
 
+        if (routeMapper.isLevelingCommand(commandName)) {
+            owner.levelCommandHandler().slash(event, lang);
+            return;
+        }
+
         if (musicOps.handleSlash(commandName, event, lang)) {
             return;
         }

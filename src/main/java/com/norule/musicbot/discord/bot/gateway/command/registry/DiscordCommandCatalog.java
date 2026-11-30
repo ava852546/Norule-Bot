@@ -169,6 +169,16 @@ public final class DiscordCommandCatalog {
                         .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
                 buildTicketCommand(),
                 buildSelfRoleCommand(),
+                slash(CommandNames.CMD_RANK, "\u67e5\u770b\u6210\u54e1\u7b49\u7d1a", "\u67e5\u770b\u6210\u5458\u7b49\u7ea7", "Show a member's rank")
+                        .addOptions(levelUser(false)),
+                slash(CommandNames.CMD_LEVEL_LEADERBOARD, "\u67e5\u770b XP \u6392\u884c\u699c", "\u67e5\u770b XP \u6392\u884c\u699c", "Show the XP leaderboard")
+                        .addOptions(option(OptionType.STRING, CommandOptions.TYPE, false, "XP \u985e\u578b", "XP \u7c7b\u578b", "XP type")
+                                        .addChoice("Total", "TOTAL").addChoice("Text", "TEXT").addChoice("Voice", "VOICE"),
+                                option(OptionType.STRING, CommandOptions.PERIOD, false, "\u671f\u9593", "\u671f\u95f4", "Period")
+                                        .addChoice("All time", "ALL").addChoice("Today", "DAY").addChoice("This week", "WEEK").addChoice("This month", "MONTH"),
+                                levelUser(false)),
+                buildLevelCommand(),
+                buildXpCommand(),
                 slash(CommandNames.CMD_CLOSE,
                         "\u95dc\u9589\u76ee\u524d\u983b\u9053\u7684\u5ba2\u670d\u55ae",
                         "\u5173\u95ed\u5f53\u524d\u9891\u9053\u7684\u5de5\u5355",
@@ -214,6 +224,45 @@ public final class DiscordCommandCatalog {
                         .setDefaultPermissions(DefaultMemberPermissions.ENABLED),
                 buildReportCommand()
         );
+    }
+
+    private SlashCommandData buildLevelCommand() {
+        return slash(CommandNames.CMD_LEVEL, "\u7b49\u7d1a\u7cfb\u7d71", "\u7b49\u7ea7\u7cfb\u7edf", "Leveling rules and settings")
+                .addSubcommands(
+                        subcommand(CommandNames.LEVEL_INFO, "\u67e5\u770b XP \u898f\u5247", "\u67e5\u770b XP \u89c4\u5219", "Show XP rules"),
+                        subcommand(CommandNames.LEVEL_REWARDS, "\u67e5\u770b\u7b49\u7d1a\u734e\u52f5", "\u67e5\u770b\u7b49\u7ea7\u5956\u52b1", "Show role rewards"),
+                        subcommand(CommandNames.LEVEL_ENABLE, "\u555f\u7528\u7b49\u7d1a\u7cfb\u7d71", "\u542f\u7528\u7b49\u7ea7\u7cfb\u7edf", "Enable leveling"),
+                        subcommand(CommandNames.LEVEL_DISABLE, "\u505c\u7528\u7b49\u7d1a\u7cfb\u7d71", "\u505c\u7528\u7b49\u7ea7\u7cfb\u7edf", "Disable leveling"),
+                        subcommand(CommandNames.LEVEL_SETTINGS, "\u67e5\u770b\u8a2d\u5b9a", "\u67e5\u770b\u8bbe\u7f6e", "Show current settings"),
+                        subcommand(CommandNames.LEVEL_REWARD_ADD, "\u65b0\u589e\u734e\u52f5\u8eab\u5206\u7d44", "\u6dfb\u52a0\u5956\u52b1\u8eab\u4efd\u7ec4", "Add a role reward").addOptions(levelRewardOptions()),
+                        subcommand(CommandNames.LEVEL_REWARD_REMOVE, "\u79fb\u9664\u734e\u52f5\u8eab\u5206\u7d44", "\u79fb\u9664\u5956\u52b1\u8eab\u4efd\u7ec4", "Remove a role reward").addOptions(levelRewardOptions()),
+                        subcommand(CommandNames.LEVEL_SYNC_ROLES, "\u540c\u6b65\u734e\u52f5\u8eab\u5206\u7d44", "\u540c\u6b65\u5956\u52b1\u8eab\u4efd\u7ec4", "Sync member rewards").addOptions(levelUser(true)),
+                        subcommand(CommandNames.LEVEL_EXPORT, "\u532f\u51fa XP \u8cc7\u6599", "\u5bfc\u51fa XP \u6570\u636e", "Export XP data"));
+    }
+
+    private SlashCommandData buildXpCommand() {
+        return slash(CommandNames.CMD_XP, "\u7ba1\u7406\u6210\u54e1 XP", "\u7ba1\u7406\u6210\u5458 XP", "Manage member XP")
+                .setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER))
+                .addSubcommands(
+                        subcommand("add", "\u65b0\u589e XP", "\u589e\u52a0 XP", "Add XP").addOptions(levelUser(true), xpAmount()),
+                        subcommand("remove", "\u6263\u9664 XP", "\u6263\u9664 XP", "Remove XP").addOptions(levelUser(true), xpAmount()),
+                        subcommand("set", "\u8a2d\u5b9a XP", "\u8bbe\u7f6e XP", "Set XP").addOptions(levelUser(true), xpAmount()),
+                        subcommand(CommandOptions.RESET, "\u91cd\u8a2d\u6210\u54e1 XP", "\u91cd\u7f6e\u6210\u5458 XP", "Reset member XP").addOptions(levelUser(true)),
+                        subcommand(CommandNames.XP_RESET_ALL, "\u91cd\u8a2d\u4f3a\u670d\u5668 XP", "\u91cd\u7f6e\u670d\u52a1\u5668 XP", "Reset all server XP after confirmation"));
+    }
+
+    private static OptionData levelUser(boolean required) {
+        return option(OptionType.USER, CommandOptions.USER, required, "\u6210\u54e1", "\u6210\u5458", "Server member");
+    }
+
+    private static OptionData xpAmount() {
+        return option(OptionType.INTEGER, CommandOptions.AMOUNT, true, "XP \u6578\u91cf", "XP \u6570\u91cf", "XP amount")
+                .setRequiredRange(0, com.norule.musicbot.domain.leveling.LevelRepository.MAX_XP);
+    }
+
+    private static List<OptionData> levelRewardOptions() {
+        return List.of(option(OptionType.INTEGER, CommandOptions.LEVEL, true, "\u7b49\u7d1a", "\u7b49\u7ea7", "Required level").setRequiredRange(1, 1_000),
+                option(OptionType.ROLE, CommandOptions.ROLE, true, "\u8eab\u5206\u7d44", "\u8eab\u4efd\u7ec4", "Reward role"));
     }
 
     private SlashCommandData buildReportCommand() {

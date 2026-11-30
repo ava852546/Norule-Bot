@@ -12,6 +12,7 @@ import NumberChainSettings from '../components/tabs/NumberChainSettings.vue'
 import TicketSettings from '../components/tabs/TicketSettings.vue'
 import SelfRoleSettings from '../components/tabs/SelfRoleSettings.vue'
 import GuildActivity from '../components/tabs/GuildActivity.vue'
+import Leveling from '../components/tabs/Leveling.vue'
 
 const dashboard = useDashboard()
 
@@ -26,6 +27,7 @@ const components = {
   ticket: TicketSettings,
   selfRole: SelfRoleSettings,
   analytics: GuildActivity,
+  leveling: Leveling,
 }
 
 const tabMeta = computed<Record<DashboardTab, { title: string; description: string }>>(() => ({
@@ -39,9 +41,10 @@ const tabMeta = computed<Record<DashboardTab, { title: string; description: stri
   ticket: { title: dashboard.i18n.t('tabs_ticket', '票券系統'), description: dashboard.i18n.t('dashboard_tab_ticket_description', '設定客服票券面板、類型、權限與歷史紀錄。') },
   selfRole: { title: dashboard.i18n.t('self_role_title_section', ''), description: dashboard.i18n.t('self_role_nav', '') },
   analytics: { title: dashboard.i18n.t('tabs_analytics', '活動分析'), description: dashboard.i18n.t('analytics_page_description', '查看伺服器的活動、熱門頻道與成員變化。') },
+  leveling: { title: dashboard.i18n.t('leveling_title', '等級與經驗值'), description: dashboard.i18n.t('leveling_description', '調整 XP 規則、等級獎勵與升級通知。') },
 }))
 
-const usesOwnControls = computed(() => ['analytics', 'selfRole'].includes(dashboard.state.currentTab))
+const usesOwnControls = computed(() => ['analytics', 'selfRole', 'leveling'].includes(dashboard.state.currentTab))
 const activeMeta = computed(() => tabMeta.value[dashboard.state.currentTab])
 const activeComponent = computed(() => components[dashboard.state.currentTab])
 const activeCode = computed(() => String(Object.keys(components).indexOf(dashboard.state.currentTab) + 1).padStart(2, '0'))

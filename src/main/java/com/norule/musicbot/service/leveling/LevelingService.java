@@ -1,0 +1,368 @@
+package com.norule.musicbot.service.leveling;
+
+import com.norule.musicbot.domain.leveling.LevelFormula;
+import com.norule.musicbot.domain.leveling.LevelRepository;
+import com.norule.musicbot.domain.leveling.LevelRepository.Award;
+import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
+import com.norule.musicbot.domain.leveling.LevelSettings;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
+import java.time.Clock;
+import java.time.DayOfWeek;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
+
+public final class LevelingService implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(LevelingService.class);
+    private static final Pattern INVISIBLE = Pattern.compile("\\p{Cf}");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern DISCORD_DECORATION = Pattern.compile("<(?:(?:a?:[\\w]{2,32}:)|[@#][!&]?)\\d+>");
+    private static final int BATCH_SIZE = 64;
+    private static final int MAX_TEXT_COOLDOWNS = 32_768;
+    private final LevelRepository repository;
+    private final Clock clock;
+    private final ConcurrentHashMap<Long, SettingsVersion> enabled = new ConcurrentHashMap<>();
+    private final Set<Long> configured = ConcurrentHashMap.newKeySet();
+    private final ArrayBlockingQueue<Write> writes = new ArrayBlockingQueue<>(4_096);
+    private final AtomicBoolean accepting = new AtomicBoolean(true);
+    private final AtomicLong overflow = new AtomicLong();
+    private final LinkedHashMap<Participant, TextCooldown> textCooldowns = new LinkedHashMap<>(16, 0.75f, true);
+    private final Thread writer;
+
+    public LevelingService(LevelRepository repository, Clock clock) {
+        this.repository = repository;
+        this.clock = clock;
+        for (long guildId : repository.configuredGuilds()) {
+            configured.add(guildId);
+            SettingsVersion settings = repository.settings(guildId);
+            if (settings.settings().enabled()) {
+                enabled.put(guildId, settings);
+            }
+        }
+        writer = Thread.ofPlatform().name("leveling-sqlite-writer").daemon().start(this::writeLoop);
+    }
+
+    public SettingsVersion active(long guildId) {
+        return enabled.get(guildId);
+    }
+
+    public Set<Long> activeGuilds() {
+        return Set.copyOf(enabled.keySet());
+    }
+
+    public SettingsVersion settings(long guildId) {
+        return repository.settings(guildId);
+    }
+
+    public synchronized SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings proposed) {
+        SettingsVersion result = repository.saveSettings(guildId, actorId, revision, proposed, clock.instant());
+        cache(guildId, result);
+        return result;
+    }
+
+    private void cache(long guildId, SettingsVersion result) {
+        if (result.revision() > 0) {
+            configured.add(guildId);
+        }
+        if (result.settings().enabled()) {
+            enabled.put(guildId, result);
+        } else {
+            enabled.remove(guildId);
+        }
+    }
+
+    public LevelRepository.FormulaImpact previewFormula(long guildId, LevelFormula formula) {
+        return repository.previewFormula(guildId, formula);
+    }
+
+    public void text(long guildId, long userId, long channelId, long parentId, Set<Long> roles,
+                     long messageId, Instant occurredAt, String raw) {
+        SettingsVersion version = active(guildId);
+        if (version == null || version.settings().excludes(channelId, parentId, roles)) {
+            return;
+        }
+        LevelSettings settings = version.settings();
+        LevelSettings.Text rules = settings.text();
+        if (onTextCooldown(guildId, userId, version, occurredAt)) return;
+        String normalized = Normalizer.normalize(raw, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        normalized = WHITESPACE.matcher(INVISIBLE.matcher(normalized).replaceAll("")).replaceAll(" ").strip();
+        String content = DISCORD_DECORATION.matcher(normalized).replaceAll("").strip();
+        String effective = rules.allowNonAlphanumeric() ? normalized : content;
+        if (effective.codePointCount(0, effective.length()) < rules.minimumLength()
+                || (!rules.allowNonAlphanumeric() && content.codePoints().noneMatch(Character::isLetterOrDigit))) {
+            return;
+        }
+        String fingerprint = rules.duplicateSeconds() > 0 ? fingerprint(normalized) : null;
+        int amount = ThreadLocalRandom.current().nextInt(rules.minimumXp(), rules.maximumXp() + 1);
+        amount = settings.options().applyMultiplier(amount, channelId, roles, false, occurredAt, settings.zone());
+        offer(new AwardWrite(new Award(guildId, userId, channelId, LevelRepository.Source.TEXT, "text:" + messageId,
+                occurredAt, occurredAt.atZone(settings.zone()).toLocalDate(), amount, rules.dailyCap(),
+                rules.cooldownSeconds(), rules.duplicateSeconds(), fingerprint, version.revision())));
+    }
+
+    List<LevelRepository.VoiceProgress> recentVoiceProgress(int limit) {
+        return repository.recentVoiceProgress(clock.instant().minusSeconds(VoiceXpService.REMAINDER_TTL_SECONDS), limit);
+    }
+
+    void voice(LevelRepository.VoiceCheckpoint checkpoint) {
+        offer(new VoiceWrite(checkpoint));
+    }
+
+    public void membership(long guildId, long userId, boolean present, Instant at) {
+        if (configured.contains(guildId)) {
+            offer(new MembershipWrite(guildId, userId, present, at));
+        }
+    }
+
+    public LevelRepository.MemberRank rank(long guildId, long userId) {
+        return repository.rank(guildId, userId);
+    }
+
+    public LevelRepository.Profile adjust(long guildId, long actorId, long userId, LevelRepository.Adjustment operation,
+                                          long amount, String key) {
+        if (amount < 0 || amount > LevelRepository.MAX_XP || key == null || !key.matches("[a-zA-Z0-9_-]{1,100}")) {
+            throw new IllegalArgumentException("Invalid XP adjustment");
+        }
+        if (!configured.contains(guildId)) {
+            throw new IllegalArgumentException("Leveling must be configured before adjusting XP");
+        }
+        return repository.adjust(guildId, actorId, userId, operation, amount, key, clock.instant());
+    }
+
+    public synchronized void resetGuild(long guildId, long actorId, long revision, String key) {
+        cache(guildId, repository.resetGuild(guildId, actorId, revision, key, clock.instant()));
+    }
+
+    public synchronized void importProfiles(long guildId, long actorId, long revision, String key,
+                                            List<LevelRepository.ImportedProfile> rows, Set<Long> currentMembers) {
+        if (rows.isEmpty() || rows.size() > 1_000 || rows.stream().map(LevelRepository.ImportedProfile::userId).distinct().count() != rows.size()) {
+            throw new IllegalArgumentException("Invalid import size or duplicate members");
+        }
+        cache(guildId, repository.importProfiles(guildId, actorId, revision, key, rows, currentMembers, clock.instant()));
+    }
+
+    public List<LevelRepository.Profile> profiles(long guildId, long afterId, int limit) {
+        if (afterId < 0 || limit < 1 || limit > 1_000) throw new IllegalArgumentException("Invalid member page");
+        return repository.profiles(guildId, afterId, limit);
+    }
+
+    public String exportCsv(long guildId, int maximumCharacters) {
+        StringBuilder csv = new StringBuilder("user_id,text_xp,voice_xp,manual_xp,total_xp,level,present\r\n");
+        long after = 0;
+        List<LevelRepository.Profile> page;
+        do {
+            page = profiles(guildId, after, 1_000);
+            for (var profile : page) {
+                csv.append(profile.userId()).append(',').append(profile.textXp()).append(',').append(profile.voiceXp()).append(',')
+                        .append(profile.manualXp()).append(',').append(profile.totalXp()).append(',').append(profile.level())
+                        .append(',').append(profile.present()).append("\r\n");
+            }
+            if (csv.length() > maximumCharacters) throw new IllegalArgumentException("Leveling export is too large");
+            if (!page.isEmpty()) after = page.getLast().userId();
+        } while (page.size() == 1_000);
+        return csv.toString();
+    }
+
+    public List<LevelRepository.Audit> audits(long guildId, long beforeId, int limit) {
+        if (beforeId < 1 || limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid audit page");
+        return repository.audits(guildId, beforeId, limit);
+    }
+
+    public List<LevelRepository.Reward> rewards(long guildId) {
+        return repository.rewards(guildId);
+    }
+
+    public void updateReward(long guildId, long actorId, LevelRepository.Reward reward, boolean add) {
+        repository.updateReward(guildId, actorId, reward, add, clock.instant());
+    }
+
+    public void syncRoles(long guildId, long userId) {
+        repository.syncRoles(guildId, userId, clock.instant());
+    }
+
+    public Set<Long> managedRoles(long guildId, long userId) {
+        return repository.managedRoles(guildId, userId);
+    }
+
+    public void completeRoleChange(long guildId, long userId, long roleId, boolean added) {
+        repository.roleGrant(guildId, userId, roleId, added);
+    }
+
+    public void observeRoleRemoval(long guildId, long userId, long roleId) {
+        if (configured.contains(guildId)) offer(new RoleRemovalWrite(guildId, userId, roleId));
+    }
+
+    public List<LevelRepository.Job> pendingJobs() {
+        return repository.pendingJobs(clock.instant(), 16);
+    }
+
+    public boolean jobCurrent(LevelRepository.Job job) {
+        return repository.jobCurrent(job);
+    }
+
+    public void finishJob(LevelRepository.Job job, Instant retryAt) {
+        repository.finishJob(job, retryAt);
+    }
+
+    public LevelRepository.Leaderboard leaderboard(long guildId, LevelRepository.Ranking ranking, Period period,
+                                                   int page, int pageSize) {
+        return leaderboard(guildId, ranking, period, page, pageSize, 0);
+    }
+
+    public LevelRepository.Leaderboard leaderboard(long guildId, LevelRepository.Ranking ranking, Period period,
+                                                   int page, int pageSize, long targetUser) {
+        if (page < 1 || pageSize < 1 || pageSize > 100) {
+            throw new IllegalArgumentException("Invalid leaderboard page");
+        }
+        LocalDate today = today(guildId);
+        LocalDate start = switch (period) {
+            case ALL -> null;
+            case DAY -> today;
+            case WEEK -> today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+            case MONTH -> today.withDayOfMonth(1);
+        };
+        return repository.leaderboard(guildId, ranking, start, today, page, pageSize, targetUser);
+    }
+
+    public List<LevelRepository.DayStats> dailyStats(long guildId, int days) {
+        if (days < 1 || days > 90) {
+            throw new IllegalArgumentException("Invalid statistics period");
+        }
+        LocalDate today = today(guildId);
+        return repository.dailyStats(guildId, today.minusDays(days - 1L), today);
+    }
+
+    public List<LevelRepository.LevelCount> levelDistribution(long guildId) {
+        return repository.levelDistribution(guildId);
+    }
+
+    public LocalDate today(long guildId) {
+        return clock.instant().atZone(settings(guildId).settings().zone()).toLocalDate();
+    }
+
+    private void offer(Write work) {
+        synchronized (writes) {
+            if (accepting.get() && !writes.offer(work)) {
+                overflow.incrementAndGet();
+            }
+        }
+    }
+
+    private void writeLoop() {
+        try {
+            while (accepting.get() || !writes.isEmpty()) {
+                Write work = writes.poll(100, TimeUnit.MILLISECONDS);
+                if (work instanceof AwardWrite first) {
+                    List<Award> batch = new ArrayList<>(BATCH_SIZE);
+                    batch.add(first.award());
+                    while (batch.size() < BATCH_SIZE && writes.peek() instanceof AwardWrite) {
+                        batch.add(((AwardWrite) writes.remove()).award());
+                    }
+                    persist(() -> rememberTextAwards(repository.award(batch)));
+                } else if (work instanceof VoiceWrite first) {
+                    List<LevelRepository.VoiceCheckpoint> batch = new ArrayList<>(BATCH_SIZE);
+                    batch.add(first.checkpoint());
+                    while (batch.size() < BATCH_SIZE && writes.peek() instanceof VoiceWrite) {
+                        batch.add(((VoiceWrite) writes.remove()).checkpoint());
+                    }
+                    persist(() -> repository.checkpointVoice(batch, clock.instant().minusSeconds(VoiceXpService.REMAINDER_TTL_SECONDS)));
+                } else if (work instanceof MembershipWrite membership) {
+                    persist(() -> repository.membership(membership.guildId(), membership.userId(),
+                            membership.present(), membership.at()));
+                } else if (work instanceof RoleRemovalWrite role) {
+                    persist(() -> repository.roleGrant(role.guildId(), role.userId(), role.roleId(), false));
+                }
+                long dropped = overflow.getAndSet(0);
+                if (dropped > 0) {
+                    LOGGER.warn("Leveling queue dropped {} events while full", dropped);
+                }
+            }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private boolean onTextCooldown(long guildId, long userId, SettingsVersion version, Instant at) {
+        var key = new Participant(guildId, userId);
+        synchronized (textCooldowns) {
+            TextCooldown cooldown = textCooldowns.get(key);
+            if (cooldown != null && cooldown.revision() == version.revision() && at.isBefore(cooldown.until())) {
+                return true;
+            }
+            if (cooldown != null) textCooldowns.remove(key);
+            return false;
+        }
+    }
+
+    private void rememberTextAwards(List<Award> granted) {
+        synchronized (textCooldowns) {
+            for (Award award : granted) {
+                if (award.source() != LevelRepository.Source.TEXT) continue;
+                textCooldowns.put(new Participant(award.guildId(), award.userId()),
+                        new TextCooldown(award.settingsRevision(), award.occurredAt().plusSeconds(award.cooldownSeconds())));
+                if (textCooldowns.size() > MAX_TEXT_COOLDOWNS) textCooldowns.pollFirstEntry();
+            }
+        }
+    }
+
+    private static void persist(Runnable work) {
+        try {
+            work.run();
+        } catch (IllegalStateException failure) {
+            LOGGER.error("Leveling could not persist a queued update", failure);
+        }
+    }
+
+    private static String fingerprint(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
+
+    @Override
+    public void close() {
+        synchronized (writes) {
+            accepting.set(false);
+        }
+        try {
+            if (!writer.join(java.time.Duration.ofSeconds(7))) {
+                LOGGER.warn("Leveling shutdown reached its deadline with {} queued events", writes.size());
+                writer.interrupt();
+            }
+        } catch (InterruptedException interrupted) {
+            writer.interrupt();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public enum Period { ALL, DAY, WEEK, MONTH }
+
+    private sealed interface Write permits AwardWrite, VoiceWrite, MembershipWrite, RoleRemovalWrite {}
+    private record AwardWrite(Award award) implements Write {}
+    private record VoiceWrite(LevelRepository.VoiceCheckpoint checkpoint) implements Write {}
+    private record MembershipWrite(long guildId, long userId, boolean present, Instant at) implements Write {}
+    private record RoleRemovalWrite(long guildId, long userId, long roleId) implements Write {}
+    private record Participant(long guildId, long userId) {}
+    private record TextCooldown(long revision, Instant until) {}
+}

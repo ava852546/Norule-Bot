@@ -33,6 +33,7 @@ public final class GuildSettingsWebService {
     private final TicketTranscriptWebService ticketTranscriptWebService;
     private final SelfRoleWebService selfRoleWebService;
     private final GuildActivityWebService guildActivityWebService;
+    private final GuildLevelingWebService guildLevelingWebService;
     private final CsrfProtectionService csrfProtectionService = new CsrfProtectionService();
 
     public GuildSettingsWebService(WebControlServer owner) {
@@ -40,6 +41,7 @@ public final class GuildSettingsWebService {
         this.ticketTranscriptWebService = new TicketTranscriptWebService(owner);
         this.selfRoleWebService = new SelfRoleWebService(owner);
         this.guildActivityWebService = new GuildActivityWebService(owner);
+        this.guildLevelingWebService = new GuildLevelingWebService(owner);
     }
 
     public void handleApiGuildRoute(HttpExchange exchange) throws IOException {
@@ -92,6 +94,10 @@ public final class GuildSettingsWebService {
         }
 
         String section = segments[1];
+        if ("leveling".equals(section)) {
+            guildLevelingWebService.handle(exchange, guild, member, segments);
+            return;
+        }
         if ("analytics".equals(section) && segments.length == 2) {
             guildActivityWebService.handle(exchange, guild, member);
             return;
