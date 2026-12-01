@@ -817,22 +817,34 @@ public final class LevelingSqliteRepository implements LevelRepository {
 
     @Override
     public List<Reward> rewards(long guildId) {
-        return read(connection -> {
-            List<Reward> result = new ArrayList<>();
-            try (PreparedStatement query = prepare(connection, """
-                    SELECT level, role_id FROM level_rewards WHERE guild_id = ? ORDER BY level, role_id
-                    """, guildId); ResultSet rows = query.executeQuery()) {
-                while (rows.next()) {
-                    result.add(new Reward(rows.getInt(1), rows.getLong(2)));
-                }
+        return read(connection -> rewards(connection, guildId));
+    }
+
+    private static List<Reward> rewards(Connection connection, long guildId) throws SQLException {
+        List<Reward> result = new ArrayList<>();
+        try (PreparedStatement query = prepare(connection, """
+                SELECT level, role_id FROM level_rewards WHERE guild_id = ? ORDER BY level, role_id
+                """, guildId); ResultSet rows = query.executeQuery()) {
+            while (rows.next()) {
+                result.add(new Reward(rows.getInt(1), rows.getLong(2)));
             }
-            return List.copyOf(result);
-        });
+        }
+        return List.copyOf(result);
     }
 
     @Override
     public void updateReward(long guildId, long actorId, Reward reward, boolean add, Instant now) {
+        updateReward(guildId, actorId, -1, List.of(), reward, add, now);
+    }
+
+    @Override
+    public void updateReward(long guildId, long actorId, long revision, List<Reward> expected,
+                             Reward reward, boolean add, Instant now) {
         write(connection -> {
+            if (revision >= 0 && (settings(connection, guildId).revision() != revision
+                    || !rewards(connection, guildId).equals(expected))) {
+                throw new java.util.ConcurrentModificationException("Level rewards changed");
+            }
             if (add && scalar(connection, "SELECT COUNT(*) FROM level_rewards WHERE guild_id = ?", guildId) >= 100
                     && scalar(connection, "SELECT COUNT(*) FROM level_rewards WHERE guild_id = ? AND role_id = ?", guildId, reward.roleId()) == 0) {
                 throw new IllegalArgumentException("Too many level rewards");

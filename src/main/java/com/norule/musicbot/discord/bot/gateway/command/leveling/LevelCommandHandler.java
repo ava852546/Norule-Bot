@@ -14,8 +14,10 @@ import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.utils.FileUpload;
@@ -41,6 +43,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public final class LevelCommandHandler implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(LevelCommandHandler.class);
@@ -51,20 +55,23 @@ public final class LevelCommandHandler implements AutoCloseable {
     private final ConcurrentHashMap<String, PendingReset> confirmations = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = workers("leveling-command", 2, 64);
     private final ThreadPoolExecutor images = workers("leveling-rank-card", 2, 16);
+    private final LevelSettingsPanel settingsPanel;
     private volatile LevelingService leveling;
 
     public LevelCommandHandler(Supplier<I18nService> i18n) {
         this.i18n = i18n;
+        this.settingsPanel = new LevelSettingsPanel(i18n, requests);
     }
 
-    public void initialize(LevelingService service) {
+    public void initialize(LevelingService service, Supplier<String> dashboardBase) {
+        settingsPanel.initializeDashboard(dashboardBase);
         leveling = service;
     }
 
     public void slash(SlashCommandInteractionEvent event, String lang) {
         LevelingService service = leveling;
         boolean manager = isAdminCommand(event);
-        if (service == null || (manager && !isManager(event.getMember()))) {
+        if (event.getGuild() == null || service == null || (manager && !isManager(event.getMember()))) {
             event.reply(service == null ? unavailable(lang) : denied(lang)).setEphemeral(true).queue();
             return;
         }
@@ -74,7 +81,6 @@ public final class LevelCommandHandler implements AutoCloseable {
     private void handle(LevelingService service, SlashCommandInteractionEvent event, String lang, InteractionHook hook) {
         long guild = event.getGuild().getIdLong();
         long actor = event.getUser().getIdLong();
-        var version = service.settings(guild);
         String sub = event.getSubcommandName();
         switch (event.getName()) {
             case CommandNames.CMD_RANK -> rank(service, memberOption(event, false), lang, hook);
@@ -87,18 +93,13 @@ public final class LevelCommandHandler implements AutoCloseable {
             case CommandNames.CMD_LEVEL -> {
                 switch (sub) {
                     case CommandNames.LEVEL_ENABLE, CommandNames.LEVEL_DISABLE -> {
+                        var version = service.settings(guild);
                         boolean enable = CommandNames.LEVEL_ENABLE.equals(sub);
                         service.saveSettings(guild, actor, version.revision(), version.settings().withEnabled(enable));
                         reply(hook, enable ? text(lang, "enabled", "Leveling enabled.") : text(lang, "disabled", "Leveling disabled."));
                     }
-                    case CommandNames.LEVEL_INFO, CommandNames.LEVEL_SETTINGS -> reply(hook, t(lang, "rules",
-                            "{state}\nText XP {min}–{max} per {cooldown}s, up to {textCap} per day.\nVoice XP {rate}/min with {humans}+ eligible members, up to {voiceCap} per day.\nMaximum level {maxLevel} · {zone}",
-                            Map.of("state", version.settings().enabled() ? text(lang, "enabled", "Leveling enabled.") : text(lang, "disabled", "Leveling disabled."),
-                                    "min", version.settings().text().minimumXp(), "max", version.settings().text().maximumXp(),
-                                    "cooldown", version.settings().text().cooldownSeconds(), "textCap", version.settings().text().dailyCap(),
-                                    "rate", version.settings().voice().xpPerMinute(), "humans", version.settings().voice().minimumHumans(),
-                                    "voiceCap", version.settings().voice().dailyCap(), "maxLevel", version.settings().formula().maximumLevel(),
-                                    "zone", version.settings().zone().getId())));
+                    case CommandNames.LEVEL_INFO -> info(service, event.getMember(), 0, lang, hook);
+                    case CommandNames.LEVEL_SETTINGS -> settingsPanel.open(service, event.getMember(), hook, lang);
                     case CommandNames.LEVEL_REWARDS -> showRewards(service, guild, lang, hook);
                     case CommandNames.LEVEL_REWARD_ADD, CommandNames.LEVEL_REWARD_REMOVE -> {
                         rolePermissions.manager(event.getMember());
@@ -119,7 +120,7 @@ public final class LevelCommandHandler implements AutoCloseable {
             }
             case CommandNames.CMD_XP -> {
                 if (CommandNames.XP_RESET_ALL.equals(sub)) {
-                    confirmReset(hook, guild, actor, version.revision(), lang);
+                    confirmReset(hook, guild, actor, service.settings(guild).revision(), lang);
                 } else {
                     var operation = LevelRepository.Adjustment.valueOf(sub.toUpperCase(Locale.ROOT));
                     long amount = event.getOption(CommandOptions.AMOUNT, 0L, OptionMapping::getAsLong);
@@ -135,6 +136,8 @@ public final class LevelCommandHandler implements AutoCloseable {
 
     public boolean button(ButtonInteractionEvent event, String lang) {
         String id = event.getComponentId();
+        if (settingsPanel.button(leveling, event, lang)) return true;
+        if (id.startsWith(ComponentIds.LEVEL_INFO_PREFIX)) return infoButton(event, lang);
         if (id.startsWith(ComponentIds.LEVEL_BOARD_PREFIX)) {
             String[] parts = id.substring(ComponentIds.LEVEL_BOARD_PREFIX.length()).split(":");
             if (parts.length != 5 || !event.getUser().getId().equals(parts[0]) || leveling == null) {
@@ -153,7 +156,7 @@ public final class LevelCommandHandler implements AutoCloseable {
             String token = id.substring(ComponentIds.LEVEL_RESET_PREFIX.length());
             PendingReset request = confirmations.get(token);
             if (request == null || !request.expiresAt().isAfter(Instant.now()) || leveling == null
-                    || request.guildId() != event.getGuild().getIdLong() || request.actorId() != event.getUser().getIdLong()
+                    || event.getGuild() == null || request.guildId() != event.getGuild().getIdLong() || request.actorId() != event.getUser().getIdLong()
                     || !isManager(event.getMember()) || !confirmations.remove(token, request)) {
                 event.reply(denied(lang)).setEphemeral(true).queue();
                 return true;
@@ -182,6 +185,83 @@ public final class LevelCommandHandler implements AutoCloseable {
 
     public void cleanupExpiredRequests(Instant now) {
         confirmations.values().removeIf(request -> !request.expiresAt().isAfter(now));
+        settingsPanel.cleanupExpiredRequests(now);
+    }
+
+    public boolean select(StringSelectInteractionEvent event, String lang) {
+        return settingsPanel.select(leveling, event, lang);
+    }
+
+    public boolean modal(ModalInteractionEvent event, String lang) {
+        return settingsPanel.modal(leveling, event, lang);
+    }
+
+    private boolean infoButton(ButtonInteractionEvent event, String lang) {
+        String[] parts = event.getComponentId().substring(ComponentIds.LEVEL_INFO_PREFIX.length()).split(":", 3);
+        LevelingService service = leveling;
+        if (parts.length != 3 || event.getGuild() == null || event.getMember() == null || service == null
+                || !event.getGuild().getId().equals(parts[0]) || !event.getUser().getId().equals(parts[1])) {
+            event.reply(denied(lang)).setEphemeral(true).queue();
+            return true;
+        }
+        Member member = event.getMember();
+        long guildId = event.getGuild().getIdLong();
+        String action = parts[2];
+        if (action.startsWith("page:")) {
+            event.deferEdit().queue(hook -> submit(hook, lang, () -> info(service, member, Integer.parseInt(action.substring(5)), lang, hook)));
+        } else {
+            event.deferReply(true).queue(hook -> submit(hook, lang, () -> {
+                switch (action) {
+                    case "rank" -> rank(service, member, lang, hook);
+                    case "board" -> board(service, guildId, member.getIdLong(), Ranking.TOTAL, Period.ALL, 1, 0, lang, hook);
+                    case "rewards" -> showRewards(service, guildId, lang, hook);
+                    default -> reply(hook, unavailable(lang));
+                }
+            }));
+        }
+        return true;
+    }
+
+    private void info(LevelingService service, Member member, int page, String lang, InteractionHook hook) {
+        long guildId = member.getGuild().getIdLong();
+        var settings = service.settings(guildId).settings();
+        var textXp = settings.text();
+        var voiceXp = settings.voice();
+        var formula = settings.formula();
+        String prefix = ComponentIds.LEVEL_INFO_PREFIX + guildId + ":" + member.getId() + ":";
+        int size = 8;
+        int last = (formula.maximumLevel() - 1) / size;
+        int current = Math.clamp(page, 0, last);
+        String thresholds = IntStream.rangeClosed(current * size + 1, Math.min((current + 1) * size, formula.maximumLevel()))
+                .mapToObj(level -> "Lv. " + level + " · " + formula.threshold(level) + " XP").collect(Collectors.joining("\n"));
+        var rewards = service.rewards(guildId);
+        String rewardsPreview = rewards.stream().limit(5).map(LevelSettingsView::reward).collect(Collectors.joining("\n"));
+        if (rewards.isEmpty()) rewardsPreview = text(lang, "empty_rewards", "No level rewards configured.");
+        if (rewards.size() > 5) rewardsPreview += "\n… (" + rewards.size() + ")";
+        var embed = new EmbedBuilder().setColor(LevelSettingsView.COLOR).setTitle(settingsPanel.text(lang, "info"))
+                .setDescription(settings.enabled() ? text(lang, "enabled", "Leveling enabled.") : text(lang, "disabled", "Leveling disabled."))
+                .addField(settingsPanel.text(lang, "info_text_xp"), t(lang, "panel.info_text",
+                        "{min}–{max} XP per qualifying message of at least {length} characters, once every {seconds}s.",
+                        Map.of("min", textXp.minimumXp(), "max", textXp.maximumXp(), "length", textXp.minimumLength(),
+                                "seconds", textXp.cooldownSeconds())), true)
+                .addField(settingsPanel.text(lang, "page_voice_xp"), t(lang, "panel.info_voice",
+                        "{xp} XP/min with at least {humans} eligible members.",
+                        Map.of("xp", voiceXp.xpPerMinute(), "humans", voiceXp.minimumHumans())), true)
+                .addField(settingsPanel.text(lang, "daily_limits"), t(lang, "panel.info_caps",
+                        "Text {text} XP · Voice {voice} XP · {zone}",
+                        Map.of("text", textXp.dailyCap(), "voice", voiceXp.dailyCap(), "zone", settings.zone().getId())), false)
+                .addField(settingsPanel.text(lang, "thresholds") + " · " + (current + 1) + "/" + (last + 1), thresholds, true)
+                .addField(settingsPanel.text(lang, "maximum_level"), Integer.toString(formula.maximumLevel()), true)
+                .addField(settingsPanel.text(lang, "page_rewards"), rewardsPreview, false)
+                .addField(settingsPanel.text(lang, "member_commands"), "`/rank` · `/leaderboard` · `/level rewards`", false);
+        var buttons = ActionRow.of(Button.primary(prefix + "rank", settingsPanel.text(lang, "my_level")),
+                Button.secondary(prefix + "board", text(lang, "leaderboard", "XP leaderboard")),
+                Button.secondary(prefix + "rewards", text(lang, "rewards", "Level rewards")));
+        var pagination = ActionRow.of(
+                Button.secondary(prefix + "page:" + (current - 1), text(lang, "previous", "Previous")).withDisabled(current == 0),
+                Button.secondary(prefix + "page:" + (current + 1), text(lang, "next", "Next")).withDisabled(current == last));
+        hook.editOriginalEmbeds(embed.build()).setComponents(last == 0 ? List.of(buttons) : List.of(buttons, pagination))
+                .setAllowedMentions(List.of()).queue();
     }
 
     private void showRewards(LevelingService service, long guild, String lang, InteractionHook hook) {
@@ -194,7 +274,7 @@ public final class LevelCommandHandler implements AutoCloseable {
         for (var reward : rewards) {
             lines.append("Lv. ").append(reward.level()).append("  <@&").append(reward.roleId()).append(">\n");
         }
-        hook.editOriginalEmbeds(new EmbedBuilder().setTitle(text(lang, "rewards", "Level rewards"))
+        hook.editOriginalEmbeds(new EmbedBuilder().setColor(LevelSettingsView.COLOR).setTitle(text(lang, "rewards", "Level rewards"))
                 .setDescription(lines.toString()).build()).setAllowedMentions(List.of()).queue();
     }
 
@@ -360,6 +440,7 @@ public final class LevelCommandHandler implements AutoCloseable {
         requests.shutdownNow();
         images.shutdownNow();
         confirmations.clear();
+        settingsPanel.close();
     }
 
     private record PendingReset(long guildId, long actorId, long revision, Instant expiresAt) {}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { DashboardTab } from '../types/dashboard'
 import { useDashboard } from '../composables/useDashboard'
 import GeneralSettings from '../components/tabs/GeneralSettings.vue'
@@ -15,6 +15,7 @@ import GuildActivity from '../components/tabs/GuildActivity.vue'
 import Leveling from '../components/tabs/Leveling.vue'
 
 const dashboard = useDashboard()
+const loginUrl = ref('/auth/login')
 
 const components = {
   general: GeneralSettings,
@@ -67,6 +68,10 @@ const quickSettings = computed(() => [
 
 function initializeFromHash() {
   const hash = window.location.hash.replace('#', '')
+  const guildId = new URLSearchParams(window.location.search).get('guild')
+  if (hash === 'leveling' && guildId && /^\d{1,20}$/.test(guildId)) {
+    loginUrl.value += '?' + new URLSearchParams({ returnTo: '/?guild=' + guildId + '#leveling' }).toString()
+  }
   if (!hash || hash === 'home') {
     dashboard.state.atHome = true
     return
@@ -105,7 +110,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.befor
             <span class="nr-auth-kicker">WEB CONTROL PANEL</span>
             <h1>{{ dashboard.i18n.t('dashboard_auth_portal_title', 'NoRule Bot 網頁控制台') }}</h1>
             <p>{{ dashboard.i18n.t('dashboard_auth_description', '使用 Discord 帳號登入，管理你有權限的伺服器設定。') }}</p>
-            <a class="nr-button is-primary nr-auth-cta" href="/auth/login">{{ dashboard.i18n.t('loginBtn', '使用 Discord 登入') }} <span>→</span></a>
+            <a class="nr-button is-primary nr-auth-cta" :href="loginUrl">{{ dashboard.i18n.t('loginBtn', '使用 Discord 登入') }} <span>→</span></a>
             <small class="nr-auth-note">{{ dashboard.i18n.t('dashboard_auth_note', '只有具備「管理伺服器」權限的伺服器會出現在控制台。') }}</small>
           </section>
         </div>

@@ -61,6 +61,23 @@ class LevelingServiceTest {
     }
 
     @Test
+    void staleDiscordRewardEditorCannotReplaceDashboardChangesOrWriteToAnotherGuild() {
+        var reward = new LevelRepository.Reward(4, 8);
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var screen = service.settings(GUILD);
+            var displayedRewards = service.rewards(GUILD);
+            // A Dashboard write uses the same service and repository as the Discord panel.
+            service.updateReward(GUILD, ADMIN, reward, true);
+            assertThrows(ConcurrentModificationException.class, () -> service.updateReward(GUILD, ADMIN, screen.revision(),
+                    displayedRewards, new LevelRepository.Reward(5, reward.roleId()), true));
+            assertEquals(List.of(reward), new LevelingSqliteRepository(database).rewards(GUILD));
+            assertTrue(service.rewards(GUILD + 1).isEmpty());
+            service.updateReward(GUILD, ADMIN, screen.revision(), List.of(reward), reward, false);
+            assertTrue(service.rewards(GUILD).isEmpty());
+        }
+    }
+
+    @Test
     void textChecksNormalizedDuplicatesCooldownDailyCapAndGuildIsolation() {
         var defaults = LevelSettings.DEFAULT;
         var settings = new LevelSettings(true, ZoneId.of("Asia/Taipei"), defaults.formula(),

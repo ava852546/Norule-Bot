@@ -116,6 +116,8 @@ public interface LevelRepository {
 
     void updateReward(long guildId, long actorId, Reward reward, boolean add, Instant now);
 
+    void updateReward(long guildId, long actorId, long revision, List<Reward> expected, Reward reward, boolean add, Instant now);
+
     void syncRoles(long guildId, long userId, Instant now);
 
     Set<Long> managedRoles(long guildId, long userId);

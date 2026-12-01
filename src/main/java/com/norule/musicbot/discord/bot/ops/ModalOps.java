@@ -17,6 +17,7 @@ public final class ModalOps {
             return;
         }
         String lang = owner.lang(event.getGuild().getIdLong());
+        if (owner.levelCommandHandler().modal(event, lang)) return;
         String modalId = event.getModalId();
         TicketOps ticketOps = owner.ticketOps();
         if (ticketOps != null && ticketOps.handleModal(event)) {

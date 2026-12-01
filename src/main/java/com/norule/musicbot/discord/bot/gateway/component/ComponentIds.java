@@ -6,6 +6,8 @@ public final class ComponentIds {
 
     public static final String LEVEL_BOARD_PREFIX = "level:board:";
     public static final String LEVEL_RESET_PREFIX = "level:reset:";
+    public static final String LEVEL_INFO_PREFIX = "level:info:";
+    public static final String LEVEL_SETTINGS_PREFIX = "level:settings:";
 
     public static final String SELF_ROLE_BUTTON_PREFIX = "selfrole:button:";
     public static final String SELF_ROLE_SELECT_PREFIX = "selfrole:select:";

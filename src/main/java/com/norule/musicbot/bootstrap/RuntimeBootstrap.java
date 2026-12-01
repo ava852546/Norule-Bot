@@ -282,7 +282,10 @@ public final class RuntimeBootstrap {
                 wordChainOps,
                 provisioningState
         );
-        musicCommandListener.initializeLeveling(LEVELING_SERVICE.get());
+        musicCommandListener.initializeLeveling(LEVELING_SERVICE.get(), () -> {
+            var web = RUNTIME_CONFIG.get().getWeb();
+            return web.isEnabled() ? web.getPublicBaseUrl() : "";
+        });
         try {
             var selfRoleDatabase = sharedSqliteDatabase != null ? sharedSqliteDatabase
                     : new SqliteDatabase(guildSettingsPath.resolve("self-roles.db"));

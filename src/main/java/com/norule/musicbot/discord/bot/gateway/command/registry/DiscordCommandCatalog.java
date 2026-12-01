@@ -229,11 +229,11 @@ public final class DiscordCommandCatalog {
     private SlashCommandData buildLevelCommand() {
         return slash(CommandNames.CMD_LEVEL, "\u7b49\u7d1a\u7cfb\u7d71", "\u7b49\u7ea7\u7cfb\u7edf", "Leveling rules and settings")
                 .addSubcommands(
-                        subcommand(CommandNames.LEVEL_INFO, "\u67e5\u770b XP \u898f\u5247", "\u67e5\u770b XP \u89c4\u5219", "Show XP rules"),
+                        subcommand(CommandNames.LEVEL_INFO, "\u67e5\u770b XP \u53d6\u5f97\u65b9\u5f0f\u3001\u5347\u7d1a\u9580\u6abb\u8207\u734e\u52f5", "\u67e5\u770b XP \u83b7\u5f97\u65b9\u5f0f\u3001\u5347\u7ea7\u95e8\u69db\u4e0e\u5956\u52b1", "Show how to earn XP, level thresholds, and rewards"),
                         subcommand(CommandNames.LEVEL_REWARDS, "\u67e5\u770b\u7b49\u7d1a\u734e\u52f5", "\u67e5\u770b\u7b49\u7ea7\u5956\u52b1", "Show role rewards"),
                         subcommand(CommandNames.LEVEL_ENABLE, "\u555f\u7528\u7b49\u7d1a\u7cfb\u7d71", "\u542f\u7528\u7b49\u7ea7\u7cfb\u7edf", "Enable leveling"),
                         subcommand(CommandNames.LEVEL_DISABLE, "\u505c\u7528\u7b49\u7d1a\u7cfb\u7d71", "\u505c\u7528\u7b49\u7ea7\u7cfb\u7edf", "Disable leveling"),
-                        subcommand(CommandNames.LEVEL_SETTINGS, "\u67e5\u770b\u8a2d\u5b9a", "\u67e5\u770b\u8bbe\u7f6e", "Show current settings"),
+                        subcommand(CommandNames.LEVEL_SETTINGS, "\u958b\u555f\u4f3a\u670d\u5668\u7ba1\u7406\u54e1\u7684\u4e92\u52d5\u5f0f\u7b49\u7d1a\u8a2d\u5b9a", "\u6253\u5f00\u670d\u52a1\u5668\u7ba1\u7406\u5458\u7684\u4ea4\u4e92\u5f0f\u7b49\u7ea7\u8bbe\u7f6e", "Open the interactive leveling settings for server managers"),
                         subcommand(CommandNames.LEVEL_REWARD_ADD, "\u65b0\u589e\u734e\u52f5\u8eab\u5206\u7d44", "\u6dfb\u52a0\u5956\u52b1\u8eab\u4efd\u7ec4", "Add a role reward").addOptions(levelRewardOptions()),
                         subcommand(CommandNames.LEVEL_REWARD_REMOVE, "\u79fb\u9664\u734e\u52f5\u8eab\u5206\u7d44", "\u79fb\u9664\u5956\u52b1\u8eab\u4efd\u7ec4", "Remove a role reward").addOptions(levelRewardOptions()),
                         subcommand(CommandNames.LEVEL_SYNC_ROLES, "\u540c\u6b65\u734e\u52f5\u8eab\u5206\u7d44", "\u540c\u6b65\u5956\u52b1\u8eab\u4efd\u7ec4", "Sync member rewards").addOptions(levelUser(true)),

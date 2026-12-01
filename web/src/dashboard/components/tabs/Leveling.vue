@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { DashboardApiError, dashboardApi } from '../../composables/useDashboardApi'
 import { useDashboard } from '../../composables/useDashboard'
 import type { LevelingAudit, LevelingBoard, LevelingMember, LevelingReward, LevelingSettings, LevelingSummary, LevelNoticePreview, LevelNoticeStatus, LevelNotificationSettings } from '../../types/leveling'
@@ -40,6 +40,8 @@ const noticeChannels = ref<Array<{ id: string; name: string }>>([])
 const testChannelId = ref('0')
 const specificLevelsInput = ref('')
 let currentRequest: AbortController | undefined
+let savedSettings = ''
+let savedSpecificLevels = ''
 
 const base = computed(() => `/api/guild/${encodeURIComponent(dashboard.state.selectedGuildId)}/leveling`)
 const number = computed(() => new Intl.NumberFormat(dashboard.i18n.state.language))
@@ -79,9 +81,16 @@ function hex(value: number) { return `#${value.toString(16).padStart(6, '0')}` }
 function color(event: Event) { return Number.parseInt((event.target as HTMLInputElement).value.slice(1), 16) }
 
 function setForm(settings: LevelingSettings) {
+  savedSettings = JSON.stringify(settings)
+  savedSpecificLevels = settings.notification.specificLevels.join(', ')
   form.value = settings
   savedFormula.value = JSON.stringify(settings.formula)
-  specificLevelsInput.value = settings.notification.specificLevels.join(', ')
+  specificLevelsInput.value = savedSpecificLevels
+}
+
+function hasSettingsDraft() {
+  return form.value !== undefined && (JSON.stringify(form.value) !== savedSettings
+    || specificLevelsInput.value !== savedSpecificLevels)
 }
 
 function payload(method: string, data: object): RequestInit {
@@ -228,7 +237,21 @@ watch(base, () => {
   importRevision.value = base.value
   void run(loadView)
 }, { immediate: true })
-onBeforeUnmount(() => currentRequest?.abort())
+function refreshPersistedSettings() {
+  if (hasSettingsDraft()) return
+  void run(async request => {
+    const settings = await request<LevelingSettings>('/settings')
+    if (!hasSettingsDraft()) setForm(settings)
+    if (view.value === 'rewards') rewards.value = (await request<{ rewards: LevelingReward[] }>('/rewards')).rewards
+    if (view.value === 'notifications') await loadNotices(request)
+  })
+}
+
+onMounted(() => window.addEventListener('focus', refreshPersistedSettings))
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', refreshPersistedSettings)
+  currentRequest?.abort()
+})
 
 function save() {
   void run(async request => {

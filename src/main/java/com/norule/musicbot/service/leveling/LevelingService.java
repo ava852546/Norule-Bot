@@ -195,6 +195,11 @@ public final class LevelingService implements AutoCloseable {
         repository.updateReward(guildId, actorId, reward, add, clock.instant());
     }
 
+    public void updateReward(long guildId, long actorId, long revision, List<LevelRepository.Reward> expected,
+                             LevelRepository.Reward reward, boolean add) {
+        repository.updateReward(guildId, actorId, revision, expected, reward, add, clock.instant());
+    }
+
     public void syncRoles(long guildId, long userId) {
         repository.syncRoles(guildId, userId, clock.instant());
     }

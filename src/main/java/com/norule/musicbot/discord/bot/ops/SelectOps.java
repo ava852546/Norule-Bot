@@ -23,6 +23,7 @@ public final class SelectOps {
         }
         if (owner.selfRoleCommandHandler().select(event, owner.runtimeConfigSnapshot().getDefaultLanguage())) return;
         String lang = owner.lang(event.getGuild().getIdLong());
+        if (owner.levelCommandHandler().select(event, lang)) return;
         String componentId = event.getComponentId();
         TicketOps ticketOps = owner.ticketOps();
         if (ticketOps != null && ticketOps.handleStringSelect(event)) {
