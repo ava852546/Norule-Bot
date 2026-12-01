@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.ops.selfrole;
 
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
+import com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.Permission;
@@ -16,8 +17,11 @@ import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.dv8tion.jda.api.entities.emoji.Emoji;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
+import net.dv8tion.jda.api.requests.Route;
+import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.api.utils.messages.MessageCreateBuilder;
 import net.dv8tion.jda.api.utils.messages.MessageEditData;
+import net.dv8tion.jda.internal.requests.RestActionImpl;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -26,39 +30,87 @@ import java.util.function.Function;
 import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.require;
 
 final class SelfRolePanelService {
-    Message publish(Guild guild, Member actor, Panel panel, Function<String, String> text) {
+    static final String FEATURE = "SELF_ROLE_PANEL";
+
+    Message send(Guild guild, Member actor, Panel panel, Function<String, String> text) {
         GuildMessageChannel channel = channel(guild, actor, panel.channelId());
-        require(!panel.enabled() || !panel.roleIds().isEmpty(), "empty");
-        require(!panel.enabled() || panel.roleIds().size() >= panel.min(), "panel_limit");
         try (var data = render(guild, panel, text)) {
-            if (!panel.messageId().isEmpty()) {
-                try {
-                    Message previous = channel.retrieveMessageById(panel.messageId()).timeout(7, TimeUnit.SECONDS).complete();
-                    require(previous.getAuthor().getIdLong() == guild.getJDA().getSelfUser().getIdLong(), "stale");
-                    return previous.editMessage(MessageEditData.fromCreateData(data)).timeout(7, TimeUnit.SECONDS).complete();
-                } catch (ErrorResponseException failure) {
-                    if (failure.getErrorResponse() != ErrorResponse.UNKNOWN_MESSAGE) throw failure;
-                }
-            }
             return channel.sendMessage(data).timeout(7, TimeUnit.SECONDS).complete();
         }
     }
 
-    void retire(Guild guild, Panel panel) {
-        if (panel.messageId().isEmpty()) return;
-        var channel = guild.getGuildChannelById(panel.channelId());
-        if (!(channel instanceof GuildMessageChannel messages)) return;
-        try {
-            Message message = messages.retrieveMessageById(panel.messageId()).timeout(5, TimeUnit.SECONDS).complete();
-            if (message.getAuthor().getIdLong() == guild.getJDA().getSelfUser().getIdLong()) {
-                message.editMessageComponents(List.of()).timeout(5, TimeUnit.SECONDS).complete();
-            }
-        } catch (RuntimeException failure) {
-            // The binding was invalidated first, so any remaining components already reject interactions.
-            org.slf4j.LoggerFactory.getLogger(SelfRolePanelService.class).debug(
-                    "Self-role panel retirement skipped guild={} panel={} reason={}",
-                    guild.getId(), panel.id(), failure.getClass().getSimpleName());
+    boolean edit(Guild guild, Panel panel, Function<String, String> text) {
+        try (var data = render(guild, panel, text)) {
+            var channel = guild.getGuildChannelById(panel.channelId());
+            if (channel == null) verifyChannel(guild, panel.channelId(), false);
+            require(channel instanceof GuildMessageChannel, "channel");
+            Message previous = ((GuildMessageChannel) channel).retrieveMessageById(panel.messageId())
+                    .timeout(7, TimeUnit.SECONDS).complete();
+            require(owned(guild, previous), "stale");
+            previous.editMessage(MessageEditData.fromCreateData(data)).timeout(7, TimeUnit.SECONDS).complete();
+            return true;
+        } catch (ErrorResponseException failure) {
+            if (gone(failure)) return false;
+            throw failure;
         }
+    }
+
+    String delete(Guild guild, String channelId, String messageId) {
+        try {
+            var channel = guild.getGuildChannelById(channelId);
+            String path = messagePath(channelId, messageId);
+            if (channel instanceof GuildMessageChannel messages) {
+                var message = DiscordRateLimitInterceptor.track(messages.retrieveMessageById(messageId), FEATURE,
+                        true, false, "GET", path).timeout(7, TimeUnit.SECONDS).complete();
+                require(owned(guild, message), "delete_ownership");
+                deleteOwned(message);
+            } else {
+                verifyChannel(guild, channelId, true);
+                // On a cache miss, verify guild and authorship using the same JDA requester.
+                var get = new RestActionImpl<DataObject>(guild.getJDA(), Route.Messages.GET_MESSAGE.compile(channelId, messageId),
+                        (response, request) -> response.getObject());
+                var message = DiscordRateLimitInterceptor.track(get, FEATURE, true, false, "GET", path)
+                        .timeout(7, TimeUnit.SECONDS).complete();
+                require(messageId.equals(message.getString("id", "")) && channelId.equals(message.getString("channel_id", ""))
+                        && guild.getJDA().getSelfUser().getId().equals(message.getObject("author").getString("id", "")),
+                        "delete_ownership");
+                var remove = new RestActionImpl<Void>(guild.getJDA(), Route.Messages.DELETE_MESSAGE.compile(channelId, messageId));
+                DiscordRateLimitInterceptor.track(remove, FEATURE, true, false, "DELETE", path)
+                        .timeout(7, TimeUnit.SECONDS).complete();
+            }
+            return "deleted";
+        } catch (ErrorResponseException failure) {
+            if (gone(failure)) return failure.getErrorResponse().name();
+            throw failure;
+        }
+    }
+
+    void deleteOwned(Message message) {
+        DiscordRateLimitInterceptor.track(message.delete(), FEATURE, true, false, "DELETE",
+                messagePath(message.getChannelId(), message.getId())).timeout(7, TimeUnit.SECONDS).complete();
+    }
+
+    static boolean owned(Guild guild, Message message) {
+        return guild.getJDA().getSelfUser().getIdLong() == message.getAuthor().getIdLong();
+    }
+
+    static boolean gone(ErrorResponseException failure) {
+        return failure.getErrorResponse() == ErrorResponse.UNKNOWN_MESSAGE || failure.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL;
+    }
+
+    private static void verifyChannel(Guild guild, String channelId, boolean background) {
+        var get = new RestActionImpl<DataObject>(guild.getJDA(), Route.Channels.GET_CHANNEL.compile(channelId),
+                (response, request) -> response.getObject());
+        var channel = DiscordRateLimitInterceptor.track(get, FEATURE, background, false, "GET", "/channels/" + channelId)
+                .timeout(7, TimeUnit.SECONDS).complete();
+        int type = channel.getInt("type", -1);
+        require(channelId.equals(channel.getString("id", "")) && guild.getId().equals(channel.getString("guild_id", ""))
+                && (type == ChannelType.TEXT.getId() || type == ChannelType.NEWS.getId()),
+                background ? "delete_ownership" : "channel");
+    }
+
+    private static String messagePath(String channelId, String messageId) {
+        return "/channels/" + channelId + "/messages/" + messageId;
     }
 
     GuildMessageChannel channel(Guild guild, Member actor, String channelId) {
@@ -90,9 +142,9 @@ final class SelfRolePanelService {
         if (!panel.thumbnail().isBlank()) embed.setThumbnail(panel.thumbnail());
         if (!panel.footer().isBlank()) embed.setFooter(panel.footer());
         var message = new MessageCreateBuilder().setEmbeds(embed.build()).setAllowedMentions(List.of());
-        if (!panel.enabled()) return message.build();
-        String binding = panel.id() + ":" + panel.version();
         var items = panel.items().stream().filter(Item::enabled).toList();
+        if (!panel.enabled() || items.isEmpty() || items.size() < panel.min()) return message.build();
+        String binding = panel.id() + ":" + panel.version();
         if (panel.layout() == Layout.BUTTONS) {
             var buttons = items.stream().map(item -> {
                 Button button = Button.of(ButtonStyle.valueOf(item.style().name()),

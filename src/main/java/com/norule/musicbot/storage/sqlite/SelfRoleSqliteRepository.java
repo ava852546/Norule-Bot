@@ -11,7 +11,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -90,6 +92,15 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
             }
             return null;
         });
+        database.initializeSchema("""
+                CREATE TABLE IF NOT EXISTS self_role_panel_lifecycle (
+                  guild TEXT NOT NULL, panel TEXT NOT NULL, next_attempt INTEGER NOT NULL, payload TEXT NOT NULL,
+                  PRIMARY KEY(guild, panel),
+                  FOREIGN KEY(guild, panel) REFERENCES self_role_panels(guild, id) ON DELETE CASCADE
+                )
+                """, """
+                CREATE INDEX IF NOT EXISTS self_role_panel_cleanup_due ON self_role_panel_lifecycle(next_attempt)
+                """);
     }
 
     @Override
@@ -129,6 +140,11 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void savePanel(String guild, Panel panel) {
+        savePanel(guild, panel, null);
+    }
+
+    @Override
+    public void savePanel(String guild, Panel panel, PanelLifecycle lifecycle) {
         transaction(c -> {
             execute(c, """
                     INSERT INTO self_role_panels(guild,id,version,payload) VALUES(?,?,?,?)
@@ -141,8 +157,47 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
                 execute(c, "INSERT INTO self_role_panel_items VALUES(?,?,?,?,?)",
                         guild, panel.id(), item.roleId(), position++, encode(item));
             }
+            if (lifecycle != null) saveLifecycle(c, guild, panel.id(), lifecycle);
             return null;
         });
+    }
+
+    @Override
+    public Map<String, PanelLifecycle> panelLifecycles(String guild) {
+        var lifecycles = new HashMap<String, PanelLifecycle>();
+        read("SELECT panel,payload FROM self_role_panel_lifecycle WHERE guild=?", rs -> {
+            lifecycles.put(rs.getString(1), decode(rs.getString(2), PanelLifecycle.class));
+            return Boolean.TRUE;
+        }, guild);
+        return Map.copyOf(lifecycles);
+    }
+
+    @Override
+    public void savePanelLifecycle(String guild, String panel, PanelLifecycle lifecycle) {
+        transaction(c -> {
+            saveLifecycle(c, guild, panel, lifecycle);
+            return null;
+        });
+    }
+
+    private static void saveLifecycle(Connection c, String guild, String panel, PanelLifecycle lifecycle)
+            throws SQLException {
+        if (lifecycle.equals(PanelLifecycle.initial())) {
+            execute(c, "DELETE FROM self_role_panel_lifecycle WHERE guild=? AND panel=?", guild, panel);
+            return;
+        }
+        execute(c, """
+                INSERT INTO self_role_panel_lifecycle(guild,panel,next_attempt,payload) VALUES(?,?,?,?)
+                ON CONFLICT(guild,panel) DO UPDATE SET next_attempt=excluded.next_attempt,payload=excluded.payload
+                """, guild, panel, lifecycle.nextAttempt(), encode(lifecycle));
+    }
+
+    @Override
+    public List<PanelWork> duePanelCleanup(long now, int limit) {
+        return read("""
+                SELECT guild,panel FROM self_role_panel_lifecycle WHERE next_attempt<=?
+                ORDER BY next_attempt,guild,panel LIMIT ?
+                """, rs -> new PanelWork(rs.getString(1), rs.getString(2)), now, limit);
     }
 
     @Override

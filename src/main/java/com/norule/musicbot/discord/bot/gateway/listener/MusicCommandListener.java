@@ -202,7 +202,8 @@ public class MusicCommandListener extends ListenerAdapter {
 
     @Override
     public void onRoleDelete(RoleDeleteEvent event) {
-        if (selfRoleOps() != null) selfRoleOps().roleDeleted(event.getGuild(), event.getRole().getId());
+        if (selfRoleOps() != null) selfRoleOps().roleDeleted(event.getGuild(), event.getRole().getId(),
+                key -> service.i18nService().t(service.lang(event.getGuild().getIdLong()), "self_role." + key));
     }
 
     @Override

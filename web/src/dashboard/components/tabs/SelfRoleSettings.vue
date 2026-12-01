@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { dashboardApi } from '../../composables/useDashboardApi'
 import { useDashboard } from '../../composables/useDashboard'
-import type { RoleAudit, RoleDashboard, RolePanel, RoleSettings } from '../../types/selfRole'
+import type { RoleAudit, RoleDashboard, RolePanel, RolePanelState, RoleSettings } from '../../types/selfRole'
 import SelfRolePanelEditor from './SelfRolePanelEditor.vue'
 import SelfRoleRules from './SelfRoleRules.vue'
 
@@ -27,10 +27,17 @@ const logDays = ref(90)
 const guild = computed(() => dashboard.state.selectedGuildId)
 const lang = computed(() => dashboard.i18n.state.language)
 const roleName = (id: string) => data.value?.roles.find(role => role.id === id)?.name || id
-const panelUrl = computed(() => panel.value?.messageId && panel.value.channelId
-  ? `https://discord.com/channels/${guild.value}/${panel.value.channelId}/${panel.value.messageId}` : '')
+const selected = computed(() => isNew.value ? undefined : data.value?.panels.find(value => value.id === panel.value?.id))
+const panelState = computed(() => selected.value && data.value?.panelStates[selected.value.id])
+const isDeleting = (state?: RolePanelState) => state?.status === 'deleting' || state?.status === 'delete_failed'
+const deleting = computed(() => isDeleting(panelState.value))
+const panelUrl = computed(() => !deleting.value && selected.value?.messageId
+  ? `https://discord.com/channels/${guild.value}/${selected.value.channelId}/${selected.value.messageId}` : '')
+const cleanupPending = computed(() => Object.values(data.value?.panelStates ?? {}).some(state => state.cleanupPending))
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+const pendingDeletes = new Set<string>()
 let requestVersion = 0
+let mutationVersion = 0
 
 function url(action = '', query: Record<string, string> = {}) {
   const params = new URLSearchParams({ lang: lang.value, ...query })
@@ -50,12 +57,52 @@ async function reload(signal?: AbortSignal, id = panel.value?.id) {
   data.value = result.data
   settings.value = copy(result.data.settings)
   selectPanel(result.data.panels.find(value => value.id === id) ?? result.data.panels[0] ?? null)
+  reportCompletedDeletes(result.data)
 }
+
+function reportCompletedDeletes(result: Pick<RoleDashboard, 'panels'>) {
+  for (const id of pendingDeletes) {
+    if (result.panels.some(value => value.id === id)) continue
+    pendingDeletes.delete(id)
+    notice.value = key('deleted')
+  }
+}
+
+watch([cleanupPending, guild], ([pending], _, onCleanup) => {
+  if (!pending) return
+  const controller = new AbortController()
+  let loading = false
+  const timer = setInterval(async () => {
+    if (loading || busy.value) return
+    loading = true
+    const version = requestVersion
+    const mutation = mutationVersion
+    try {
+      const { data: result } = await dashboardApi<{ data: Pick<RoleDashboard, 'panels' | 'panelStates'> }>(
+        url('panel-state'), { signal: controller.signal },
+      )
+      if (controller.signal.aborted || version !== requestVersion || mutation !== mutationVersion || !data.value) return
+      const current = selected.value
+      data.value = { ...data.value, panels: result.panels, panelStates: result.panelStates }
+      if (current && !result.panels.some(value => value.id === current.id)) selectPanel(result.panels[0] ?? null)
+      reportCompletedDeletes(result)
+    } catch {
+      // Keep the current view and retry the refresh on the next interval.
+    } finally {
+      loading = false
+    }
+  }, 3000)
+  onCleanup(() => {
+    clearInterval(timer)
+    controller.abort()
+  })
+})
 
 watch(guild, async (_, __, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   requestVersion++
+  pendingDeletes.clear()
   data.value = null
   settings.value = null
   selectPanel(null)
@@ -86,6 +133,7 @@ function newPanel() {
 async function perform(work: () => Promise<void>) {
   if (busy.value) return
   const version = requestVersion
+  mutationVersion++
   busy.value = true
   notice.value = ''
   error.value = ''
@@ -103,28 +151,32 @@ async function mutate(action: string, payload: unknown, id?: string) {
   await perform(async () => {
     await dashboardApi(url(action), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     if (version !== requestVersion) return
-    notice.value = key(action === 'publish' ? 'published' : 'saved')
+    notice.value = key(action === 'publish' ? 'published' : action === 'retry-cleanup' ? 'cleanup_pending' : 'saved')
     await reload(undefined, id)
   })
 }
 
 async function savePanel() {
-  if (panel.value) await mutate(isNew.value ? 'create' : 'save', panel.value, panel.value.id)
+  if (panel.value) await mutate(isNew.value ? 'create' : 'save', { ...panel.value, messageId: '' }, panel.value.id)
 }
 
 async function publish() {
   const current = panel.value
   if (!current) return
+  await mutate('publish', { id: current.id, draft: { ...current, messageId: '' } }, current.id)
+}
+
+async function deletePanel(current: RolePanel) {
   const version = requestVersion
   await perform(async () => {
-    await dashboardApi(url('save'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(current) })
+    const { data: result } = await dashboardApi<{ data: { complete: boolean } }>(url('delete'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: current.id, version: current.version }),
+    })
     if (version !== requestVersion) return
-    await reload(undefined, current.id)
-    if (version !== requestVersion) return
-    await dashboardApi(url('publish'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: current.id, channel: current.channelId }) })
-    if (version !== requestVersion) return
-    notice.value = key('published')
+    dialog.value = null
+    if (!result.complete) pendingDeletes.add(current.id)
+    else notice.value = key('deleted')
     await reload(undefined, current.id)
   })
 }
@@ -156,15 +208,29 @@ function switchTab(next: typeof tab.value) {
       </nav>
 
       <template v-if="tab === 'panels'">
-        <DashboardSection :title="key('panels')" :description="key('summary', { total: data.panels.length, enabled: data.panels.filter(p => p.enabled).length, published: data.panels.filter(p => p.messageId && data?.channels.some(c => c.id === p.channelId)).length })">
+        <DashboardSection :title="key('panels')" :description="key('summary', { total: data.panels.length, enabled: data.panels.filter(p => p.enabled && !isDeleting(data?.panelStates[p.id])).length, published: data.panels.filter(p => data?.panelStates[p.id]?.status === 'published').length })">
           <p>{{ key('activity_summary', { days: data.days, ...data.totals }) }}</p>
           <div class="role-tools">
-            <button v-for="item in data.panels" :key="item.id" type="button" class="nr-button" :class="{ 'is-primary': item.id === panel?.id && !isNew }" :disabled="busy" @click="selectPanel(item)">{{ item.name }} · {{ key(!item.enabled ? 'disabled' : item.messageId && data.channels.some(channel => channel.id === item.channelId) ? 'published' : 'draft') }}</button>
+            <button v-for="item in data.panels" :key="item.id" type="button" class="nr-button" :class="{ 'is-primary': item.id === panel?.id && !isNew }" :disabled="busy" @click="selectPanel(item)">{{ item.name }} · {{ key(data.panelStates[item.id]?.status || 'draft') }}</button>
             <button type="button" class="nr-button" :disabled="busy" @click="newPanel">{{ key('new_panel') }}</button>
           </div>
         </DashboardSection>
+        <DashboardSection v-if="deleting && selected" :title="selected.name">
+          <p v-if="panelState?.status === 'deleting'" role="status">{{ key('deleting') }}</p>
+          <template v-else>
+            <p role="alert" class="role-error">{{ key(panelState?.reason || 'delete_unavailable') }}</p>
+            <button type="button" class="nr-button" :disabled="busy" @click="deletePanel(selected)">{{ key('retry_delete') }}</button>
+          </template>
+        </DashboardSection>
+        <template v-else-if="panelState && selected">
+          <p v-if="panelState.cleanupPending" role="status">{{ key('cleanup_pending') }}</p>
+          <div v-else-if="panelState.reason" class="role-tools">
+            <p role="alert" class="role-error">{{ key(panelState.reason) }}</p>
+            <button type="button" class="nr-button" :disabled="busy" @click="mutate('retry-cleanup', { id: selected.id }, selected.id)">{{ key('retry_cleanup') }}</button>
+          </div>
+        </template>
         <a v-if="panelUrl && !isNew" class="nr-button" :href="panelUrl" target="_blank" rel="noopener noreferrer">{{ key('open_message') }}</a>
-        <SelfRolePanelEditor v-if="panel" :key="isNew ? 'new' : panel.id" v-model="panel" :data="data" :is-new="isNew" :busy="busy"
+        <SelfRolePanelEditor v-if="panel && !deleting" :key="isNew ? 'new' : panel.id" v-model="panel" :data="data" :is-new="isNew" :busy="busy"
           @save="savePanel" @publish="publish" @toggle="mutate(panel.enabled ? 'disable' : 'enable', { id: panel.id }, panel.id)"
           @clone="cloneId = ''; cloneName = ''; dialog = 'clone'" @remove="dialog = 'delete'" />
       </template>
@@ -187,7 +253,7 @@ function switchTab(next: typeof tab.value) {
     </template>
 
     <DashboardModal :open="dialog === 'delete' && !!panel" :title="key('delete')" :description="key('delete_confirm')" @close="dialog = null">
-      <template #footer><button type="button" class="nr-button" @click="dialog = null">{{ key('cancel') }}</button><button v-if="panel" type="button" class="nr-button is-danger" :disabled="busy" @click="mutate('delete', { id: panel.id })">{{ key('delete') }}</button></template>
+      <template #footer><button type="button" class="nr-button" @click="dialog = null">{{ key('cancel') }}</button><button v-if="selected" type="button" class="nr-button is-danger" :disabled="busy" @click="deletePanel(selected)">{{ key('delete') }}</button></template>
     </DashboardModal>
     <DashboardModal :open="dialog === 'clone' && !!panel" :title="key('clone')" @close="dialog = null">
       <form v-if="panel" class="nr-form-grid" @submit.prevent="mutate('clone', { id: panel.id, newId: cloneId, name: cloneName }, cloneId)">

@@ -4,12 +4,16 @@ import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
 import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine;
 import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine.Change;
 import com.norule.musicbot.service.selfrole.SelfRoleRepository;
+import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelLifecycle;
+import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelMessage;
 import com.norule.musicbot.service.selfrole.SelfRoleService;
 import com.norule.musicbot.service.selfrole.SelfRoleService.Snapshot;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
 import org.slf4j.Logger;
@@ -21,6 +25,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +39,7 @@ import net.dv8tion.jda.api.entities.UserSnowflake;
 
 import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.MAX_PANELS;
 import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.require;
+import static com.norule.musicbot.service.selfrole.SelfRoleService.matchesBinding;
 
 public final class SelfRoleOps implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(SelfRoleOps.class);
@@ -41,8 +47,12 @@ public final class SelfRoleOps implements AutoCloseable {
     private final SelfRolePermissionValidator permissions = new SelfRolePermissionValidator();
     private final SelfRolePanelService messages = new SelfRolePanelService();
     private final SelfRoleService service;
+    private final SelfRolePanelCleanup panelCleanup;
     private final ReentrantLock[] guildLocks = new ReentrantLock[128];
     private final AtomicBoolean maintenanceQueued = new AtomicBoolean();
+    private final AtomicBoolean panelCleanupQueued = new AtomicBoolean();
+    private final AtomicBoolean panelCleanupRequested = new AtomicBoolean();
+    private final Set<String> sendingPanel = ConcurrentHashMap.newKeySet();
     private final java.util.LinkedHashMap<MemberKey, Long> cooldowns = new java.util.LinkedHashMap<>();
 
     private record MemberKey(String guild, String member) {}
@@ -52,6 +62,7 @@ public final class SelfRoleOps implements AutoCloseable {
 
     public SelfRoleOps(SelfRoleRepository repository) {
         this.service = new SelfRoleService(repository);
+        this.panelCleanup = new SelfRolePanelCleanup(service, messages);
         Arrays.setAll(guildLocks, ignored -> new ReentrantLock(true));
     }
 
@@ -82,7 +93,7 @@ public final class SelfRoleOps implements AutoCloseable {
     public Set<String> status(Guild guild, String memberId) {
         return locked(guild, () -> {
             var held = new HashSet<>(rolesOf(member(guild, memberId)));
-            held.retainAll(SelfRoleRuleEngine.managedRoles(service.snapshot(guild.getId()).panels()));
+            held.retainAll(SelfRoleRuleEngine.managedRoles(service.snapshot(guild.getId()).availablePanels()));
             return held;
         });
     }
@@ -111,88 +122,160 @@ public final class SelfRoleOps implements AutoCloseable {
         var panels = service.snapshot(guild.getId()).panels();
         require(panels.stream().noneMatch(panel -> panel.id().equals(draft.id())), "exists");
         require(panels.size() < MAX_PANELS, "panel_limit");
-        validatePanel(actor, draft);
+        validateItems(actor, draft);
+        if (!draft.channelId().isEmpty()) messages.channel(guild, actor, draft.channelId());
         Panel created = draft.binding(1, draft.channelId(), "");
         service.save(guild.getId(), created);
         return created;
     }
 
-    public Panel edit(Member actor, String id, int version, Function<Panel, Panel> edit) {
-        permissions.manager(actor);
-        Guild guild = actor.getGuild();
-        return locked(guild, () -> {
-            Panel old = service.snapshot(guild.getId()).panel(id);
-            require(version == 0 || old.version() == version, "stale");
-            checkHierarchy(guild, actor, old);
-            Panel draft = edit.apply(old);
-            require(id.equals(draft.id()), "invalid");
-            validatePanel(actor, draft);
-            boolean sameChannel = old.channelId().equals(draft.channelId());
-            Panel saved = draft.binding(old.version() + 1, draft.channelId(), sameChannel ? old.messageId() : "");
-            service.save(guild.getId(), saved);
-            if (!sameChannel || !saved.enabled()) messages.retire(guild, old);
-            return saved;
-        });
+    public Panel edit(Member actor, String id, int version, Function<Panel, Panel> edit,
+                      Function<String, String> text) {
+        return update(actor, id, version, edit, false, true, text);
     }
 
     public Panel clone(Member actor, String source, String id, String name) {
         permissions.manager(actor);
         Guild guild = actor.getGuild();
         return locked(guild, () -> {
-            Panel old = service.snapshot(guild.getId()).panel(source);
+            var snapshot = service.snapshot(guild.getId());
+            Panel old = snapshot.panel(source);
+            require(!snapshot.lifecycle(source).deleting(), "deleting");
             return createLocked(actor, old.configured(id, name, old.enabled(), old.items()).binding(1, "", ""));
         });
     }
 
-    public Panel toggle(Member actor, String id, boolean active) {
-        permissions.manager(actor);
-        Guild guild = actor.getGuild();
-        return locked(guild, () -> {
-            Panel old = service.snapshot(guild.getId()).panel(id);
-            checkHierarchy(guild, actor, old);
-            if (old.enabled() == active) return old;
-            Panel saved = old.configured(id, old.name(), active, old.items())
-                    .binding(old.version() + 1, old.channelId(), old.messageId());
-            service.save(guild.getId(), saved);
-            if (!active) messages.retire(guild, old);
-            return saved;
-        });
+    public Panel toggle(Member actor, String id, boolean active, Function<String, String> text) {
+        return update(actor, id, 0, old -> old.configured(id, old.name(), active, old.items()), false, active, text);
     }
 
-    public void delete(Member actor, String id) {
+    public boolean delete(Member actor, String id, int version) {
+        permissions.manager(actor);
+        Guild guild = actor.getGuild();
+        boolean complete = locked(guild, () -> {
+            var snapshot = service.snapshot(guild.getId());
+            Panel old = snapshot.findPanel(id);
+            if (old == null) return true;
+            require(version == 0 || old.version() == version, "stale");
+            checkHierarchy(guild, actor, old);
+            return panelCleanup.request(guild.getId(), old, snapshot.lifecycle(id), actor.getId());
+        });
+        if (!complete) maintainPanelCleanup(guild.getJDA());
+        return complete;
+    }
+
+    public void retryCleanup(Member actor, String id) {
         permissions.manager(actor);
         Guild guild = actor.getGuild();
         locked(guild, () -> {
-            Panel old = service.snapshot(guild.getId()).panel(id);
-            checkHierarchy(guild, actor, old);
-            service.delete(guild.getId(), id);
-            messages.retire(guild, old);
+            var snapshot = service.snapshot(guild.getId());
+            checkHierarchy(guild, actor, snapshot.panel(id));
+            panelCleanup.retry(guild.getId(), id, snapshot.lifecycle(id), actor.getId());
             return null;
         });
+        maintainPanelCleanup(guild.getJDA());
     }
 
     public Panel publish(Member actor, String id, String channelId, Function<String, String> text) {
+        return update(actor, id, 0, old -> old.binding(old.version(),
+                channelId.isBlank() ? old.channelId() : channelId, ""), true, true, text);
+    }
+
+    public Panel publish(Member actor, Panel draft, Function<String, String> text) {
+        return update(actor, draft.id(), draft.version(), old -> draft, true, true, text);
+    }
+
+    private Panel update(Member actor, String id, int version, Function<Panel, Panel> edit, boolean publish,
+                         boolean validateRoles, Function<String, String> text) {
         permissions.manager(actor);
         Guild guild = actor.getGuild();
         return locked(guild, () -> {
-            Panel old = service.snapshot(guild.getId()).panel(id);
+            var snapshot = service.snapshot(guild.getId());
+            Panel old = snapshot.panel(id);
+            PanelLifecycle state = snapshot.lifecycle(id);
+            require(!state.deleting(), "deleting");
+            require(version == 0 || old.version() == version, "stale");
             checkHierarchy(guild, actor, old);
-            Panel clean = missingRolesDisabled(guild, old);
-            String channel = channelId.isBlank() ? old.channelId() : channelId;
-            boolean sameChannel = old.channelId().equals(channel);
-            Panel staged = clean.binding(old.version() + 1, channel, sameChannel ? old.messageId() : "");
-            validatePanel(actor, staged);
-            var published = messages.publish(guild, actor, staged, text);
-            Panel saved = staged.binding(staged.version(), channel, published.getId());
+            Panel draft = edit.apply(old);
+            require(id.equals(draft.id()), "invalid");
+            if (publish) draft = missingRolesDisabled(guild, draft);
+            if (validateRoles) validateItems(actor, draft);
+            if (publish && draft.enabled()) {
+                require(!draft.roleIds().isEmpty(), "empty");
+                require(draft.roleIds().size() >= draft.min(), "panel_limit");
+            }
+            return synchronize(guild, actor, old, draft, state, publish, text);
+        });
+    }
+
+    private Panel synchronize(Guild guild, Member actor, Panel old, Panel draft, PanelLifecycle state,
+                              boolean publish, Function<String, String> text) {
+        String guildId = guild.getId();
+        String channel = draft.channelId();
+        boolean bound = !old.messageId().isEmpty();
+        boolean moved = !old.channelId().equals(channel);
+        if (bound && moved) require(!channel.isEmpty(), "channel");
+        if (moved && !channel.isEmpty()) messages.channel(guild, actor, channel);
+        if (!moved && bound && guild.getGuildChannelById(channel) instanceof GuildMessageChannel current) {
+            require(current.canTalk(actor), "channel");
+        }
+        Panel staged = draft.binding(old.version() + 1, channel, bound && !moved ? old.messageId() : "");
+        if (bound && !moved) {
+            if (messages.edit(guild, staged, text)) {
+                service.save(guildId, staged);
+                return staged;
+            }
+            staged = staged.binding(staged.version(), channel, "");
+            state = new PanelLifecycle(true, "", state.cleanup());
+            service.save(guildId, old.binding(old.version() + 1, old.channelId(), ""), state);
+            SelfRolePanelCleanup.log("BINDING_INVALIDATED", guildId, old.id(),
+                    SelfRolePanelCleanup.binding(old, actor.getId()), "message_missing");
+        }
+        if (!publish && !(bound && moved)) {
+            service.save(guildId, staged, state);
+            return staged;
+        }
+        return sendPanel(guild, actor, old, staged, state, bound && moved, text);
+    }
+
+    private Panel sendPanel(Guild guild, Member actor, Panel old, Panel staged, PanelLifecycle state,
+                            boolean retire, Function<String, String> text) {
+        String guildId = guild.getId();
+        sendingPanel.add(guildId);
+        try {
+            var published = messages.send(guild, actor, staged, text);
+            Panel saved = staged.binding(staged.version(), staged.channelId(), published.getId());
+            var previous = SelfRolePanelCleanup.binding(old, actor.getId());
+            var retired = retire ? Stream.concat(state.cleanup().stream(), Stream.of(previous)).toList() : state.cleanup();
             try {
-                service.save(guild.getId(), saved);
+                service.save(guildId, saved, new PanelLifecycle(false, "", retired));
             } catch (RuntimeException failure) {
-                if (!published.getId().equals(old.messageId())) messages.retire(guild, saved);
+                recoverUncommittedMessage(guild, published, saved, state, actor.getId());
                 throw failure;
             }
-            if (!sameChannel) messages.retire(guild, old);
+            if (retire) {
+                SelfRolePanelCleanup.log("BINDING_INVALIDATED", guildId, old.id(), previous, "channel_changed");
+                maintainPanelCleanup(guild.getJDA());
+            }
             return saved;
-        });
+        } finally {
+            sendingPanel.remove(guildId);
+        }
+    }
+
+    private void recoverUncommittedMessage(Guild guild, Message published, Panel saved, PanelLifecycle state, String actor) {
+        var job = SelfRolePanelCleanup.binding(saved, actor);
+        try {
+            var jobs = Stream.concat(state.cleanup().stream(), Stream.of(job)).toList();
+            service.saveLifecycle(guild.getId(), saved.id(), new PanelLifecycle(state.messageLost(), "", jobs));
+            maintainPanelCleanup(guild.getJDA());
+        } catch (RuntimeException storageFailure) {
+            try {
+                messages.deleteOwned(published);
+            } catch (RuntimeException discordFailure) {
+                SelfRolePanelCleanup.log("DELETE_FAILED", guild.getId(), saved.id(), job, "publish_commit_failed");
+            }
+        }
     }
 
     private static Panel missingRolesDisabled(Guild guild, Panel panel) {
@@ -250,9 +333,10 @@ public final class SelfRoleOps implements AutoCloseable {
                         String id, int version, boolean button, Set<String> selected) {
         return locked(guild, () -> {
             Snapshot snapshot = service.snapshot(guild.getId());
-            Panel panel = snapshot.panel(id);
-            require(panel.enabled() && panel.version() == version && channelId.equals(panel.channelId())
-                    && messageId.equals(panel.messageId()) && button == (panel.layout() == Layout.BUTTONS), "stale");
+            Panel panel = snapshot.findPanel(id);
+            require(panel != null && !snapshot.lifecycle(id).deleting() && panel.enabled() && panel.version() == version
+                    && channelId.equals(panel.channelId()) && messageId.equals(panel.messageId())
+                    && button == (panel.layout() == Layout.BUTTONS), "panel_expired");
             require(panel.roleIds().containsAll(selected), "stale");
             require(!service.repository().hasPending(guild.getId(), memberId), "pending");
             rateLimit(guild.getId(), memberId, snapshot.settings().cooldownSeconds());
@@ -341,24 +425,69 @@ public final class SelfRoleOps implements AutoCloseable {
     }
 
     public void bindingDeleted(Guild guild, String channel, Set<String> messageIds) {
-        if (!service.mayHaveBinding(guild.getId(), channel, messageIds)) return;
+        String guildId = guild.getId();
+        if (!sendingPanel.contains(guildId) && !service.mayHaveBinding(guildId, channel, messageIds)) return;
         maintenanceEvent(guild, () -> {
-            for (Panel panel : service.snapshot(guild.getId()).panels()) {
-                if (channel.equals(panel.channelId()) && !panel.messageId().isEmpty()
-                        && (messageIds.isEmpty() || messageIds.contains(panel.messageId()))) {
-                    service.save(guild.getId(), panel.binding(panel.version() + 1, channel, ""));
+            var snapshot = service.snapshot(guildId);
+            String reason = messageIds.isEmpty() ? "channel_deleted" : "message_deleted";
+            for (Panel panel : snapshot.panels()) {
+                PanelLifecycle state = snapshot.lifecycle(panel.id());
+                for (var job : state.cleanup()) {
+                    if (matchesBinding(channel, messageIds, job.channelId(), job.messageId())) {
+                        panelCleanup.record(guildId, panel.id(), service.snapshot(guildId).lifecycle(panel.id()), job,
+                                new SelfRolePanelCleanup.Result(reason, true, false));
+                    }
+                }
+                if (!state.deleting() && matchesBinding(channel, messageIds, panel.channelId(), panel.messageId())) {
+                    var current = service.snapshot(guildId).lifecycle(panel.id());
+                    service.save(guildId, panel.binding(panel.version() + 1, channel, ""),
+                            new PanelLifecycle(true, "", current.cleanup()));
+                    SelfRolePanelCleanup.log("BINDING_INVALIDATED", guildId, panel.id(),
+                            SelfRolePanelCleanup.binding(panel, ""), reason);
                 }
             }
         });
     }
 
-    public void roleDeleted(Guild guild, String role) {
+    public void cleanupExpiredMessage(Guild guild, Message message, String id, String actor) {
         maintenanceEvent(guild, () -> {
-            for (Panel panel : service.snapshot(guild.getId()).panels()) {
+            var snapshot = service.snapshot(guild.getId());
+            String channelId = message.getChannelId();
+            var ids = Set.of(message.getId());
+            boolean known = snapshot.panels().stream()
+                    .anyMatch(panel -> matchesBinding(channelId, ids, panel.channelId(), panel.messageId()))
+                    || snapshot.lifecycles().values().stream().flatMap(state -> state.cleanup().stream())
+                    .anyMatch(job -> matchesBinding(channelId, ids, job.channelId(), job.messageId()));
+            if (known || !SelfRolePanelService.owned(guild, message)) return;
+            var binding = new PanelMessage(channelId, message.getId(), actor, 0, 0, "");
+            try {
+                messages.deleteOwned(message);
+                SelfRolePanelCleanup.log("MESSAGE_DELETED", guild.getId(), id, binding, "expired_interaction");
+            } catch (RuntimeException failure) {
+                if (!(failure instanceof ErrorResponseException discord && SelfRolePanelService.gone(discord))) {
+                    SelfRolePanelCleanup.log("DELETE_FAILED", guild.getId(), id, binding,
+                            SelfRolePanelCleanup.classify(failure).reason());
+                }
+            }
+        });
+        maintainPanelCleanup(guild.getJDA());
+    }
+
+    public void roleDeleted(Guild guild, String role, Function<String, String> text) {
+        maintenanceEvent(guild, () -> {
+            for (Panel panel : service.snapshot(guild.getId()).availablePanels()) {
                 if (!panel.roleIds().contains(role)) continue;
-                Panel repaired = missingRolesDisabled(guild, panel);
-                service.save(guild.getId(), repaired.binding(panel.version() + 1, panel.channelId(), panel.messageId()));
-                messages.retire(guild, panel);
+                Panel repaired = missingRolesDisabled(guild, panel)
+                        .binding(panel.version() + 1, panel.channelId(), panel.messageId());
+                if (panel.messageId().isEmpty() || messages.edit(guild, repaired, text)) {
+                    service.save(guild.getId(), repaired);
+                } else {
+                    var state = service.snapshot(guild.getId()).lifecycle(panel.id());
+                    service.save(guild.getId(), repaired.binding(repaired.version(), repaired.channelId(), ""),
+                            new PanelLifecycle(true, "", state.cleanup()));
+                    SelfRolePanelCleanup.log("BINDING_INVALIDATED", guild.getId(), panel.id(),
+                            SelfRolePanelCleanup.binding(panel, ""), "message_missing");
+                }
             }
         });
     }
@@ -367,7 +496,7 @@ public final class SelfRoleOps implements AutoCloseable {
         try {
             submit(() -> {
                 try {
-                    locked(guild, () -> {
+                    locked(guild.getId(), 30, () -> {
                         work.run();
                         return null;
                     });
@@ -407,6 +536,7 @@ public final class SelfRoleOps implements AutoCloseable {
     }
 
     public void maintain(JDA jda) {
+        maintainPanelCleanup(jda);
         if (jda == null || jda.getStatus() != JDA.Status.CONNECTED || !maintenanceQueued.compareAndSet(false, true)) return;
         try {
             submit(() -> {
@@ -444,6 +574,63 @@ public final class SelfRoleOps implements AutoCloseable {
         }
     }
 
+    private void maintainPanelCleanup(JDA jda) {
+        if (jda == null || jda.getStatus() != JDA.Status.CONNECTED || workers.isShutdown()) return;
+        panelCleanupRequested.set(true);
+        if (!panelCleanupQueued.compareAndSet(false, true)) return;
+        try {
+            submit(() -> {
+                try {
+                    panelCleanupRequested.set(false);
+                    long now = System.currentTimeMillis();
+                    for (var work : service.repository().duePanelCleanup(now, 8)) {
+                        if (Thread.currentThread().isInterrupted()) break;
+                        try {
+                            cleanPanelMessages(jda, work, now);
+                        } catch (RuntimeException failure) {
+                            LOGGER.warn("Self-role panel cleanup deferred guildId={} panelId={} reason={}",
+                                    work.guildId(), work.panelId(), failure.getClass().getSimpleName());
+                        }
+                    }
+                } catch (RuntimeException failure) {
+                    LOGGER.warn("Self-role panel maintenance failed reason={}", failure.getClass().getSimpleName());
+                } finally {
+                    panelCleanupQueued.set(false);
+                    if (panelCleanupRequested.get()) maintainPanelCleanup(jda);
+                }
+            });
+        } catch (Rejected failure) {
+            panelCleanupQueued.set(false);
+        }
+    }
+
+    private void cleanPanelMessages(JDA jda, SelfRoleRepository.PanelWork work, long now) {
+        String guildId = work.guildId();
+        String id = work.panelId();
+        Guild guild = jda.getGuildById(guildId);
+        List<PanelMessage> jobs = locked(guildId, 5, () -> {
+            var state = service.snapshot(guildId).lifecycle(id);
+            if (guild != null) {
+                return state.cleanup().stream().filter(job -> job.nextAttempt() <= now).limit(8).toList();
+            }
+            var waiting = state.cleanup().stream().map(job -> job.nextAttempt() > now ? job :
+                    new PanelMessage(job.channelId(), job.messageId(), job.actorId(), job.attempts(),
+                            now + TimeUnit.MINUTES.toMillis(2), job.reason())).toList();
+            if (!waiting.equals(state.cleanup())) {
+                service.saveLifecycle(guildId, id, new PanelLifecycle(state.messageLost(), state.deleteActor(), waiting));
+            }
+            return List.of();
+        });
+        for (PanelMessage job : jobs) {
+            if (Thread.currentThread().isInterrupted() || jda.getStatus() != JDA.Status.CONNECTED) return;
+            var result = panelCleanup.remove(guild, job);
+            locked(guildId, 5, () -> {
+                panelCleanup.record(guildId, id, service.snapshot(guildId).lifecycle(id), job, result);
+                return null;
+            });
+        }
+    }
+
     private static Set<String> actualRoles(Guild guild, String id) {
         try {
             return rolesOf(member(guild, id));
@@ -453,14 +640,13 @@ public final class SelfRoleOps implements AutoCloseable {
         }
     }
 
-    private void validatePanel(Member actor, Panel panel) {
+    private void validateItems(Member actor, Panel panel) {
         Guild guild = actor.getGuild();
         for (Item item : panel.items()) {
             SelfRolePanelService.validateEmoji(item);
             if (item.enabled()) permissions.target(guild, actor, item.roleId());
             checkHierarchy(guild, actor, item.roleId());
         }
-        if (!panel.channelId().isEmpty()) messages.channel(guild, actor, panel.channelId());
     }
 
     private static void checkHierarchy(Guild guild, Member actor, Panel panel) {
@@ -481,9 +667,13 @@ public final class SelfRoleOps implements AutoCloseable {
     }
 
     private <T> T locked(Guild guild, Supplier<T> action) {
-        ReentrantLock lock = guildLocks[(guild.getId().hashCode() & Integer.MAX_VALUE) % guildLocks.length];
+        return locked(guild.getId(), 5, action);
+    }
+
+    private <T> T locked(String guild, int seconds, Supplier<T> action) {
+        ReentrantLock lock = guildLocks[(guild.hashCode() & Integer.MAX_VALUE) % guildLocks.length];
         try {
-            require(lock.tryLock(5, TimeUnit.SECONDS), "busy");
+            require(lock.tryLock(seconds, TimeUnit.SECONDS), "busy");
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new Rejected("busy");

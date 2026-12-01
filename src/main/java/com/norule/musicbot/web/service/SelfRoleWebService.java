@@ -8,6 +8,7 @@ import com.norule.musicbot.domain.selfrole.SelfRoleConfig;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Panel;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Rejected;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Settings;
+import com.norule.musicbot.service.selfrole.SelfRoleService.Snapshot;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.sun.net.httpserver.HttpExchange;
 import net.dv8tion.jda.api.entities.Guild;
@@ -19,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -49,12 +51,13 @@ public final class SelfRoleWebService {
                 error(exchange, 405, lang, "invalid");
                 return;
             }
-            owner.sendJson(exchange, 200, DataObject.fromJson(JSON.writeValueAsString(Map.of("data", result))));
+            int status = result instanceof DeleteResult deletion && !deletion.complete() ? 202 : 200;
+            owner.sendJson(exchange, status, DataObject.fromJson(JSON.writeValueAsString(Map.of("data", result))));
         } catch (Rejected failure) {
             int status = switch (failure.code()) {
                 case "permission", "protected_role" -> 403;
                 case "not_found" -> 404;
-                case "stale", "exists" -> 409;
+                case "stale", "exists", "deleting" -> 409;
                 case "busy", "unavailable" -> 503;
                 default -> 400;
             };
@@ -87,7 +90,12 @@ public final class SelfRoleWebService {
                 int days = Math.min(30, snapshot.settings().retentionDays());
                 var totals = ops.totals(actor, System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days));
                 yield Map.of("panels", snapshot.panels(), "settings", snapshot.settings(), "channels", channels,
-                        "roles", roles, "assignable", assignable, "totals", totals, "days", days);
+                        "roles", roles, "assignable", assignable, "totals", totals, "days", days,
+                        "panelStates", panelStates(snapshot));
+            }
+            case "panel-state" -> {
+                var snapshot = ops.view(guild);
+                yield Map.of("panels", snapshot.panels(), "panelStates", panelStates(snapshot));
             }
             case "logs" -> {
                 var query = owner.parseUrlEncoded(exchange.getRequestURI().getRawQuery());
@@ -101,6 +109,18 @@ public final class SelfRoleWebService {
         };
     }
 
+    private static Map<String, PanelState> panelStates(Snapshot snapshot) {
+        var states = new LinkedHashMap<String, PanelState>();
+        for (Panel panel : snapshot.panels()) {
+            var lifecycle = snapshot.lifecycle(panel.id());
+            String reason = lifecycle.cleanup().stream().filter(job -> job.nextAttempt() == Long.MAX_VALUE)
+                    .map(job -> job.reason()).findFirst().orElse("");
+            states.put(panel.id(), new PanelState(snapshot.panelStatus(panel), reason,
+                    lifecycle.nextAttempt() != Long.MAX_VALUE));
+        }
+        return states;
+    }
+
     private Object write(SelfRoleOps ops, HttpExchange exchange, Guild guild, Member actor, String action) throws IOException {
         String json = owner.readBody(exchange);
         return switch (action) {
@@ -108,30 +128,33 @@ public final class SelfRoleWebService {
                 Panel draft = JSON.readValue(json, Panel.class);
                 SelfRoleConfig.require(draft != null, "invalid");
                 yield "create".equals(action) ? ops.create(actor, draft)
-                        : ops.edit(actor, draft.id(), draft.version(), old -> draft);
+                        : ops.edit(actor, draft.id(), draft.version(), old -> draft, key -> panelText(guild, key));
             }
             case "settings" -> {
                 Settings settings = JSON.readValue(json, Settings.class);
                 SelfRoleConfig.require(settings != null, "invalid");
                 yield ops.configure(actor, old -> settings);
             }
-            case "publish", "delete", "clone", "enable", "disable" -> {
+            case "publish", "delete", "clone", "enable", "disable", "retry-cleanup" -> {
                 var request = JSON.readValue(json, PanelAction.class);
                 SelfRoleConfig.require(request != null, "invalid");
                 String id = SelfRoleConfig.panelId(request.id());
                 yield switch (action) {
-                    case "publish" -> ops.publish(actor, id, request.channel() == null ? "" : request.channel(),
-                            key -> panelText(guild, key));
-                    case "clone" -> ops.clone(actor, id, request.newId(), request.name());
-                    case "enable", "disable" -> {
-                        Panel panel = ops.toggle(actor, id, "enable".equals(action));
-                        yield panel.enabled() && !panel.messageId().isEmpty()
-                                ? ops.publish(actor, id, "", key -> panelText(guild, key)) : panel;
+                    case "publish" -> {
+                        if (request.draft() == null) {
+                            yield ops.publish(actor, id, request.channel() == null ? "" : request.channel(),
+                                    key -> panelText(guild, key));
+                        }
+                        SelfRoleConfig.require(id.equals(request.draft().id()), "invalid");
+                        yield ops.publish(actor, request.draft(), key -> panelText(guild, key));
                     }
-                    default -> {
-                        ops.delete(actor, id);
+                    case "clone" -> ops.clone(actor, id, request.newId(), request.name());
+                    case "enable", "disable" -> ops.toggle(actor, id, "enable".equals(action), key -> panelText(guild, key));
+                    case "retry-cleanup" -> {
+                        ops.retryCleanup(actor, id);
                         yield true;
                     }
+                    default -> new DeleteResult(ops.delete(actor, id, request.version()));
                 };
             }
             default -> throw new Rejected("not_found");
@@ -151,5 +174,7 @@ public final class SelfRoleWebService {
                 .put("errorCode", "SELF_ROLE_" + code.toUpperCase(java.util.Locale.ROOT)));
     }
 
-    private record PanelAction(String id, String channel, String newId, String name) {}
+    private record PanelAction(String id, String channel, String newId, String name, int version, Panel draft) {}
+    private record PanelState(String status, String reason, boolean cleanupPending) {}
+    private record DeleteResult(boolean complete) {}
 }

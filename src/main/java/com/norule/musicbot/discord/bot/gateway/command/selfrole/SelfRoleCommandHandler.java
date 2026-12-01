@@ -67,7 +67,7 @@ public final class SelfRoleCommandHandler {
         String sub = event.getSubcommandName();
         require(sub != null, "invalid");
         if (group == null && ROLE_LIST.equals(sub)) {
-            var roles = ops.view(event.getGuild()).panels().stream().filter(Panel::enabled)
+            var roles = ops.view(event.getGuild()).availablePanels().stream().filter(Panel::enabled)
                     .filter(panel -> !panel.messageId().isEmpty() && event.getGuild().getGuildChannelById(panel.channelId()) != null)
                     .filter(panel -> event.getGuild().getGuildChannelById(panel.channelId())
                             instanceof net.dv8tion.jda.api.entities.channel.attribute.IPermissionContainer channel
@@ -87,8 +87,8 @@ public final class SelfRoleCommandHandler {
         if (ROLE_RULE.equals(group) && ROLE_CONFIGURE.equals(sub)) return settings(ops, event, lang);
         if (ROLE_ITEM.equals(group)) {
             String panel = value(event, PANEL, "");
-            ops.edit(event.getMember(), panel, 0, old -> editItem(event, old, sub));
-            return text(lang, "saved_refresh");
+            ops.edit(event.getMember(), panel, 0, old -> editItem(event, old, sub), key -> text(guildLang.get(), key));
+            return text(lang, "saved");
         }
         require(ROLE_PANEL.equals(group), "invalid");
         return panel(ops, event, sub, lang, guildLang);
@@ -104,27 +104,22 @@ public final class SelfRoleCommandHandler {
                 yield text(lang, "saved");
             }
             case ROLE_EDIT -> {
-                ops.edit(member, panel, 0, old -> editPanel(event, old));
-                yield text(lang, "saved_refresh");
+                ops.edit(member, panel, 0, old -> editPanel(event, old), key -> text(guildLang.get(), key));
+                yield text(lang, "saved");
             }
-            case ROLE_DELETE -> {
-                ops.delete(member, panel);
-                yield text(lang, "deleted");
+            case ROLE_DELETE -> text(lang, ops.delete(member, panel, 0) ? "deleted" : "deleting");
+            case ROLE_LIST -> {
+                var snapshot = ops.view(event.getGuild());
+                yield list(lang, snapshot.panels().stream().map(item ->
+                        "`" + item.id() + "` " + item.name() + " · " + text(lang, snapshot.panelStatus(item))).toList());
             }
-            case ROLE_LIST -> list(lang, ops.view(event.getGuild()).panels().stream().map(item ->
-                    "`" + item.id() + "` " + item.name() + " · "
-                            + text(lang, !item.enabled() ? "disabled" : item.messageId().isEmpty()
-                            || event.getGuild().getGuildChannelById(item.channelId()) == null ? "draft" : "published")).toList());
             case ROLE_PUBLISH, ROLE_REFRESH -> {
                 var saved = ops.publish(member, panel, id(event, CHANNEL), key -> text(guildLang.get(), key));
                 yield text(lang, "published") + " https://discord.com/channels/"
                         + event.getGuild().getId() + "/" + saved.channelId() + "/" + saved.messageId();
             }
             case ROLE_ENABLE, ROLE_DISABLE -> {
-                var saved = ops.toggle(member, panel, ROLE_ENABLE.equals(sub));
-                if (!saved.messageId().isEmpty() && saved.enabled()) {
-                    ops.publish(member, panel, "", key -> text(guildLang.get(), key));
-                }
+                var saved = ops.toggle(member, panel, ROLE_ENABLE.equals(sub), key -> text(guildLang.get(), key));
                 yield text(lang, saved.enabled() ? "saved" : "disabled");
             }
             case ROLE_CLONE -> {

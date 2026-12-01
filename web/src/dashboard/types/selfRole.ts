@@ -1,6 +1,13 @@
 export type RoleMode = 'TOGGLE' | 'SINGLE' | 'MULTIPLE' | 'ADD_ONLY' | 'REMOVE_ONLY'
 export type RoleLayout = 'BUTTONS' | 'SELECT'
 export type RoleStyle = 'SECONDARY' | 'PRIMARY' | 'SUCCESS' | 'DANGER'
+export type RolePanelStatus = 'draft' | 'published' | 'disabled' | 'message_lost' | 'deleting' | 'delete_failed'
+
+export interface RolePanelState {
+  status: RolePanelStatus
+  reason: string
+  cleanupPending: boolean
+}
 
 export interface RoleItem {
   roleId: string
@@ -52,6 +59,7 @@ export interface RoleAudit {
 
 export interface RoleDashboard {
   panels: RolePanel[]
+  panelStates: Record<string, RolePanelState>
   settings: RoleSettings
   channels: { id: string; name: string }[]
   roles: { id: string; name: string }[]

@@ -62,8 +62,17 @@ final class SelfRoleInteractionHandler {
             } catch (NumberFormatException failure) {
                 throw new Rejected("stale");
             }
-            return text.apply(lang, operations().apply(event.getGuild(), event.getUser().getId(),
-                    event.getId(), event.getChannelId(), event.getMessageId(), panelId(binding[0]), version, button, selected));
+            String id = panelId(binding[0]);
+            var current = operations();
+            try {
+                return text.apply(lang, current.apply(event.getGuild(), event.getUser().getId(),
+                        event.getId(), event.getChannelId(), event.getMessageId(), id, version, button, selected));
+            } catch (Rejected failure) {
+                if ("panel_expired".equals(failure.code())) {
+                    current.cleanupExpiredMessage(event.getGuild(), message, id, event.getUser().getId());
+                }
+                throw failure;
+            }
         });
     }
 
