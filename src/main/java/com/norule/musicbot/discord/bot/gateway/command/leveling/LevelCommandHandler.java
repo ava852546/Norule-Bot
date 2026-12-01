@@ -4,6 +4,7 @@ import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import com.norule.musicbot.discord.bot.gateway.command.CommandOptions;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
+import com.norule.musicbot.domain.leveling.LevelOptions.RankStyle;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelRepository.Ranking;
 import com.norule.musicbot.i18n.I18nService;
@@ -18,6 +19,7 @@ import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.utils.FileUpload;
@@ -25,23 +27,19 @@ import net.dv8tion.jda.api.utils.ImageFormat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -308,59 +306,53 @@ public final class LevelCommandHandler implements AutoCloseable {
 
     private void rank(LevelingService service, Member member, String lang, InteractionHook hook) {
         if (member == null || member.getUser().isBot()) throw new IllegalArgumentException("Invalid member");
-        long guildId = member.getGuild().getIdLong();
-        var settings = service.settings(guildId).settings();
-        var formula = settings.formula();
-        var result = service.rank(guildId, member.getIdLong());
-        var profile = result.profile();
-        int level = Math.min(formula.maximumLevel(), profile.level());
-        long threshold = formula.threshold(level);
-        long progress = Math.max(0, profile.totalXp() - threshold);
-        long next = level == formula.maximumLevel() ? 0 : formula.threshold(level + 1) - threshold;
-        double fraction = next == 0 ? 1.0 : Math.min(1.0, (double) progress / next);
-        String progressText = next == 0 ? text(lang, "max_level", "Maximum level")
-                : t(lang, "progress", "Next level · {current} / {next} XP", Map.of("current", progress, "next", next));
-        String breakdown = t(lang, "breakdown", "Text {text} XP  ·  Voice {voice} XP", Map.of("text", profile.textXp(), "voice", profile.voiceXp()));
-        String rank = result.rank() == 0 ? "—" : "#" + result.rank();
-        var metrics = List.of(new RankCardRenderer.Metric(text(lang, "level", "Level"), Integer.toString(profile.level())),
-                new RankCardRenderer.Metric(text(lang, "rank", "Rank"), rank),
-                new RankCardRenderer.Metric(text(lang, "total_xp", "Total XP"), Long.toString(profile.totalXp())));
-        var embed = new EmbedBuilder().setColor(0x2B9D8F).setTitle(member.getEffectiveName())
-                .setDescription(progressText + "\n" + breakdown);
-        metrics.forEach(metric -> embed.addField(metric.label(), metric.value(), true));
+        var snapshot = service.rankSnapshot(member.getGuild().getIdLong(), member.getIdLong());
+        var view = rankView(snapshot, member.getEffectiveName(), member.getUser().getName(),
+                member.getEffectiveAvatar(ImageFormat.PNG).getUrl(128), lang);
         try {
-            images.execute(() -> {
-                try {
-                    byte[] png = cards.render(member.getEffectiveName(), member.getUser().getName(), avatar(member), metrics,
-                            progressText, fraction, breakdown, settings.options().rankStyle());
-                    hook.editOriginalEmbeds(embed.setImage("attachment://rank.png").build())
-                            .setFiles(FileUpload.fromData(png, "rank.png"))
-                            .queue(ignored -> {}, failed -> hook.editOriginalEmbeds(embed.setImage(null).build()).queue());
-                } catch (IOException | RuntimeException failure) {
-                    hook.editOriginalEmbeds(embed.build()).queue();
-                }
-            });
+            images.execute(() -> sendRankCard(hook, view, snapshot.style()));
         } catch (RejectedExecutionException busy) {
-            hook.editOriginalEmbeds(embed.build()).queue();
+            LOGGER.debug("Rank card renderer is busy or closed; sending embed");
+            hook.editOriginal(view.fallbackReply()).queue();
         }
     }
 
-    private static BufferedImage avatar(Member member) {
-        var download = member.getEffectiveAvatar(ImageFormat.PNG).download(128);
-        try (InputStream image = download.get(2, TimeUnit.SECONDS)) {
-            return ImageIO.read(image);
-        } catch (TimeoutException | InterruptedException stopped) {
-            download.thenAccept(input -> {
-                try {
-                    input.close();
-                } catch (IOException ignored) {
-                    // The timed-out request has no consumer.
-                }
+    RankCardView rankView(LevelRepository.RankSnapshot snapshot, String displayName, String username, String avatarUrl, String lang) {
+        var profile = snapshot.member().profile();
+        var progress = snapshot.progress();
+        String progressText = progress.maxLevel() ? text(lang, "max_level", "MAX LEVEL")
+                : t(lang, "progress", "Next level · {current} / {next} XP", Map.of("current", progress.earned(), "next", progress.required()));
+        String remaining = progress.maxLevel() ? ""
+                : t(lang, "rank_remaining_xp", "{xp} XP to next level", Map.of("xp", progress.remaining()));
+        String rank = snapshot.member().rank() == 0 ? "—" : "#" + snapshot.member().rank();
+        var metrics = List.of(new RankCardRenderer.Metric(text(lang, "level", "Level"), "Lv. " + profile.level()),
+                new RankCardRenderer.Metric(text(lang, "rank", "Rank"), rank),
+                new RankCardRenderer.Metric(text(lang, "total_xp", "Total XP"), profile.totalXp() + " XP"));
+        var sources = new ArrayList<RankCardRenderer.Metric>(3);
+        sources.add(new RankCardRenderer.Metric(text(lang, "rank_text_xp", "Text XP"), profile.textXp() + " XP"));
+        sources.add(new RankCardRenderer.Metric(text(lang, "rank_voice_xp", "Voice XP"), profile.voiceXp() + " XP"));
+        if (profile.manualXp() != 0) {
+            String adjustment = (profile.manualXp() > 0 ? "+" : "") + profile.manualXp() + " XP";
+            sources.add(new RankCardRenderer.Metric(text(lang, "rank_manual_xp", "Admin adjustment"), adjustment));
+        }
+        var progressView = new RankCardRenderer.Progress(progressText, remaining, progress.percent() + "%", progress.fraction());
+        return new RankCardView(new RankCardRenderer.Card(displayName, "@" + username, metrics, progressView, List.copyOf(sources)), avatarUrl);
+    }
+
+    void sendRankCard(InteractionHook hook, RankCardView view, RankStyle style) {
+        try {
+            var avatar = RankCardImages.download(view.avatarUrl(), 512);
+            var artwork = RankCardImages.download(style.image(), 4096);
+            byte[] png = cards.render(view.card(), avatar, artwork, style);
+            hook.editOriginal(view.imageReply(png)).queue(ignored -> {}, failure -> {
+                String reason = failure instanceof ErrorResponseException discord
+                        ? discord.getErrorResponse().name() : failure.getClass().getSimpleName();
+                LOGGER.warn("Rank card upload failed ({}); sending embed", reason);
+                hook.editOriginal(view.fallbackReply()).queue();
             });
-            if (stopped instanceof InterruptedException) Thread.currentThread().interrupt();
-            return null;
-        } catch (ExecutionException | IOException failed) {
-            return null;
+        } catch (IOException | RuntimeException | LinkageError | InternalError failure) {
+            LOGGER.warn("Rank card generation failed; sending embed", failure);
+            hook.editOriginal(view.fallbackReply()).queue();
         }
     }
 

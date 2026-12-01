@@ -137,6 +137,10 @@ public final class LevelingService implements AutoCloseable {
         return repository.rank(guildId, userId);
     }
 
+    public LevelRepository.RankSnapshot rankSnapshot(long guildId, long userId) {
+        return repository.rankSnapshot(guildId, userId);
+    }
+
     public LevelRepository.Profile adjust(long guildId, long actorId, long userId, LevelRepository.Adjustment operation,
                                           long amount, String key) {
         if (amount < 0 || amount > LevelRepository.MAX_XP || key == null || !key.matches("[a-zA-Z0-9_-]{1,100}")) {

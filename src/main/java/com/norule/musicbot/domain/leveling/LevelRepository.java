@@ -65,6 +65,25 @@ public interface LevelRepository {
 
     record MemberRank(Profile profile, long rank) {}
 
+    record RankSnapshot(MemberRank member, LevelFormula formula, LevelOptions.RankStyle style) {
+        public RankProgress progress() {
+            Profile profile = member.profile();
+            int level = profile.level();
+            if (level == formula.maximumLevel()) {
+                return new RankProgress(0, 0);
+            }
+            long start = formula.threshold(level);
+            return new RankProgress(profile.totalXp() - start, formula.threshold(level + 1) - start);
+        }
+    }
+
+    record RankProgress(long earned, long required) {
+        public boolean maxLevel() { return required == 0; }
+        public long remaining() { return required - earned; }
+        public int percent() { return maxLevel() ? 100 : (int) (100 * earned / required); }
+        public double fraction() { return maxLevel() ? 1.0 : (double) earned / required; }
+    }
+
     record RankedMember(long userId, int level, long xp) {}
 
     record Leaderboard(List<RankedMember> members, long total, int page, int pageSize, long targetRank) {}
@@ -92,6 +111,7 @@ public interface LevelRepository {
     void membership(long guildId, long userId, boolean present, Instant observedAt);
 
     MemberRank rank(long guildId, long userId);
+    RankSnapshot rankSnapshot(long guildId, long userId);
 
     Leaderboard leaderboard(long guildId, Ranking ranking, LocalDate from, LocalDate through, int page, int pageSize);
 

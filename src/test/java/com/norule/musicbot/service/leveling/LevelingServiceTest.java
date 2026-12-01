@@ -61,6 +61,65 @@ class LevelingServiceTest {
     }
 
     @Test
+    void rankSnapshotMatchesAdjustmentAuditAndAllTimeLeaderboard() throws Exception {
+        long user = 17;
+        LocalDate day = LocalDate.of(2026, 12, 1);
+        try (var service = new LevelingService(repository, CLOCK)) {
+            var settings = LevelSettings.DEFAULT.withEnabled(true);
+            long revision = service.saveSettings(GUILD, ADMIN, 0, settings).revision();
+            var award = new Award(GUILD, user, 8, Source.TEXT, "rank-message", NOW, day, 105, 1_000, 0, 0, null, revision);
+            assertEquals(List.of(award), repository.award(List.of(award)));
+            service.adjust(GUILD, ADMIN, user, Adjustment.REMOVE, 6, "rank-adjustment");
+            var snapshot = service.rankSnapshot(GUILD, user);
+            var profile = snapshot.member().profile();
+            assertEquals(105, profile.textXp());
+            assertEquals(0, profile.voiceXp());
+            assertEquals(-6, profile.manualXp());
+            assertEquals(99, profile.totalXp());
+            assertEquals(0, profile.level());
+            assertEquals(99, snapshot.progress().percent());
+            assertEquals(1, snapshot.progress().remaining());
+            assertEquals(0.99, snapshot.progress().fraction());
+            assertEquals(1, snapshot.member().rank());
+            var board = service.leaderboard(GUILD, Ranking.TOTAL, LevelingService.Period.ALL, 1, 10, user);
+            assertEquals(snapshot.member().rank(), board.targetRank());
+            assertEquals(new LevelRepository.RankedMember(user, profile.level(), profile.totalXp()), board.members().getFirst());
+            assertTrue(service.audits(GUILD, Long.MAX_VALUE, 10).stream().anyMatch(audit ->
+                    audit.actorId() == ADMIN && audit.action().equals("xp_remove") && audit.detail().startsWith(user + " 105 ")));
+            try (var connection = database.open();
+                 var query = connection.prepareStatement("""
+                         SELECT source, amount FROM level_xp_transactions WHERE guild_id = ? AND user_id = ? AND event_key = ?
+                         """)) {
+                query.setLong(1, GUILD);
+                query.setLong(2, user);
+                query.setString(3, "manual:rank-adjustment");
+                try (var row = query.executeQuery()) {
+                    assertTrue(row.next());
+                    assertEquals("MANUAL", row.getString("source"));
+                    assertEquals(-6, row.getLong("amount"));
+                }
+            }
+            service.adjust(GUILD, ADMIN, user, Adjustment.ADD, 1, "rank-100");
+            var next = service.rankSnapshot(GUILD, user);
+            assertEquals(100, next.member().profile().totalXp());
+            assertEquals(1, next.member().profile().level());
+            assertEquals(0, next.progress().percent());
+
+            var shorter = new LevelFormula(0, 0, 99, 1);
+            var capped = new LevelSettings(settings.enabled(), settings.zone(), shorter, settings.text(), settings.voice(),
+                    settings.excludedChannels(), settings.excludedRoles(), settings.rewardMode(), settings.notification(),
+                    settings.options());
+            service.saveSettings(GUILD, ADMIN, revision, capped);
+            var max = service.rankSnapshot(GUILD, user);
+            assertEquals(shorter, max.formula());
+            assertTrue(max.progress().maxLevel());
+            assertEquals(100, max.progress().percent());
+            assertEquals(1.0, max.progress().fraction());
+            assertEquals(99, snapshot.progress().percent());
+        }
+    }
+
+    @Test
     void staleDiscordRewardEditorCannotReplaceDashboardChangesOrWriteToAnotherGuild() {
         var reward = new LevelRepository.Reward(4, 8);
         try (var service = new LevelingService(repository, CLOCK)) {

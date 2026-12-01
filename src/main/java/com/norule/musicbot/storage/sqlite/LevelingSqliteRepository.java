@@ -581,24 +581,34 @@ public final class LevelingSqliteRepository implements LevelRepository {
 
     @Override
     public MemberRank rank(long guildId, long userId) {
+        return read(connection -> rank(connection, guildId, userId));
+    }
+
+    @Override
+    public RankSnapshot rankSnapshot(long guildId, long userId) {
         return read(connection -> {
-            try (PreparedStatement query = prepare(connection, """
-                    SELECT profile.*, CASE WHEN profile.present = 1 AND profile.total_xp > 0 AND NOT EXISTS (
-                        SELECT 1 FROM level_excluded_members excluded WHERE excluded.guild_id = profile.guild_id
-                            AND excluded.user_id = profile.user_id) THEN
-                        1 + (SELECT COUNT(*) FROM level_profiles other WHERE other.guild_id = profile.guild_id
-                            AND other.present = 1 AND NOT EXISTS (SELECT 1 FROM level_excluded_members excluded
-                                WHERE excluded.guild_id = other.guild_id AND excluded.user_id = other.user_id)
-                            AND (other.total_xp > profile.total_xp
-                                OR (other.total_xp = profile.total_xp AND other.user_id < profile.user_id))) ELSE 0 END AS rank
-                    FROM level_profiles profile WHERE profile.guild_id = ? AND profile.user_id = ?
-                    """, guildId, userId); ResultSet row = query.executeQuery()) {
-                if (!row.next()) {
-                    return new MemberRank(new Profile(userId, 0, 0, 0, 0, true), 0);
-                }
-                return new MemberRank(profile(row, userId), row.getLong("rank"));
-            }
+            LevelSettings settings = settings(connection, guildId).settings();
+            return new RankSnapshot(rank(connection, guildId, userId), settings.formula(), settings.options().rankStyle());
         });
+    }
+
+    private static MemberRank rank(Connection connection, long guildId, long userId) throws SQLException {
+        try (PreparedStatement query = prepare(connection, """
+                SELECT profile.*, CASE WHEN profile.present = 1 AND profile.total_xp > 0 AND NOT EXISTS (
+                    SELECT 1 FROM level_excluded_members excluded WHERE excluded.guild_id = profile.guild_id
+                        AND excluded.user_id = profile.user_id) THEN
+                    1 + (SELECT COUNT(*) FROM level_profiles other WHERE other.guild_id = profile.guild_id
+                        AND other.present = 1 AND NOT EXISTS (SELECT 1 FROM level_excluded_members excluded
+                            WHERE excluded.guild_id = other.guild_id AND excluded.user_id = other.user_id)
+                        AND (other.total_xp > profile.total_xp
+                            OR (other.total_xp = profile.total_xp AND other.user_id < profile.user_id))) ELSE 0 END AS rank
+                FROM level_profiles profile WHERE profile.guild_id = ? AND profile.user_id = ?
+                """, guildId, userId); ResultSet row = query.executeQuery()) {
+            if (!row.next()) {
+                return new MemberRank(new Profile(userId, 0, 0, 0, 0, true), 0);
+            }
+            return new MemberRank(profile(row, userId), row.getLong("rank"));
+        }
     }
 
     @Override
