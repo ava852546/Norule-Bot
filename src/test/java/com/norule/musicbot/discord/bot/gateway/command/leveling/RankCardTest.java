@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class RankCardTest {
     private static final LevelOptions.RankStyle STYLE = LevelOptions.DEFAULT.rankStyle();
     private static final String MIXED_NAME = "繁體中文 简体中文 日本語 한글 Alex 👩🏽‍💻";
+    private static final String GUILD_NAME = "測試伺服器";
     @TempDir Path temp;
 
     @Test
@@ -37,6 +38,9 @@ class RankCardTest {
         for (String cluster : List.of("繁", "简", "语", "あ", "韓", "한", "A", "é", "A\u0301", "＆", "𠮷")) {
             assertNotNull(text.fontFor(cluster), cluster);
         }
+        "等級排名總升級進度距離下一級還需文字語音管理員調整等级总升级进度距离下一级还需语音管理员调整"
+                .codePoints().distinct().mapToObj(Character::toString)
+                .forEach(glyph -> assertEquals("Noto Sans CJK TC", text.fontFor(glyph).getFamily(), glyph));
         assertEquals("Noto Sans Symbols 2", text.fontFor("🂡").getFamily());
         var context = new FontRenderContext(null, true, true);
         for (String sequence : List.of("👩🏽‍💻", "👨‍👩‍👧‍👦", "🎵", "❤️", "🇹🇼", "1️⃣")) {
@@ -57,24 +61,34 @@ class RankCardTest {
     }
 
     @Test
-    void imageReplyContainsOnlyPngAndAccessibleSnapshot() throws IOException {
+    void imageReplyShowsSummaryAbovePngFromTheSameSnapshot() throws IOException {
         var edits = new ArrayList<MessageEditData>();
         var i18n = I18nService.load(temp, "en");
         try (var handler = new LevelCommandHandler(() -> i18n)) {
-            var view = handler.rankView(snapshot(105, -6), MIXED_NAME, "alex", "", "zh-TW");
+            var view = handler.rankView(snapshot(105, -6), MIXED_NAME, "alex", "", GUILD_NAME, "zh-TW");
             handler.sendRankCard(hook(edits, false), view, STYLE);
             assertEquals(1, edits.size());
             try (var edit = edits.getFirst()) {
-                assertTrue(edit.getEmbeds().isEmpty());
                 assertTrue(edit.getContent().isEmpty());
                 var upload = edit.getFiles().getFirst();
                 assertEquals(1, edit.getAttachments().size());
                 assertEquals("rank.png", upload.getName());
+                var embed = edit.getEmbeds().getFirst();
+                assertEquals(MIXED_NAME, embed.getTitle());
+                assertEquals("attachment://" + upload.getName(), embed.getImage().getUrl());
+                assertEquals(GUILD_NAME, embed.getFooter().getText());
+                assertEquals("@alex\n升級進度 · 99 / 100 XP · 99%\n距離下一級還需 1 XP\n"
+                        + "**文字 XP** 105 XP  ·  **語音 XP** 0 XP  ·  **管理員調整** -6 XP", embed.getDescription());
+                assertEquals(view.card().stats().stream().map(RankCardRenderer.Metric::value).toList(),
+                        embed.getFields().stream().map(field -> field.getValue()).toList());
+                assertEquals(List.of("等級", "排名", "總 XP"),
+                        embed.getFields().stream().map(field -> field.getName()).toList());
                 String alt = upload.getDescription();
                 for (String detail : List.of(MIXED_NAME, "@alex", "Lv. 0", "#1", "99 XP", "99%", "文字 XP · 105 XP",
-                        "語音 XP · 0 XP", "管理員調整 · -6 XP", "距離下一級還需 1 XP", "NoRule Bot")) {
+                        "語音 XP · 0 XP", "管理員調整 · -6 XP", "距離下一級還需 1 XP")) {
                     assertTrue(alt.contains(detail), detail);
                 }
+                assertFalse(alt.contains("NoRule Bot"));
                 var png = ImageIO.read(upload.getData());
                 assertEquals(1000, png.getWidth());
                 assertEquals(420, png.getHeight());
@@ -88,7 +102,7 @@ class RankCardTest {
         var edits = new ArrayList<MessageEditData>();
         var i18n = I18nService.load(temp, "en");
         try (var handler = new LevelCommandHandler(() -> i18n)) {
-            var view = handler.rankView(snapshot(105, -6), "简体中文", "alex", "", "zh-CN");
+            var view = handler.rankView(snapshot(105, -6), "简体中文", "alex", "", GUILD_NAME, "zh-CN");
             // Force the renderer down its failure path while keeping the view available to the reply.
             handler.sendRankCard(hook(edits, false), view, null);
             assertEquals(1, edits.size());
@@ -97,8 +111,12 @@ class RankCardTest {
 
             handler.sendRankCard(hook(edits, true), view, STYLE);
             assertEquals(2, edits.size());
-            assertTrue(edits.getFirst().getEmbeds().isEmpty());
-            edits.getFirst().close();
+            try (var upload = edits.getFirst()) {
+                var embed = upload.getEmbeds().getFirst();
+                var fallback = edits.getLast().getEmbeds().getFirst();
+                assertEquals(embed.getDescription(), fallback.getDescription());
+                assertEquals(embed.getFields(), fallback.getFields());
+            }
             assertFallback(edits.getLast());
         }
     }
@@ -107,20 +125,42 @@ class RankCardTest {
     void maximumUsesFullProgressAndZeroManualXpIsOmitted() {
         var i18n = I18nService.load(temp, "en");
         try (var handler = new LevelCommandHandler(() -> i18n)) {
-            var next = handler.rankView(snapshot(100, 0), "Alex", "alex", "", "en");
+            var next = handler.rankView(snapshot(100, 0), "Alex", "alex", "", GUILD_NAME, "en");
             assertEquals("Lv. 1", next.card().stats().getFirst().value());
-            assertEquals("0%", next.card().progress().percent());
+            assertEquals(0, next.card().progress().percent());
             assertEquals(2, next.card().sources().size());
             var avatar = "https://cdn.discordapp.com/embed/avatars/0.png";
             var max = handler.rankView(snapshot(LevelFormula.DEFAULT.threshold(LevelFormula.DEFAULT.maximumLevel()), 0),
-                    "Alex", "alex", avatar, "en");
+                    "Alex", "alex", avatar, GUILD_NAME, "en");
             try (var edit = max.fallbackReply()) {
                 var embed = edit.getEmbeds().getFirst();
                 assertEquals(avatar, embed.getThumbnail().getUrl());
-                assertEquals("@alex\nMAX LEVEL · 100%", embed.getDescription());
+                assertTrue(embed.getDescription().startsWith("@alex\nMAX LEVEL · 100%\n"));
             }
-            assertEquals(1.0, max.card().progress().fraction());
+            assertEquals(100, max.card().progress().percent());
             assertEquals("", max.card().progress().remaining());
+        }
+    }
+
+    @Test
+    void progressBarUsesTheDisplayedPercentageNearLevelBoundaries() throws IOException {
+        var i18n = I18nService.load(temp, "en");
+        var formula = new LevelFormula(0, 0, 10_000, 100);
+        try (var handler = new LevelCommandHandler(() -> i18n)) {
+            for (long xp : List.of(99L, 9_999L)) {
+                var profile = new Profile(7, xp, 0, 0, 0, true);
+                var view = handler.rankView(new RankSnapshot(new MemberRank(profile, 1), formula, STYLE),
+                        "Alex", "alex", "", GUILD_NAME, "en");
+                var edits = new ArrayList<MessageEditData>();
+                handler.sendRankCard(hook(edits, false), view, STYLE);
+                try (var edit = edits.getFirst()) {
+                    int percent = xp == 99L ? 0 : 99;
+                    assertTrue(edit.getEmbeds().getFirst().getDescription().contains(" · " + percent + "%"));
+                    var png = ImageIO.read(edit.getFiles().getFirst().getData());
+                    assertEquals(percent == 0 ? 0x365052 : STYLE.accent(), png.getRGB(45, 277) & 0xFFFFFF);
+                    assertEquals(0x365052, png.getRGB(953, 277) & 0xFFFFFF);
+                }
+            }
         }
     }
 
@@ -128,10 +168,13 @@ class RankCardTest {
         try (edit) {
             assertTrue(edit.getAttachments().isEmpty());
             var embed = edit.getEmbeds().getFirst();
+            assertNull(embed.getImage());
+            assertEquals(GUILD_NAME, embed.getFooter().getText());
             assertEquals("简体中文", embed.getTitle());
             assertTrue(embed.getDescription().contains("99%"));
             assertTrue(embed.getDescription().contains("距离下一级还需 1 XP"));
-            assertEquals(List.of("Lv. 0", "#1", "99 XP", "105 XP", "0 XP", "-6 XP"),
+            assertTrue(embed.getDescription().contains("**文字 XP** 105 XP  ·  **语音 XP** 0 XP  ·  **管理员调整** -6 XP"));
+            assertEquals(List.of("Lv. 0", "#1", "99 XP"),
                     embed.getFields().stream().map(field -> field.getValue()).toList());
         }
     }

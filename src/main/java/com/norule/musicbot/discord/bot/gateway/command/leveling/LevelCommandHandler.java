@@ -308,7 +308,7 @@ public final class LevelCommandHandler implements AutoCloseable {
         if (member == null || member.getUser().isBot()) throw new IllegalArgumentException("Invalid member");
         var snapshot = service.rankSnapshot(member.getGuild().getIdLong(), member.getIdLong());
         var view = rankView(snapshot, member.getEffectiveName(), member.getUser().getName(),
-                member.getEffectiveAvatar(ImageFormat.PNG).getUrl(128), lang);
+                member.getEffectiveAvatar(ImageFormat.PNG).getUrl(128), member.getGuild().getName(), lang);
         try {
             images.execute(() -> sendRankCard(hook, view, snapshot.style()));
         } catch (RejectedExecutionException busy) {
@@ -317,7 +317,8 @@ public final class LevelCommandHandler implements AutoCloseable {
         }
     }
 
-    RankCardView rankView(LevelRepository.RankSnapshot snapshot, String displayName, String username, String avatarUrl, String lang) {
+    RankCardView rankView(LevelRepository.RankSnapshot snapshot, String displayName, String username, String avatarUrl,
+                          String guildName, String lang) {
         var profile = snapshot.member().profile();
         var progress = snapshot.progress();
         String progressText = progress.maxLevel() ? text(lang, "max_level", "MAX LEVEL")
@@ -335,8 +336,9 @@ public final class LevelCommandHandler implements AutoCloseable {
             String adjustment = (profile.manualXp() > 0 ? "+" : "") + profile.manualXp() + " XP";
             sources.add(new RankCardRenderer.Metric(text(lang, "rank_manual_xp", "Admin adjustment"), adjustment));
         }
-        var progressView = new RankCardRenderer.Progress(progressText, remaining, progress.percent() + "%", progress.fraction());
-        return new RankCardView(new RankCardRenderer.Card(displayName, "@" + username, metrics, progressView, List.copyOf(sources)), avatarUrl);
+        var progressView = new RankCardRenderer.Progress(progressText, remaining, progress.percent());
+        var card = new RankCardRenderer.Card(displayName, "@" + username, metrics, progressView, List.copyOf(sources));
+        return new RankCardView(card, avatarUrl, guildName);
     }
 
     void sendRankCard(InteractionHook hook, RankCardView view, RankStyle style) {

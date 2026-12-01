@@ -19,7 +19,6 @@ final class RankCardRenderer {
     private static final int HEIGHT = 420;
     private static final int MARGIN = 40;
     private static final int CONTENT_WIDTH = WIDTH - 2 * MARGIN;
-    static final String BRAND = "NoRule Bot";
 
     byte[] render(Card data, BufferedImage avatar, BufferedImage artwork, RankStyle style) throws IOException {
         RankCardText text = RankCardText.bundled();
@@ -75,11 +74,10 @@ final class RankCardRenderer {
             graphics.fillRoundRect(62, 77, 44, 27, 21, 21);
         }
         graphics.setClip(clip);
-        draw(graphics, text, data.displayName(), 148, 65, 610, palette.primary(), 33, true, false);
-        draw(graphics, text, data.username(), 148, 98, 610, palette.secondary(), 20, false, false);
-        graphics.setColor(palette.surface());
-        graphics.fillRoundRect(807, 49, 153, 40, 16, 16);
-        draw(graphics, text, BRAND, 823, 76, 121, palette.primary(), 19, true, true);
+        int nameX = 148;
+        int nameWidth = WIDTH - MARGIN - nameX;
+        draw(graphics, text, data.displayName(), nameX, 65, nameWidth, palette.primary(), 33, true, false);
+        draw(graphics, text, data.username(), nameX, 98, nameWidth, palette.secondary(), 20, false, false);
     }
 
     private static void metrics(Graphics2D graphics, RankCardText text, List<Metric> metrics, int y, int height,
@@ -90,25 +88,25 @@ final class RankCardRenderer {
             Metric metric = metrics.get(i);
             graphics.setColor(palette.surface());
             graphics.fillRoundRect(x, y, width, height, 18, 18);
-            draw(graphics, text, metric.label(), x + 16, y + (headline ? 27 : 22), width - 32,
-                    palette.secondary(), headline ? 17 : 15, false, false);
+            draw(graphics, text, metric.label(), x + 16, y + (headline ? 30 : 23), width - 32,
+                    palette.secondary(), headline ? 22 : 20, false, false);
             int valueSize = headline ? (metric.value().length() > 12 ? 28 : 34) : 21;
-            draw(graphics, text, metric.value(), x + 16, y + (headline ? 69 : 47), width - 32,
+            draw(graphics, text, metric.value(), x + 16, y + (headline ? 69 : 49), width - 32,
                     palette.primary(), valueSize, true, false);
         }
     }
 
     private static void progress(Graphics2D graphics, RankCardText text, Progress progress, Palette palette) {
-        draw(graphics, text, progress.label(), MARGIN, 254, 775, palette.primary(), 21, true, false);
-        draw(graphics, text, progress.percent(), 820, 254, 140, palette.primary(), 24, true, true);
+        draw(graphics, text, progress.label(), MARGIN, 254, 775, palette.primary(), 24, true, false);
+        draw(graphics, text, progress.percentText(), 820, 254, 140, palette.primary(), 26, true, true);
         graphics.setColor(palette.track());
         graphics.fillRoundRect(MARGIN, 271, CONTENT_WIDTH, 12, 12, 12);
-        int filled = (int) Math.round(CONTENT_WIDTH * progress.fraction());
+        int filled = CONTENT_WIDTH * progress.percent() / 100;
         if (filled > 0) {
             graphics.setColor(palette.accent());
             graphics.fillRoundRect(MARGIN, 271, filled, 12, 12, 12);
         }
-        draw(graphics, text, progress.remaining(), MARGIN, 312, CONTENT_WIDTH, palette.secondary(), 17, false, false);
+        draw(graphics, text, progress.remaining(), MARGIN, 312, CONTENT_WIDTH, palette.secondary(), 21, false, false);
     }
 
     private static void cover(Graphics2D graphics, BufferedImage image, int x, int y, int width, int height) {
@@ -135,7 +133,9 @@ final class RankCardRenderer {
     }
 
     record Metric(String label, String value) {}
-    record Progress(String label, String remaining, String percent, double fraction) {}
+    record Progress(String label, String remaining, int percent) {
+        String percentText() { return percent + "%"; }
+    }
     record Card(String displayName, String username, List<Metric> stats, Progress progress, List<Metric> sources) {}
 
     private record Palette(Color base, Color accent, Color surface, Color track, Color primary, Color secondary) {

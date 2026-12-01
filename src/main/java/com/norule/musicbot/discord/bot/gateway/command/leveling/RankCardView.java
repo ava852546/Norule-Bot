@@ -9,28 +9,39 @@ import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-record RankCardView(RankCardRenderer.Card card, String avatarUrl) {
+record RankCardView(RankCardRenderer.Card card, String avatarUrl, String guildName) {
+    private static final String IMAGE_NAME = "rank.png";
+
     MessageEditData imageReply(byte[] png) {
-        String summary = card.displayName() + " (" + card.username() + ")\n"
+        String alt = card.displayName() + " (" + card.username() + ")\n"
                 + Stream.concat(card.stats().stream(), card.sources().stream())
                         .map(metric -> metric.label() + " · " + metric.value())
                         .collect(Collectors.joining("\n"))
-                + "\n" + progressText() + "\n" + RankCardRenderer.BRAND;
-        return reply().setEmbeds(List.of()).setAttachments(FileUpload.fromData(png, "rank.png").setDescription(summary)).build();
+                + "\n" + progressText();
+        var embed = summary().setImage("attachment://" + IMAGE_NAME).build();
+        return reply().setEmbeds(embed).setAttachments(FileUpload.fromData(png, IMAGE_NAME).setDescription(alt)).build();
     }
 
     MessageEditData fallbackReply() {
-        var embed = new EmbedBuilder().setColor(0x2B9D8F).setTitle(card.displayName())
-                .setDescription(card.username() + "\n" + progressText()).setFooter(RankCardRenderer.BRAND);
+        var embed = summary();
         if (!avatarUrl.isBlank()) embed.setThumbnail(avatarUrl);
-        Stream.concat(card.stats().stream(), card.sources().stream())
-                .forEach(metric -> embed.addField(metric.label(), metric.value(), true));
         return reply().setEmbeds(embed.build()).setAttachments(List.of()).build();
+    }
+
+    private EmbedBuilder summary() {
+        String sources = card.sources().stream()
+                .map(metric -> "**" + metric.label() + "** " + metric.value())
+                .collect(Collectors.joining("  ·  "));
+        var embed = new EmbedBuilder().setColor(0x2B9D8F).setTitle(card.displayName())
+                .setDescription(card.username() + "\n" + progressText() + "\n" + sources)
+                .setFooter(guildName);
+        card.stats().forEach(metric -> embed.addField(metric.label(), metric.value(), true));
+        return embed;
     }
 
     private String progressText() {
         var progress = card.progress();
-        String line = progress.label() + " · " + progress.percent();
+        String line = progress.label() + " · " + progress.percentText();
         return progress.remaining().isEmpty() ? line : line + "\n" + progress.remaining();
     }
 
