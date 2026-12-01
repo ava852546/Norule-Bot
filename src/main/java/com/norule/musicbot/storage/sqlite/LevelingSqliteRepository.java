@@ -79,14 +79,6 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         )
                         """);
                 schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_audit ON level_audit_logs(guild_id, id DESC)");
-                schema.executeUpdate("""
-                        CREATE TABLE IF NOT EXISTS level_delivery_settings (
-                            guild_id INTEGER PRIMARY KEY, reward_mode TEXT NOT NULL, destination TEXT NOT NULL,
-                            channel_id INTEGER NOT NULL, embed INTEGER NOT NULL, notice_when TEXT NOT NULL,
-                            milestone INTEGER NOT NULL, color INTEGER NOT NULL, image TEXT NOT NULL,
-                            mention INTEGER NOT NULL, template TEXT NOT NULL
-                        )
-                        """);
                 migrateNoticeSettings(connection, schema);
                 schema.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS level_rewards (
@@ -169,19 +161,46 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     private static void migrateNoticeSettings(Connection connection, Statement schema) throws SQLException {
+        createDeliverySettings(schema, "level_delivery_settings");
         Set<String> existing = new HashSet<>();
+        boolean hasDestinationDefault = false;
         try (PreparedStatement query = prepare(connection, "PRAGMA table_info(level_delivery_settings)");
              ResultSet rows = query.executeQuery()) {
-            while (rows.next()) existing.add(rows.getString("name"));
-        }
-        for (String column : List.of("title TEXT NOT NULL DEFAULT ''", "show_avatar INTEGER NOT NULL DEFAULT 0",
-                "show_xp INTEGER NOT NULL DEFAULT 0", "show_rank INTEGER NOT NULL DEFAULT 0",
-                "show_progress INTEGER NOT NULL DEFAULT 0", "show_rewards INTEGER NOT NULL DEFAULT 1",
-                "delete_after INTEGER NOT NULL DEFAULT 0", "specific_levels TEXT NOT NULL DEFAULT ''")) {
-            if (!existing.contains(column.split(" ", 2)[0])) {
-                schema.executeUpdate("ALTER TABLE level_delivery_settings ADD COLUMN " + column);
+            while (rows.next()) {
+                String column = rows.getString("name");
+                existing.add(column);
+                if ("destination".equals(column)) hasDestinationDefault = "'ORIGINAL'".equals(rows.getString("dflt_value"));
             }
         }
+        if (!hasDestinationDefault) {
+            // Copy stored choices verbatim. Columns absent from older schemas get the new SQL defaults.
+            createDeliverySettings(schema, "level_delivery_settings_new");
+            String columns = List.of("guild_id", "reward_mode", "destination", "channel_id", "embed", "notice_when",
+                    "milestone", "color", "image", "mention", "template", "title", "show_avatar", "show_xp",
+                    "show_rank", "show_progress", "show_rewards", "delete_after", "specific_levels")
+                    .stream().filter(existing::contains).collect(Collectors.joining(", "));
+            schema.executeUpdate("INSERT INTO level_delivery_settings_new (" + columns + ") SELECT " + columns
+                    + " FROM level_delivery_settings");
+            schema.executeUpdate("DROP TABLE level_delivery_settings");
+            schema.executeUpdate("ALTER TABLE level_delivery_settings_new RENAME TO level_delivery_settings");
+        }
+        // A previously private notification must not become a public message through migration.
+        schema.executeUpdate("UPDATE level_delivery_settings SET destination = 'OFF' WHERE destination = 'DIRECT'");
+    }
+
+    private static void createDeliverySettings(Statement schema, String table) throws SQLException {
+        schema.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS %s (
+                    guild_id INTEGER PRIMARY KEY, reward_mode TEXT NOT NULL,
+                    destination TEXT NOT NULL DEFAULT 'ORIGINAL', channel_id INTEGER NOT NULL,
+                    embed INTEGER NOT NULL DEFAULT 1, notice_when TEXT NOT NULL, milestone INTEGER NOT NULL,
+                    color INTEGER NOT NULL, image TEXT NOT NULL, mention INTEGER NOT NULL DEFAULT 0, template TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '', show_avatar INTEGER NOT NULL DEFAULT 1,
+                    show_xp INTEGER NOT NULL DEFAULT 1, show_rank INTEGER NOT NULL DEFAULT 1,
+                    show_progress INTEGER NOT NULL DEFAULT 1, show_rewards INTEGER NOT NULL DEFAULT 0,
+                    delete_after INTEGER NOT NULL DEFAULT 0, specific_levels TEXT NOT NULL DEFAULT ''
+                )
+                """.formatted(table));
     }
 
     @Override
@@ -955,10 +974,11 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     SELECT * FROM level_notice_results WHERE guild_id = ? ORDER BY updated_at DESC, id DESC LIMIT 20
                     """, guildId); ResultSet rows = query.executeQuery()) {
                 while (rows.next()) {
+                    String reason = rows.getString("reason");
                     result.add(new NoticeResult(guildId, rows.getString("event_id"), rows.getLong("user_id"),
                             rows.getLong("channel_id"), rows.getInt("old_level"), rows.getInt("new_level"),
                             Instant.ofEpochMilli(rows.getLong("updated_at")), NoticeStatus.valueOf(rows.getString("status")),
-                            NoticeReason.valueOf(rows.getString("reason"))));
+                            "DM_CLOSED".equals(reason) ? NoticeReason.DISCORD_ERROR : NoticeReason.valueOf(reason)));
                 }
             }
             return List.copyOf(result);

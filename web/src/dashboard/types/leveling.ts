@@ -25,7 +25,7 @@ export interface LevelingSettings {
 }
 
 export interface LevelNotificationSettings {
-  destination: 'OFF' | 'ORIGINAL' | 'CHANNEL' | 'DIRECT'
+  destination: 'OFF' | 'ORIGINAL' | 'CHANNEL'
   channelId: string
   embed: boolean
   when: 'EVERY_LEVEL' | 'MILESTONE' | 'SPECIFIC' | 'REWARD'

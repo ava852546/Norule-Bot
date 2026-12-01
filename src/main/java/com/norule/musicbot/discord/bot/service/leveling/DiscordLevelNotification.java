@@ -2,7 +2,6 @@ package com.norule.musicbot.discord.bot.service.leveling;
 
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
-import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.domain.leveling.LevelSettings.Notification;
 import com.norule.musicbot.i18n.I18nService;
 import net.dv8tion.jda.api.EmbedBuilder;
@@ -12,7 +11,6 @@ import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
-import net.dv8tion.jda.api.entities.channel.middleman.MessageChannel;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.exceptions.InsufficientPermissionException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
@@ -54,11 +52,11 @@ public final class DiscordLevelNotification {
                                     LevelFormula formula, String rewards, I18nService i18n, String lang, boolean sample) {
         boolean embed = notice.embed();
         String displayName = MarkdownSanitizer.escape(member.getEffectiveName());
-        String mention = member.getAsMention();
+        String visibleRewards = notice.showRewards() ? rewards : "";
         Map<String, String> values = Map.of("user", displayName,
                 "username", MarkdownSanitizer.escape(member.getUser().getName()), "old_level", Integer.toString(oldLevel),
                 "level", Integer.toString(newLevel), "xp", Long.toString(xp), "rank", rank > 0 ? Long.toString(rank) : "—",
-                "server", MarkdownSanitizer.escape(member.getGuild().getName()), "role", rewards);
+                "server", MarkdownSanitizer.escape(member.getGuild().getName()), "role", visibleRewards);
         String title = expand(notice.title(), values).strip();
         String body = expand(notice.template().isBlank() ? localized(i18n, lang, "notification",
                 "{user} reached Lv. {level}.") : notice.template(), values).strip();
@@ -69,15 +67,15 @@ public final class DiscordLevelNotification {
         if (notice.showProgress() && formula.levelFor(xp) < formula.maximumLevel()) {
             fields.add(new NoticeField(localized(i18n, lang, "notification_progress", "Next level"), progress(formula, xp)));
         }
-        if (notice.showRewards() && !rewards.isBlank()) {
-            fields.add(new NoticeField(localized(i18n, lang, "notification_reward", "Role rewards"), rewards));
+        if (!visibleRewards.isBlank()) {
+            fields.add(new NoticeField(localized(i18n, lang, "notification_reward", "Role rewards"), visibleRewards));
         }
         String content = sample ? localized(i18n, lang, "notification_test", "Test notification") : "";
         var message = new MessageCreateBuilder().setAllowedMentions(List.of());
         if (notice.mention()) {
             message.mentionUsers(member.getId());
             // Keep the ping within the content limit and independent of the template or embed.
-            content = lines(content, mention);
+            content = lines(content, member.getAsMention());
         }
         if (embed) {
             var card = new EmbedBuilder().setTitle(truncate(title.isEmpty()
@@ -121,19 +119,10 @@ public final class DiscordLevelNotification {
         }
     }
 
-    public static CompletableFuture<Message> send(Guild guild, Member member, Notification notice, long target,
+    public static CompletableFuture<Message> send(Guild guild, Notification notice, long target,
                                                    MessageCreateData message, String eventId, BooleanSupplier current) {
-        if (notice.destination() == LevelSettings.Destination.DIRECT) {
-            return member.getUser().openPrivateChannel().timeout(5, TimeUnit.SECONDS).submit()
-                    .thenCompose(channel -> send(channel, message, eventId, current));
-        }
         GuildMessageChannel channel = guildChannel(guild, target);
         checkChannel(channel, notice.embed());
-        return send(channel, message, eventId, current);
-    }
-
-    private static CompletableFuture<Message> send(MessageChannel channel, MessageCreateData message, String eventId,
-                                                  BooleanSupplier current) {
         String nonce = UUID.nameUUIDFromBytes(eventId.getBytes(StandardCharsets.UTF_8))
                 .toString().replace("-", "").substring(0, 24);
         return channel.sendMessage(message).setNonce(nonce).setCheck(current).timeout(5, TimeUnit.SECONDS).submit();
@@ -173,7 +162,6 @@ public final class DiscordLevelNotification {
             return switch (discord.getErrorResponse()) {
                 case UNKNOWN_CHANNEL -> NoticeReason.CHANNEL_MISSING;
                 case UNKNOWN_MEMBER, UNKNOWN_USER -> NoticeReason.MEMBER_MISSING;
-                case CANNOT_SEND_TO_USER -> NoticeReason.DM_CLOSED;
                 case MISSING_PERMISSIONS, MISSING_ACCESS -> NoticeReason.DISCORD_PERMISSION;
                 default -> NoticeReason.DISCORD_ERROR;
             };

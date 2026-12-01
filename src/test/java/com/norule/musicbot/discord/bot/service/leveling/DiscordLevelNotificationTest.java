@@ -15,11 +15,12 @@ import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
-import net.dv8tion.jda.api.entities.channel.concrete.PrivateChannel;
+import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
+import net.dv8tion.jda.api.requests.restaction.AuditableRestAction;
 import net.dv8tion.jda.api.requests.restaction.CacheRestAction;
 import net.dv8tion.jda.api.requests.restaction.MessageCreateAction;
 import net.dv8tion.jda.api.utils.messages.MessageCreateData;
@@ -48,13 +49,13 @@ class DiscordLevelNotificationTest {
     @TempDir Path temp;
 
     @Test
-    void outboxWorkerSendsOriginalSelectedAndDirectAndRecordsPermissionFailures() throws InterruptedException {
+    void outboxWorkerSendsToGuildChannelsAndGrantsRewardsWithoutShowingThem() throws InterruptedException {
         var database = new SqliteDatabase(temp.resolve("outbox.db"));
         var repository = new LevelingSqliteRepository(database);
         var discord = new FakeDiscord();
         int original = 10;
         int selected = 11;
-        int direct = 12;
+        int rewardGranted = 12;
         int denied = 13;
         int missing = 14;
         int rewardFails = 15;
@@ -62,7 +63,16 @@ class DiscordLevelNotificationTest {
         int threadSource = 17;
         enqueue(repository, original, discord.guild(original, 80, TextChannel.class, true), LevelSettings.Destination.ORIGINAL, 80, 0);
         enqueue(repository, selected, discord.guild(selected, 81, TextChannel.class, true), LevelSettings.Destination.CHANNEL, 80, 81);
-        enqueue(repository, direct, discord.guild(direct, 86, PrivateChannel.class, true), LevelSettings.Destination.DIRECT, 80, 0);
+        discord.roles.put((long) rewardGranted, mock(Role.class, (self, method, args) -> switch (method.getName()) {
+            case "getIdLong" -> 98L;
+            case "getName" -> "Level one reward";
+            case "isPublicRole", "isManaged" -> false;
+            case "getPermissionsRaw" -> 0L;
+            default -> throw new AssertionError(method);
+        }));
+        repository.updateReward(rewardGranted, 500, new LevelRepository.Reward(1, 98), true, NOW);
+        enqueue(repository, rewardGranted, discord.guild(rewardGranted, 86, TextChannel.class, true),
+                LevelSettings.Destination.ORIGINAL, 86, 0);
         enqueue(repository, denied, discord.guild(denied, 83, TextChannel.class, false), LevelSettings.Destination.ORIGINAL, 83, 0);
         enqueue(repository, missing, discord.guild(missing, 84, TextChannel.class, true), LevelSettings.Destination.ORIGINAL, 91, 0);
         repository.updateReward(rewardFails, 500, new LevelRepository.Reward(1, 999), true, NOW);
@@ -76,7 +86,7 @@ class DiscordLevelNotificationTest {
         try (var leveling = new LevelingService(new LevelingSqliteRepository(database), CLOCK);
              var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda,
                      () -> I18nService.load(temp, "en"), ignored -> "en")) {
-            List<Integer> delivered = List.of(original, selected, direct, rewardFails, voiceSource, threadSource);
+            List<Integer> delivered = List.of(original, selected, rewardGranted, rewardFails, voiceSource, threadSource);
             long deadline = System.nanoTime() + java.time.Duration.ofSeconds(12).toNanos();
             while (delivered.stream().anyMatch(guildId -> repository.recentNotices(guildId).getFirst().status() != NoticeStatus.SENT)
                     && System.nanoTime() < deadline) {
@@ -87,10 +97,17 @@ class DiscordLevelNotificationTest {
                 assertEquals(105, repository.rank(guildId, 1).profile().totalXp());
                 var message = discord.sent.get((long) guildId);
                 assertEquals("Congratulations Alex! **Lv. 0 → Lv. 1**.", message.getEmbeds().getFirst().getDescription());
-                assertTrue(message.getEmbeds().getFirst().getFields().isEmpty());
+                var embed = message.getEmbeds().getFirst();
+                assertEquals("https://example.com/avatar.png", embed.getThumbnail().getUrl());
+                assertEquals(List.of("105", "#1", "░░░░░░░░░░ 3%"),
+                        embed.getFields().stream().map(field -> field.getValue()).toList());
+                assertEquals("", message.toData().getString("content", ""));
+                assertMentionsDisabled(message);
             }
+            assertEquals(80, repository.recentNotices(original).getFirst().channelId());
             assertEquals(81, repository.recentNotices(selected).getFirst().channelId());
-            assertEquals(86, repository.recentNotices(direct).getFirst().channelId());
+            assertEquals(Set.of(98L), repository.managedRoles(rewardGranted, 1));
+            assertEquals(Map.of((long) rewardGranted, 98L), discord.grantedRoles);
             assertEquals(NoticeStatus.FAILED, repository.recentNotices(denied).getFirst().status());
             assertEquals(NoticeReason.MISSING_EMBED_PERMISSION, repository.recentNotices(denied).getFirst().reason());
             assertEquals(105, repository.rank(denied, 1).profile().totalXp());
@@ -135,8 +152,30 @@ class DiscordLevelNotificationTest {
         for (String lang : List.of("zh-TW", "zh-CN", "en")) {
             var card = DiscordLevelNotification.sample(LevelSettings.Notification.DEFAULT, member, LevelFormula.DEFAULT, i18n, lang);
             assertTrue(card.getEmbeds().getFirst().getDescription().contains("Lv. 2 → Lv. 3"));
+            assertEquals(3, card.getEmbeds().getFirst().getFields().size());
             assertNotEquals("leveling.notification_test", card.getContent());
+            assertMentionsDisabled(card);
         }
+    }
+
+    @Test
+    void plainTemplateCannotPingOrRevealRewardsWhenTogglesAreOff() {
+        var discord = new FakeDiscord();
+        discord.guild(20, 90, TextChannel.class, true);
+        var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, false,
+                LevelSettings.NoticeWhen.EVERY_LEVEL, 1, 0x2B9D8F, "", false, "@everyone <@1> {user} {role}");
+        var message = DiscordLevelNotification.render(notice, discord.members.get(20L), 2, 3, 573, 3,
+                LevelFormula.DEFAULT, "Earned reward", I18nService.load(temp, "en"), "en", false);
+        assertTrue(message.getContent().startsWith("@everyone <@1> Alex\n"));
+        assertFalse(message.getContent().contains("Earned reward"));
+        assertMentionsDisabled(message);
+    }
+
+    private static void assertMentionsDisabled(MessageCreateData message) {
+        var allowed = message.toData().getObject("allowed_mentions");
+        assertEquals(0, allowed.getArray("parse").length());
+        assertFalse(allowed.hasKey("users"));
+        assertFalse(allowed.hasKey("roles"));
     }
 
     private static void enqueue(LevelingSqliteRepository repository, long guildId, Guild guild,
@@ -156,6 +195,8 @@ class DiscordLevelNotificationTest {
     private static final class FakeDiscord {
         final Map<Long, Guild> guilds = new HashMap<>();
         final Map<Long, Member> members = new HashMap<>();
+        final Map<Long, Role> roles = new HashMap<>();
+        final Map<Long, Long> grantedRoles = new ConcurrentHashMap<>();
         final Map<Long, MessageCreateData> sent = new ConcurrentHashMap<>();
         final JDA jda = mock(JDA.class, (self, method, args) -> guilds.get((Long) args[0]));
 
@@ -178,8 +219,6 @@ class DiscordLevelNotificationTest {
             var user = mock(User.class, (self, method, args) -> switch (method.getName()) {
                 case "isBot" -> false;
                 case "getName" -> "alex";
-                case "openPrivateChannel" -> mock(CacheRestAction.class, (action, called, parameters) ->
-                        "submit".equals(called.getName()) ? CompletableFuture.completedFuture(channel) : action);
                 default -> throw new AssertionError(method);
             });
             var member = mock(Member.class, (self, method, args) -> switch (method.getName()) {
@@ -200,7 +239,18 @@ class DiscordLevelNotificationTest {
                 case "getGuildChannelById" -> channelId == (long) args[0] && !ThreadChannel.class.equals(type) ? channel : null;
                 case "getThreadChannelById" -> channelId == (long) args[0] && ThreadChannel.class.equals(type) ? channel : null;
                 case "getSelfMember" -> mock(SelfMember.class, (bot, permission, parameters) -> embedPermission);
-                case "getRoleById" -> null;
+                case "getChannels" -> List.of();
+                case "getRoleById" -> {
+                    Role role = roles.get(guildId);
+                    yield role != null && role.getIdLong() == Long.parseLong(args[0].toString()) ? role : null;
+                }
+                case "addRoleToMember" -> mock(AuditableRestAction.class, (action, called, parameters) -> {
+                    if ("complete".equals(called.getName())) {
+                        assertNull(grantedRoles.putIfAbsent(guildId, ((Role) args[1]).getIdLong()));
+                        return null;
+                    }
+                    return action;
+                });
                 case "retrieveMemberById" -> mock(CacheRestAction.class, (action, called, parameters) ->
                         "complete".equals(called.getName()) ? member : action);
                 default -> throw new AssertionError(method);

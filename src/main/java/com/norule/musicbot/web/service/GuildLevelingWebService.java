@@ -235,7 +235,7 @@ final class GuildLevelingWebService {
         long channelId = switch (notice.destination()) {
             case CHANNEL -> notice.channelId();
             case ORIGINAL -> original;
-            case DIRECT, OFF -> 0;
+            case OFF -> 0;
         };
         var rate = limits.tryConsume("test:" + guildId + ":" + actor.getId(), 3, 60_000, System.currentTimeMillis());
         if (!rate.allowed()) {
@@ -247,11 +247,10 @@ final class GuildLevelingWebService {
             if (notice.destination() == LevelSettings.Destination.OFF) {
                 throw new DiscordLevelNotification.DeliveryFailure(LevelRepository.NoticeReason.DISABLED);
             }
-            if (notice.destination() != LevelSettings.Destination.DIRECT
-                    && !DiscordLevelNotification.guildChannel(guild, channelId).canTalk(actor)) {
+            if (!DiscordLevelNotification.guildChannel(guild, channelId).canTalk(actor)) {
                 throw new DiscordLevelNotification.DeliveryFailure(LevelRepository.NoticeReason.DISCORD_PERMISSION);
             }
-            var sent = DiscordLevelNotification.send(guild, actor, notice, channelId, message, eventId,
+            var sent = DiscordLevelNotification.send(guild, notice, channelId, message, eventId,
                             () -> owner.hasControlPermission(actor))
                     .get(12, TimeUnit.SECONDS);
             DiscordLevelNotification.deleteLater(sent, notice, eventId);

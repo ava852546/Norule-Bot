@@ -496,7 +496,14 @@ function olderAudits() {
       <form v-if="view === 'notifications'" @submit.prevent="save">
         <DashboardSection :title="viewLabels.notifications">
           <div class="leveling-fields">
-            <label class="nr-field"><span>{{ label('destination', '通知位置') }}</span><select v-model="form.notification.destination"><option value="OFF">{{ label('off', '關閉') }}</option><option value="ORIGINAL">{{ label('original', '原頻道') }}</option><option value="CHANNEL">{{ label('channel', '指定頻道') }}</option><option value="DIRECT">{{ label('direct', '私訊') }}</option></select></label>
+            <label class="nr-field">
+              <span>{{ label('destination', '通知位置') }}</span>
+              <select v-model="form.notification.destination">
+                <option value="OFF">{{ label('off', '關閉') }}</option>
+                <option value="ORIGINAL">{{ label('original', 'XP 來源頻道') }}</option>
+                <option value="CHANNEL">{{ label('channel', '指定頻道') }}</option>
+              </select>
+            </label>
             <label v-if="form.notification.destination === 'CHANNEL'" class="nr-field">
               <span>{{ label('channel', '指定頻道') }}</span>
               <select v-model="form.notification.channelId" required>
@@ -532,7 +539,7 @@ function olderAudits() {
             <DashboardToggle v-model="form.notification.showXp" :label="label('notice_show_xp', '顯示累積 XP')" :disabled="busy" />
             <DashboardToggle v-model="form.notification.showRank" :label="label('notice_show_rank', '顯示伺服器排名')" :disabled="busy" />
             <DashboardToggle v-model="form.notification.showProgress" :label="label('notice_show_progress', '顯示下一級進度')" :disabled="busy" />
-            <DashboardToggle v-model="form.notification.showRewards" :label="label('notice_show_rewards', '顯示身分組獎勵')" :disabled="busy" />
+            <DashboardToggle v-model="form.notification.showRewards" :label="label('notice_show_rewards', '顯示取得的等級獎勵')" :disabled="busy" />
             <DashboardToggle v-model="form.notification.mention" :label="label('mention', '提及升級成員')" :disabled="busy" />
           </div>
           <div class="leveling-tools">

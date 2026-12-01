@@ -229,7 +229,6 @@ final class LevelSettingsPanel {
         String target = switch (notice.destination()) {
             case ORIGINAL -> "<#" + context.channelId() + ">";
             case CHANNEL -> "<#" + notice.channelId() + ">";
-            case DIRECT -> text(context.lang(), "destination_direct");
             case OFF -> throw new IllegalStateException("Notification disabled");
         };
         Pending pending = new Pending(text(context.lang(), "confirm_test").replace("{target}", target),
@@ -243,13 +242,12 @@ final class LevelSettingsPanel {
         var notice = settings.notification();
         long target = notice.destination() == LevelSettings.Destination.CHANNEL ? notice.channelId() : context.channelId();
         try {
-            if (notice.destination() != LevelSettings.Destination.DIRECT
-                    && !DiscordLevelNotification.guildChannel(context.guild(), target).canTalk(context.actor())) {
+            if (!DiscordLevelNotification.guildChannel(context.guild(), target).canTalk(context.actor())) {
                 throw new DiscordLevelNotification.DeliveryFailure(LevelRepository.NoticeReason.DISCORD_PERMISSION);
             }
             var sample = DiscordLevelNotification.sample(notice, context.actor(), settings.formula(), i18n.get(), context.lang());
             String eventId = "leveling-test:" + context.guildId() + ":" + screen.token;
-            var sent = DiscordLevelNotification.send(context.guild(), context.actor(), notice, target, sample,
+            var sent = DiscordLevelNotification.send(context.guild(), notice, target, sample,
                     eventId, () -> manager(context.actor()))
                     .get(12, TimeUnit.SECONDS);
             DiscordLevelNotification.deleteLater(sent, notice, eventId);

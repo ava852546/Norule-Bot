@@ -303,8 +303,10 @@ class LevelingServiceTest {
     @Test
     void defaultTextNotificationQueuesOnlyOnCrossingAndKeepsXpAfterDeliveryFailure() {
         var d = LevelSettings.DEFAULT;
-        assertFalse(d.enabled());
-        assertEquals(LevelSettings.Destination.ORIGINAL, d.notification().destination());
+        var fresh = repository.settings(GUILD);
+        assertEquals(0, fresh.revision());
+        assertFalse(fresh.settings().enabled());
+        assertEquals(LevelSettings.Destination.ORIGINAL, fresh.settings().notification().destination());
         var settings = new LevelSettings(true, d.zone(), d.formula(), new LevelSettings.Text(23, 23, 1, 3, 3_000, 0, false),
                 d.voice(), d.excludedChannels(), d.excludedRoles(), d.rewardMode(), d.notification(), d.options());
         try (var service = new LevelingService(repository, CLOCK)) {
@@ -382,12 +384,53 @@ class LevelingServiceTest {
         var off = migrated.settings(GUILD).settings().notification();
         assertEquals(LevelSettings.Destination.OFF, off.destination());
         assertEquals("{user} {level}", off.template());
-        assertEquals(LevelSettings.Destination.ORIGINAL, migrated.settings(GUILD + 1).settings().notification().destination());
+        assertTrue(off.showAvatar());
+        assertTrue(off.showXp());
+        assertTrue(off.showRank());
+        assertTrue(off.showProgress());
+        assertFalse(off.showRewards());
+        assertEquals(LevelSettings.Notification.DEFAULT, migrated.settings(GUILD + 1).settings().notification());
         migrated.award(List.of(award(2, "legacy-off", 1)));
         assertEquals(150, migrated.rank(GUILD, 2).profile().totalXp());
         assertTrue(migrated.pendingJobs(NOW, 10).isEmpty());
         assertEquals(NoticeReason.DISABLED, migrated.recentNotices(GUILD).getFirst().reason());
         assertEquals(off, new LevelingSqliteRepository(database).settings(GUILD).settings().notification());
+    }
+
+    @Test
+    void legacyDirectSettingsAndHistoryLoadWithoutOverwritingStoredPreferences() throws Exception {
+        var defaults = LevelSettings.DEFAULT;
+        var custom = new LevelSettings.Notification(LevelSettings.Destination.OFF, 0, false,
+                LevelSettings.NoticeWhen.SPECIFIC, 1, 0x123456, "", true, "{user} {role}", "Custom title",
+                false, false, false, false, true, 45, Set.of(2, 3));
+        var settings = new LevelSettings(true, defaults.zone(), defaults.formula(), defaults.text(), defaults.voice(),
+                defaults.excludedChannels(), defaults.excludedRoles(), defaults.rewardMode(), custom, defaults.options());
+        repository.saveSettings(GUILD, ADMIN, 0, settings, NOW);
+        repository.saveSettings(GUILD + 1, ADMIN, 0, defaults.withEnabled(true), NOW);
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE level_delivery_settings RENAME TO old_delivery");
+            statement.execute("CREATE TABLE level_delivery_settings AS SELECT * FROM old_delivery");
+            statement.execute("UPDATE level_delivery_settings SET destination = 'DIRECT' WHERE guild_id = 42");
+            statement.execute("""
+                    INSERT INTO level_notice_results (guild_id, event_id, user_id, channel_id, old_level, new_level, updated_at, status, reason)
+                    VALUES (42, 'legacy-private', 1, 0, 0, 1, 0, 'FAILED', 'DM_CLOSED')
+                    """);
+        }
+        var migrated = new LevelingSqliteRepository(database);
+        assertEquals(new LevelRepository.SettingsVersion(settings, 1), migrated.settings(GUILD));
+        var historicNotice = migrated.recentNotices(GUILD).getFirst();
+        assertEquals(NoticeStatus.FAILED, historicNotice.status());
+        assertEquals(NoticeReason.DISCORD_ERROR, historicNotice.reason());
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
+            statement.execute("""
+                    INSERT INTO level_delivery_settings (guild_id, reward_mode, channel_id, notice_when, milestone, color, image, template)
+                    VALUES (43, 'STACK', 0, 'EVERY_LEVEL', 1, 0x2B9D8F, '', '')
+                    """);
+        }
+        var restarted = new LevelingSqliteRepository(database);
+        assertEquals(settings, restarted.settings(GUILD).settings());
+        assertEquals(LevelSettings.Notification.DEFAULT, restarted.settings(GUILD + 1).settings().notification());
     }
 
     @Test

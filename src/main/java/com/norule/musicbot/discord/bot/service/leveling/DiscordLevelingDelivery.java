@@ -79,7 +79,6 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         var notice = version == null ? null : version.settings().notification();
         long channelId = noticeJob && notice != null ? switch (notice.destination()) {
             case CHANNEL -> notice.channelId();
-            case DIRECT -> 0;
             case OFF, ORIGINAL -> job.channelId();
         } : job.channelId();
         if (version == null || (noticeJob && notice.destination() == LevelSettings.Destination.OFF)) {
@@ -240,7 +239,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         var message = DiscordLevelNotification.render(notice, member, job.oldLevel(), job.level(), rank.profile().totalXp(),
                 rank.rank(), version.settings().formula(), rewards, i18n.get(), language.apply(job.guildId()), false);
         if (!leveling.jobCurrent(job) || leveling.active(job.guildId()) != version || !currentConnection(jda)) return;
-        var future = DiscordLevelNotification.send(guild, member, notice, channelId, message,
+        var future = DiscordLevelNotification.send(guild, notice, channelId, message,
                 job.guildId() + ":" + job.key(), () -> currentConnection(jda) && leveling.active(job.guildId()) == version);
         sending = true;
         future.whenCompleteAsync((sent, failure) -> {

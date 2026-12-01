@@ -1,5 +1,6 @@
 package com.norule.musicbot.discord.bot.gateway.command.leveling;
 
+import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
@@ -123,6 +124,31 @@ class LevelSettingsPanelTest {
         }
     }
 
+    @Test
+    void restoringDefaultsPersistsTheNotificationValuesUsedByTheDiscordModal(@TempDir Path temp) {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var i18n = I18nService.load(temp.resolve("lang"), "en");
+        var discord = new Discord();
+        var manager = member(41, 51, true);
+        var panel = new LevelSettingsPanel(() -> i18n, Runnable::run);
+        try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {
+            leveling.saveSettings(41, 51, 0, LevelSettings.DEFAULT.withEnabled(true));
+            panel.open(leveling, manager, discord.hook, "en");
+            assertTrue(panel.button(leveling, discord.button(manager, discord.controlId("reset")), "en"));
+            assertTrue(panel.button(leveling, discord.button(manager, discord.controlId("confirm")), "en"));
+        } finally {
+            panel.close();
+        }
+        var reset = new LevelingSqliteRepository(database).settings(41);
+        assertEquals(2, reset.revision());
+        assertFalse(reset.settings().enabled());
+        var destination = LevelSettingsForm.DESTINATION.fields(reset.settings());
+        assertEquals(List.of("OFF", "ORIGINAL", "CHANNEL"), destination.getFirst().choices());
+        assertEquals(List.of("ORIGINAL", "", "EMBED", "OFF"), destination.stream().map(LevelSettingsForm.Field::current).toList());
+        assertEquals(List.of("ON", "ON", "ON", "ON", "OFF"), LevelSettingsForm.NOTICE_DETAILS.fields(reset.settings())
+                .stream().map(LevelSettingsForm.Field::current).toList());
+    }
+
     private static Member member(long guildId, long actorId, boolean manager) {
         Guild guild = proxy(Guild.class, (self, method, args) -> switch (method.getName()) {
             case "getIdLong" -> guildId;
@@ -213,6 +239,11 @@ class LevelSettingsPanelTest {
 
         String firstFormButtonId() {
             return rows.get(1).getComponents().getFirst().asButton().getCustomId();
+        }
+
+        String controlId(String action) {
+            return rows.getLast().getComponents().stream().map(component -> component.asButton().getCustomId())
+                    .filter(id -> id != null && id.endsWith(":" + action)).findFirst().orElseThrow();
         }
 
         SlashCommandInteractionEvent slash(Member actor, String subcommand) {

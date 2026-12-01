@@ -29,7 +29,7 @@ public interface LevelRepository {
     enum NoticeReason {
         LEVEL_UP, DISABLED, CONDITION, NO_REWARD, MEMBER_MISSING, LEVEL_CHANGED, PROFILE_RESET,
         GUILD_UNAVAILABLE, CHANNEL_MISSING, UNSUPPORTED_CHANNEL, CANNOT_SEND, MISSING_EMBED_PERMISSION,
-        DISCORD_PERMISSION, DM_CLOSED, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, SENT
+        DISCORD_PERMISSION, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, SENT
     }
 
     record NoticeResult(long guildId, String eventId, long userId, long channelId, int oldLevel, int newLevel, Instant at,

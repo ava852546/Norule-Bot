@@ -62,7 +62,7 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
     }
 
     public enum RewardMode { STACK, REPLACE }
-    public enum Destination { OFF, ORIGINAL, CHANNEL, DIRECT }
+    public enum Destination { OFF, ORIGINAL, CHANNEL }
     public enum NoticeWhen { EVERY_LEVEL, MILESTONE, SPECIFIC, REWARD }
 
     public record Notification(Destination destination, long channelId, boolean embed, NoticeWhen when,
@@ -75,7 +75,7 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
         public Notification(Destination destination, long channelId, boolean embed, NoticeWhen when,
                             int milestone, int color, String image, boolean mention, String template) {
             this(destination, channelId, embed, when, milestone, color, image, mention, template,
-                    "", false, false, false, false, true, 0, Set.of());
+                    "", true, true, true, true, false, 0, Set.of());
         }
 
         public Notification {
