@@ -775,46 +775,6 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     @Override
-    public SettingsVersion importProfiles(long guildId, long actorId, long revision, String key,
-                                         List<ImportedProfile> profiles, Set<Long> currentMembers, Instant now) {
-        return write(connection -> {
-            SettingsVersion version = settings(connection, guildId);
-            int inserted = execute(connection, """
-                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
-                    VALUES (?, 0, ?, 'MANUAL', ?, 0) ON CONFLICT(guild_id, event_key) DO NOTHING
-                    """, guildId, "import:" + key, now.toEpochMilli());
-            if (inserted == 0) return version;
-            if (revision == 0 || version.revision() != revision) {
-                throw new java.util.ConcurrentModificationException("Level settings changed");
-            }
-            long at = now.toEpochMilli();
-            for (ImportedProfile profile : profiles) {
-                boolean present = currentMembers.contains(profile.userId());
-                if (!present && scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_profiles WHERE guild_id = ? AND user_id = ? AND present = 0)",
-                        guildId, profile.userId()) == 0) {
-                    throw new IllegalArgumentException("Imported member does not belong to this guild");
-                }
-                int level = version.settings().formula().levelFor(profile.total());
-                execute(connection, """
-                        INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level,
-                            present, membership_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                            text_xp = excluded.text_xp, voice_xp = excluded.voice_xp, manual_xp = excluded.manual_xp,
-                            level = excluded.level, updated_at = excluded.updated_at,
-                            present = CASE WHEN excluded.present = 1 AND membership_at < excluded.membership_at THEN 1 ELSE present END,
-                            membership_at = CASE WHEN excluded.present = 1 THEN MAX(membership_at, excluded.membership_at) ELSE membership_at END
-                        """, guildId, profile.userId(), profile.textXp(), profile.voiceXp(), profile.manualXp(), level, present, at, at, at);
-                cancelNotices(connection, guildId, profile.userId(), now, NoticeReason.PROFILE_RESET);
-                execute(connection, "DELETE FROM level_notification_outbox WHERE guild_id = ? AND user_id = ? AND kind = 'NOTIFICATION'", guildId, profile.userId());
-                if (present && version.settings().enabled()) enqueueRoles(connection, guildId, profile.userId(), at);
-            }
-            execute(connection, "UPDATE level_settings SET revision = revision + 1 WHERE guild_id = ?", guildId);
-            audit(connection, guildId, actorId, "xp_import", now, Integer.toString(profiles.size()));
-            return new SettingsVersion(version.settings(), revision + 1);
-        });
-    }
-
-    @Override
     public List<Profile> profiles(long guildId, long afterId, int limit) {
         return read(connection -> {
             List<Profile> result = new ArrayList<>(limit);

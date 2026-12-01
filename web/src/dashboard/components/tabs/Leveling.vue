@@ -29,8 +29,6 @@ const operation = ref<'ADD' | 'REMOVE' | 'SET' | 'RESET'>('ADD')
 const amount = ref(0)
 const rewardRole = ref('')
 const rewardLevel = ref(1)
-const importFile = ref<File>()
-const importRevision = ref('')
 const savedFormula = ref('')
 const noticePreview = ref<LevelNoticePreview>()
 const previewState = ref<'loading' | 'error'>()
@@ -105,11 +103,11 @@ function apiError(error: unknown) {
   if (code === 'LEVELING_CONFIRMATION_REQUIRED') return label('expired', '確認已過期，請重新預覽。')
   if (code === 'LEVELING_MANAGE_ROLES_REQUIRED') return label('role_permission', '這項操作需要管理身分組權限。')
   if (code === 'RATE_LIMITED') return label('rate_limit', '操作過於頻繁，請稍後再試。')
-  if (code === 'INVALID_LEVELING_INPUT') return label('invalid', '請檢查輸入值或匯入檔案。')
+  if (code === 'INVALID_LEVELING_INPUT') return label('invalid_input', '請檢查輸入值。')
   return label('failed', '操作失敗，請稍後再試。')
 }
 
-async function run(action: (request: Request, signal: AbortSignal) => Promise<void>) {
+async function run(action: (request: Request) => Promise<void>) {
   if (busy.value || !dashboard.state.selectedGuildId) return
   const controller = new AbortController()
   currentRequest = controller
@@ -123,7 +121,7 @@ async function run(action: (request: Request, signal: AbortSignal) => Promise<vo
   failed.value = false
   status.value = ''
   try {
-    await action(request, controller.signal)
+    await action(request)
   } catch (error) {
     if (!controller.signal.aborted) {
       failed.value = true
@@ -233,8 +231,6 @@ watch(base, () => {
   selected.value = undefined
   rewardRole.value = ''
   search.value = ''
-  importFile.value = undefined
-  importRevision.value = base.value
   void run(loadView)
 }, { immediate: true })
 function refreshPersistedSettings() {
@@ -319,27 +315,6 @@ function adjust() {
     }))
     members.value = members.value.map(row => row.userId === updated.userId ? updated : row)
     selected.value = updated
-    status.value = label('saved', '已儲存。')
-  })
-}
-
-function setFile(event: Event) { importFile.value = (event.target as HTMLInputElement).files?.[0] }
-
-function importData() {
-  void run(async (request, signal) => {
-    const file = importFile.value
-    const settings = form.value
-    if (!file || !settings) return
-    if (file.size > 400_000) throw new DashboardApiError('', 'INVALID_LEVELING_INPUT')
-    const data = { content: await file.text(), revision: settings.revision, format: file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv' }
-    if (signal.aborted) return
-    const preview = await request<{ token: string; members: number }>('/import/preview', payload('POST', data))
-    if (!window.confirm(t('leveling_import_impact', '將更新 {members} 位成員的累積 XP。確定匯入？', { members: format(preview.members) }))) return
-    await request('/import', payload('POST', { ...data, confirmation: preview.token }))
-    setForm(await request<LevelingSettings>('/settings'))
-    await loadView(request)
-    importFile.value = undefined
-    importRevision.value += ':'
     status.value = label('saved', '已儲存。')
   })
 }
@@ -613,9 +588,8 @@ function olderAudits() {
       </form>
 
       <template v-if="view === 'data'">
-        <DashboardSection :title="label('import_export', '匯入與匯出')">
+        <DashboardSection :title="label('export', '資料匯出')">
           <div class="leveling-tools"><a class="nr-button" :href="`${base}/export?format=csv`">{{ label('export_csv', '匯出 CSV') }}</a><a class="nr-button" :href="`${base}/export?format=json`">{{ label('export_json', '匯出 JSON') }}</a></div>
-          <form class="leveling-tools" @submit.prevent="importData"><label class="nr-field"><span>{{ label('import_file', 'XP 資料檔案（CSV 或 JSON）') }}</span><input :key="importRevision" type="file" accept=".csv,.json" @change="setFile"></label><button type="submit" class="nr-button is-primary" :disabled="busy || !importFile || !form.revision">{{ label('preview_import', '預覽匯入') }}</button></form>
         </DashboardSection>
         <DashboardSection :title="label('audit', '操作紀錄')">
           <p v-if="!audits.length">{{ label('no_audit', '目前沒有操作紀錄。') }}</p>

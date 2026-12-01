@@ -473,20 +473,6 @@ class LevelingServiceTest {
         assertEquals(1, board.total());
     }
 
-    @Test
-    void importIsAtomicAndCannotInsertUsersFromOtherGuilds() {
-        long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
-        var rows = List.of(new LevelRepository.ImportedProfile(1, 20, 90, 100), new LevelRepository.ImportedProfile(2, 20, 70, 120));
-        assertThrows(IllegalArgumentException.class, () -> repository.importProfiles(GUILD, ADMIN, revision, "only-one-valid", rows, Set.of(1L), NOW));
-        assertEquals(0, repository.rank(GUILD, 1).profile().totalXp());
-        var result = repository.importProfiles(GUILD, ADMIN, revision, "confirmed", rows, Set.of(1L, 2L), NOW);
-        assertEquals(revision + 1, result.revision());
-        assertEquals(210, repository.rank(GUILD, 1).profile().totalXp());
-        assertEquals(1, repository.rank(GUILD, 1).profile().level());
-        assertEquals(0, repository.rank(GUILD + 1, 1).profile().totalXp());
-        assertEquals("xp_import", repository.audits(GUILD, Long.MAX_VALUE, 1).getFirst().action());
-    }
-
     private static Award award(long userId, String key, long revision) {
         return new Award(GUILD, userId, 7, Source.TEXT, key, NOW, LocalDate.ofInstant(NOW, ZoneOffset.UTC),
                 150, 3_000, 60, 600, key, revision);

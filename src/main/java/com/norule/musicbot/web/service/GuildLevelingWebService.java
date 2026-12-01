@@ -5,7 +5,6 @@ import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelNotification
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
-import com.norule.musicbot.domain.leveling.LevelRepository.ImportedProfile;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.shorturl.InMemoryRateLimitStore;
@@ -23,15 +22,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -185,13 +181,6 @@ final class GuildLevelingWebService {
                     export(exchange, guildId, service, query.getOrDefault("format", "csv"));
                 }
             }
-            case "import" -> {
-                if (!"POST".equals(method) || (!detail.isEmpty() && !"preview".equals(detail))) {
-                    methodNotAllowed(exchange, "POST");
-                } else {
-                    importData(exchange, guild, actor, service, "preview".equals(detail));
-                }
-            }
             default -> error(exchange, 404, "NOT_FOUND");
         }
     }
@@ -274,7 +263,7 @@ final class GuildLevelingWebService {
         if (body.getLong("revision") != version.revision()) throw new ConcurrentModificationException();
         LevelFormula formula = formula(body.getObject("formula"), version.settings().formula());
         var impact = service.previewFormula(guild, formula);
-        String token = prepareConfirmation(guild, actor, version.revision(), "formula", formula.toString());
+        String token = prepareConfirmation(guild, actor, version.revision(), formula);
         json(exchange, DataObject.empty().put("token", token).put("members", impact.members())
                 .put("increases", impact.increases()).put("decreases", impact.decreases()));
     }
@@ -318,7 +307,7 @@ final class GuildLevelingWebService {
                 formula, proposedText, proposedVoice, ids(body, "excludedChannels", current.excludedChannels()),
                 ids(body, "excludedRoles", current.excludedRoles()), mode, notice, options(object(body, "options"), current.options()));
         if (!formula.equals(current.formula())) {
-            consumeConfirmation(body.getString("confirmation", ""), guildId, actorId, revision, "formula", formula.toString());
+            consumeConfirmation(body.getString("confirmation", ""), guildId, actorId, revision, formula);
         }
         json(exchange, settingsJson(service.saveSettings(guildId, actorId, revision, proposed)));
     }
@@ -401,79 +390,21 @@ final class GuildLevelingWebService {
         }
     }
 
-    private void importData(HttpExchange exchange, Guild guild, Member actor, LevelingService service, boolean preview) throws IOException {
-        DataObject body = body(exchange, 450_000);
-        String format = body.getString("format");
-        String content = body.getString("content");
-        List<ImportedProfile> rows = importedProfiles(format, content);
-        long guildId = guild.getIdLong();
-        long actorId = actor.getIdLong();
-        long revision = body.getLong("revision");
-        if (revision == 0 || service.settings(guildId).revision() != revision) throw new ConcurrentModificationException();
-        String fingerprint = digest(format + '\n' + content);
-        if (preview) {
-            String token = prepareConfirmation(guildId, actorId, revision, "import", fingerprint);
-            json(exchange, DataObject.empty().put("token", token).put("members", rows.size()));
-            return;
-        }
-        String confirmation = body.getString("confirmation", "");
-        consumeConfirmation(confirmation, guildId, actorId, revision, "import", fingerprint);
-        List<Long> ids = rows.stream().map(ImportedProfile::userId).toList();
-        Set<Long> currentMembers = new HashSet<>();
-        for (int first = 0; first < ids.size(); first += 100) {
-            var members = guild.retrieveMembersByIds(ids.subList(first, Math.min(first + 100, ids.size()))).setTimeout(5, TimeUnit.SECONDS).get();
-            members.stream().filter(member -> !member.getUser().isBot()).map(Member::getIdLong).forEach(currentMembers::add);
-        }
-        service.importProfiles(guildId, actorId, revision, confirmation, rows, currentMembers);
-        json(exchange, DataObject.empty().put("members", rows.size()).put("ok", true));
-    }
-
-    private static List<ImportedProfile> importedProfiles(String format, String content) {
-        if (content.startsWith("\ufeff")) content = content.substring(1);
-        List<ImportedProfile> rows = new ArrayList<>();
-        if ("json".equals(format)) {
-            DataArray data = DataObject.fromJson(content).getArray("members");
-            if (data.length() > 1_000) throw new IllegalArgumentException("Too many import rows");
-            for (int i = 0; i < data.length(); i++) {
-                DataObject row = data.getObject(i);
-                rows.add(new ImportedProfile(Long.parseLong(row.getString("userId")), row.getLong("textXp"),
-                        row.getLong("voiceXp"), row.getLong("manualXp")));
-            }
-        } else if ("csv".equals(format)) {
-            List<String> lines = content.lines().toList();
-            if (lines.size() > 1_001 || lines.isEmpty() || !lines.getFirst().equals("user_id,text_xp,voice_xp,manual_xp,total_xp,level,present")) {
-                throw new IllegalArgumentException("Invalid import CSV");
-            }
-            for (String line : lines.subList(1, lines.size())) {
-                String[] columns = line.split(",", -1);
-                if (columns.length != 7) throw new IllegalArgumentException("Invalid import row");
-                rows.add(new ImportedProfile(Long.parseLong(columns[0]), Long.parseLong(columns[1]),
-                        Long.parseLong(columns[2]), Long.parseLong(columns[3])));
-            }
-        } else {
-            throw new IllegalArgumentException("Invalid import format");
-        }
-        if (rows.isEmpty() || rows.stream().map(ImportedProfile::userId).distinct().count() != rows.size()) {
-            throw new IllegalArgumentException("Import is empty or contains duplicate users");
-        }
-        return List.copyOf(rows);
-    }
-
-    private String prepareConfirmation(long guildId, long actorId, long revision, String kind, String fingerprint) {
+    private String prepareConfirmation(long guildId, long actorId, long revision, LevelFormula formula) {
         Instant now = Instant.now();
         synchronized (confirmations) {
             confirmations.values().removeIf(value -> !value.expires().isAfter(now));
             if (confirmations.size() >= 512) throw new IllegalStateException("Leveling confirmation capacity exhausted");
             String token = UUID.randomUUID().toString();
-            confirmations.put(token, new Confirmation(guildId, actorId, revision, kind, fingerprint, now.plusSeconds(120)));
+            confirmations.put(token, new Confirmation(guildId, actorId, revision, formula, now.plusSeconds(120)));
             return token;
         }
     }
 
-    private void consumeConfirmation(String token, long guildId, long actorId, long revision, String kind, String fingerprint) {
+    private void consumeConfirmation(String token, long guildId, long actorId, long revision, LevelFormula formula) {
         Confirmation value = confirmations.get(token);
         if (value == null || value.guildId() != guildId || value.actorId() != actorId || value.revision() != revision
-                || !value.kind().equals(kind) || !value.fingerprint().equals(fingerprint) || !value.expires().isAfter(Instant.now())
+                || !value.formula().equals(formula) || !value.expires().isAfter(Instant.now())
                 || !confirmations.remove(token, value)) {
             throw new ConfirmationRequired();
         }
@@ -641,14 +572,6 @@ final class GuildLevelingWebService {
         owner.sendJson(exchange, status, DataObject.empty().put("errorCode", code));
     }
 
-    private static String digest(String value) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException unavailable) {
-            throw new IllegalStateException("SHA-256 unavailable", unavailable);
-        }
-    }
-
-    private record Confirmation(long guildId, long actorId, long revision, String kind, String fingerprint, Instant expires) {}
+    private record Confirmation(long guildId, long actorId, long revision, LevelFormula formula, Instant expires) {}
     private static final class ConfirmationRequired extends RuntimeException {}
 }

@@ -71,6 +71,8 @@ NoRule Bot 是一款 Discord 多功能機器人，提供音樂播放、歌單管
 
 等級系統預設關閉。伺服器管理員可使用 `/level enable`，也可在 Dashboard 的「等級與經驗值」啟用並設定文字與語音 XP、等級獎勵和升級通知。XP 與等級按伺服器分開累計，停用後會保留既有資料。
 
+管理員可在 Dashboard 的「資料與紀錄」使用「資料匯出」下載 CSV 或 JSON。手動調整 XP 請使用 Dashboard 的「成員」頁面或 Discord 的 `/xp` 指令。
+
 | 指令 | 用途 |
 | --- | --- |
 | `/rank`、`/rank user` | 查看自己或指定成員的等級卡片 |

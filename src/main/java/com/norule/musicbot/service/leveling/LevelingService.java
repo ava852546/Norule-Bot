@@ -156,14 +156,6 @@ public final class LevelingService implements AutoCloseable {
         cache(guildId, repository.resetGuild(guildId, actorId, revision, key, clock.instant()));
     }
 
-    public synchronized void importProfiles(long guildId, long actorId, long revision, String key,
-                                            List<LevelRepository.ImportedProfile> rows, Set<Long> currentMembers) {
-        if (rows.isEmpty() || rows.size() > 1_000 || rows.stream().map(LevelRepository.ImportedProfile::userId).distinct().count() != rows.size()) {
-            throw new IllegalArgumentException("Invalid import size or duplicate members");
-        }
-        cache(guildId, repository.importProfiles(guildId, actorId, revision, key, rows, currentMembers, clock.instant()));
-    }
-
     public List<LevelRepository.Profile> profiles(long guildId, long afterId, int limit) {
         if (afterId < 0 || limit < 1 || limit > 1_000) throw new IllegalArgumentException("Invalid member page");
         return repository.profiles(guildId, afterId, limit);

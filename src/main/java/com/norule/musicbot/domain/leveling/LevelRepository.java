@@ -37,18 +37,6 @@ public interface LevelRepository {
 
     record Audit(long id, long actorId, String action, Instant at, String detail) {}
 
-    record ImportedProfile(long userId, long textXp, long voiceXp, long manualXp) {
-        public ImportedProfile {
-            if (userId < 1 || textXp < 0 || textXp > MAX_XP || voiceXp < 0 || voiceXp > MAX_XP
-                    || manualXp < -2 * MAX_XP || manualXp > MAX_XP || textXp + voiceXp + manualXp < 0
-                    || textXp + voiceXp + manualXp > MAX_XP) {
-                throw new IllegalArgumentException("Invalid imported XP profile");
-            }
-        }
-
-        public long total() { return textXp + voiceXp + manualXp; }
-    }
-
     record Profile(long userId, long textXp, long voiceXp, long manualXp, int level, boolean present) {
         public long totalXp() {
             return textXp + voiceXp + manualXp;
@@ -124,9 +112,6 @@ public interface LevelRepository {
     Profile adjust(long guildId, long actorId, long userId, Adjustment operation, long amount, String key, Instant now);
 
     SettingsVersion resetGuild(long guildId, long actorId, long revision, String key, Instant now);
-
-    SettingsVersion importProfiles(long guildId, long actorId, long revision, String key,
-                                  List<ImportedProfile> profiles, Set<Long> currentMembers, Instant now);
 
     List<Profile> profiles(long guildId, long afterId, int limit);
 

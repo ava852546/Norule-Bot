@@ -3,6 +3,7 @@ package com.norule.musicbot.web.service;
 import com.norule.musicbot.ShortUrlService;
 import com.norule.musicbot.config.BotConfig;
 import com.norule.musicbot.config.GuildSettingsService;
+import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.shorturl.ShortUrlRepository;
@@ -26,6 +27,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -33,32 +35,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class GuildLevelingWebServiceTest {
     @Test
     void dashboardCanRestoreAndPreviewTheSharedDefaultsAndCannotSelectDirectMessages(@TempDir Path temp) throws Exception {
-        var user = proxy(User.class, (self, method, args) -> "alex");
-        var guild = proxy(Guild.class, (self, method, args) -> switch (method.getName()) {
-            case "getId" -> "1";
-            case "getIdLong" -> 1L;
-            case "getName" -> "Test server";
-            case "getChannels", "getThreadChannels" -> List.of();
-            case "getMemberById" -> proxy(Member.class, (member, call, parameters) -> switch (call.getName()) {
-                case "getId" -> "5";
-                case "getIdLong" -> 5L;
-                case "getEffectiveName" -> "Alex";
-                case "getEffectiveAvatarUrl" -> "https://example.com/avatar.png";
-                case "getGuild" -> self;
-                case "getUser" -> user;
-                case "hasPermission" -> ((Permission[]) parameters[0])[0] == Permission.MANAGE_SERVER;
-                default -> throw new AssertionError(call);
-            });
-            default -> throw new AssertionError(method);
-        });
-        var settings = new GuildSettingsService(temp.resolve("guilds"), new BotConfig("", null, "&", false,
-                null, null, null, null, "en", 0, 0, null, null, null, null, null, null, null, null, null, null, null, null, null));
-        var owner = new WebControlServer(proxy(JDA.class, (self, method, args) -> guild), null, settings, null, null,
-                new ShortUrlService(proxy(ShortUrlRepository.class, (self, method, args) -> null)),
-                () -> new WebSettings(false, 60000, "https://example.com", 60, "", "", ""),
-                null, () -> temp.toString(), I18nService.load(temp.resolve("lang"), "en"));
-        owner.sessionManager().sessions().put("test-session", new WebSessionManager.WebSession(
-                "5", "member", "", "", "csrf", System.currentTimeMillis() + 60_000));
+        var owner = createOwner(temp);
         var database = new SqliteDatabase(temp.resolve("leveling.db"));
         try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {
             owner.setLevelingService(leveling);
@@ -97,14 +74,131 @@ class GuildLevelingWebServiceTest {
         }
     }
 
+    @Test
+    void removedImportRoutesPreserveHistoricalXpAndStillAllowExportsAndManualAdjustments(@TempDir Path temp) throws Exception {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var existingRepository = new LevelingSqliteRepository(database);
+        long revision = existingRepository.saveSettings(1, 5, 0, LevelSettings.DEFAULT.withEnabled(true), Instant.EPOCH).revision();
+        try (var connection = database.open(); var statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level, created_at, updated_at)
+                    VALUES (1, 5, 20, 30, 60, 1, 0, 0)
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
+                    VALUES (1, 0, 'import:previous-operation', 'MANUAL', 0, 0)
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO level_audit_logs(guild_id, actor_id, action, occurred_at, detail)
+                    VALUES (1, 5, 'xp_import', 0, '1')
+                    """);
+        }
+
+        var owner = createOwner(temp);
+        try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {
+            owner.setLevelingService(leveling);
+            var route = new GuildSettingsWebService(owner);
+            var payload = DataObject.empty().put("format", "csv").put("revision", revision).put("content",
+                    "user_id,text_xp,voice_xp,manual_xp,total_xp,level,present\r\n5,0,0,0,0,0,true\r\n");
+            for (String formerPath : List.of("/import", "/import/preview", "/import/confirm")) {
+                var exchange = exchange("POST", formerPath, payload);
+                route.handleApiGuildRoute(exchange);
+                assertEquals(404, exchange.responseCode(), formerPath);
+                assertEquals("NOT_FOUND", DataObject.fromJson(exchange.responseBodyUtf8()).getString("errorCode"));
+                assertFalse(exchange.requestBodyOpened(), formerPath);
+            }
+
+            var csv = exchange("GET", "/export?format=csv", null);
+            route.handleApiGuildRoute(csv);
+            assertEquals(200, csv.responseCode());
+            assertEquals("attachment; filename=leveling-1.csv", csv.getResponseHeaders().getFirst("Content-Disposition"));
+            assertEquals("user_id,text_xp,voice_xp,manual_xp,total_xp,level,present\r\n5,20,30,60,110,1,true\r\n",
+                    csv.responseBodyUtf8());
+            var json = exchange("GET", "/export?format=json", null);
+            route.handleApiGuildRoute(json);
+            assertEquals(200, json.responseCode());
+            assertEquals("attachment; filename=leveling-1.json", json.getResponseHeaders().getFirst("Content-Disposition"));
+            var members = DataObject.fromJson(json.responseBodyUtf8()).getArray("members");
+            assertEquals(1, members.length());
+            assertEquals("5", members.getObject(0).getString("userId"));
+            assertEquals(110, members.getObject(0).getLong("totalXp"));
+            assertEquals(1, members.getObject(0).getInt("level"));
+            assertEquals(revision, leveling.settings(1).revision());
+
+            var adjustment = DataObject.empty().put("userId", "5").put("operation", "ADD").put("amount", 25)
+                    .put("requestId", "manual-adjustment");
+            var denied = exchange("POST", "/xp/adjust", adjustment).header("X-CSRF-Token", "invalid");
+            route.handleApiGuildRoute(denied);
+            assertEquals(403, denied.responseCode());
+            var updated = request(route, "POST", "/xp/adjust", adjustment, 200);
+            assertEquals(135, updated.getLong("totalXp"));
+            adjustment.put("amount", -1).put("requestId", "invalid-adjustment");
+            assertEquals("INVALID_LEVELING_INPUT", request(route, "POST", "/xp/adjust", adjustment, 400).getString("errorCode"));
+            var audits = request(route, "GET", "/audit-logs", null, 200).getArray("entries");
+            assertEquals(3, audits.length());
+            assertEquals("xp_add", audits.getObject(0).getString("action"));
+            assertEquals("5", audits.getObject(0).getString("actorId"));
+            assertEquals("xp_import", audits.getObject(1).getString("action"));
+            assertEquals("1", audits.getObject(1).getString("detail"));
+            try (var connection = database.open(); var statement = connection.createStatement();
+                 var transactions = statement.executeQuery("SELECT event_key FROM level_xp_transactions ORDER BY event_key")) {
+                assertTrue(transactions.next());
+                assertEquals("import:previous-operation", transactions.getString(1));
+                assertTrue(transactions.next());
+                assertEquals("manual:manual-adjustment", transactions.getString(1));
+                assertFalse(transactions.next());
+            }
+        } finally {
+            owner.shutdown();
+        }
+    }
+
     private static DataObject request(GuildSettingsWebService route, String method, String path, DataObject payload, int status)
             throws Exception {
-        var exchange = new TestHttpExchange(method, "/api/guild/1/leveling" + path,
-                payload == null ? null : payload.toString().getBytes(StandardCharsets.UTF_8))
-                .header("Cookie", "norule_session=test-session").header("X-CSRF-Token", "csrf");
+        var exchange = exchange(method, path, payload);
         route.handleApiGuildRoute(exchange);
         assertEquals(status, exchange.responseCode(), exchange.responseBodyUtf8());
         return DataObject.fromJson(exchange.responseBodyUtf8());
+    }
+
+    private static TestHttpExchange exchange(String method, String path, DataObject payload) {
+        return new TestHttpExchange(method, "/api/guild/1/leveling" + path,
+                payload == null ? null : payload.toString().getBytes(StandardCharsets.UTF_8))
+                .header("Cookie", "norule_session=test-session").header("X-CSRF-Token", "csrf");
+    }
+
+    private static WebControlServer createOwner(Path temp) throws Exception {
+        var user = proxy(User.class, (self, method, args) -> switch (method.getName()) {
+            case "isBot" -> false;
+            case "getName" -> "alex";
+            default -> throw new AssertionError(method);
+        });
+        var guild = proxy(Guild.class, (self, method, args) -> switch (method.getName()) {
+            case "getId" -> "1";
+            case "getIdLong" -> 1L;
+            case "getName" -> "Test server";
+            case "getChannels", "getThreadChannels" -> List.of();
+            case "getMemberById" -> proxy(Member.class, (member, call, parameters) -> switch (call.getName()) {
+                case "getId" -> "5";
+                case "getIdLong" -> 5L;
+                case "getEffectiveName" -> "Alex";
+                case "getEffectiveAvatarUrl" -> "https://example.com/avatar.png";
+                case "getGuild" -> self;
+                case "getUser" -> user;
+                case "hasPermission" -> ((Permission[]) parameters[0])[0] == Permission.MANAGE_SERVER;
+                default -> throw new AssertionError(call);
+            });
+            default -> throw new AssertionError(method);
+        });
+        var settings = new GuildSettingsService(temp.resolve("guilds"), new BotConfig("", null, "&", false,
+                null, null, null, null, "en", 0, 0, null, null, null, null, null, null, null, null, null, null, null, null, null));
+        var owner = new WebControlServer(proxy(JDA.class, (self, method, args) -> guild), null, settings, null, null,
+                new ShortUrlService(proxy(ShortUrlRepository.class, (self, method, args) -> null)),
+                () -> new WebSettings(false, 60000, "https://example.com", 60, "", "", ""),
+                null, () -> temp.toString(), I18nService.load(temp.resolve("lang"), "en"));
+        owner.sessionManager().sessions().put("test-session", new WebSessionManager.WebSession(
+                "5", "member", "", "", "csrf", System.currentTimeMillis() + 60_000));
+        return owner;
     }
 
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
