@@ -19,6 +19,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +64,10 @@ final class GuildActivityWebService {
 
         Report report;
         try {
-            report = analytics.report(guild.getIdLong(), days, Instant.now());
+            Instant now = Instant.now();
+            report = owner.dashboardReads().read(new DashboardReadCache.Key<Report>(guild.getIdLong(), "activity",
+                    List.of(days, LocalDate.ofInstant(now, ZoneOffset.UTC))), 45,
+                    () -> analytics.report(guild.getIdLong(), days, now));
         } catch (IllegalStateException unavailable) {
             LOGGER.warn("Could not load guild activity (guild {})", guild.getId());
             sendError(exchange, 503, "ANALYTICS_UNAVAILABLE");

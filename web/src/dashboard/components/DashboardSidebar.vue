@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { DashboardTabDefinition } from '../types/dashboard'
+import { dashboardLogout } from '../composables/useDashboardApi'
 import { useDashboard } from '../composables/useDashboard'
 
 const dashboard = useDashboard()
@@ -26,6 +27,7 @@ function requestLogout() {
 }
 
 function logout() {
+  window.addEventListener('pagehide', dashboardLogout, { once: true })
   window.location.assign('/auth/logout')
 }
 </script>

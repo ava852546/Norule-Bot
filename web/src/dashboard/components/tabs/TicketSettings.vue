@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { TicketTranscript } from '../../types/dashboard'
+import { useDashboardRefresh } from '../../composables/useDashboardRefresh'
 import { useDashboard } from '../../composables/useDashboard'
 
 const dashboard = useDashboard()
 const cfg = computed(() => dashboard.state.settings.ticket)
 const sendingPanel = ref(false)
-const historyLoading = ref(false)
+const historyRefresh = useDashboardRefresh({
+  key: () => 'ticket-history:' + dashboard.state.selectedGuildId,
+  requests: () => ['/api/guild/' + dashboard.state.selectedGuildId + '/ticket/transcripts'],
+  busy: () => dashboard.state.historyLoading,
+  refresh: () => dashboard.loadTicketHistory(true),
+})
 const dirty = () => dashboard.markDirty('ticket')
 
 const selectedOption = computed(() => {
@@ -21,11 +27,6 @@ function selectOption(optionId: string) {
 async function sendPanel() {
   sendingPanel.value = true
   try { await dashboard.sendTicketPanel() } finally { sendingPanel.value = false }
-}
-
-async function reloadHistory() {
-  historyLoading.value = true
-  try { await dashboard.loadTicketHistory(true) } finally { historyLoading.value = false }
 }
 
 function formatBytes(size: number) {
@@ -114,7 +115,7 @@ function requestTranscriptDelete(file: TicketTranscript) {
     </DashboardSection>
 
     <DashboardSection :title="dashboard.i18n.t('ticket_group_history_title', '票券歷史紀錄')" :description="dashboard.i18n.t('dashboard_ticket_history_description', '下載或刪除由票券系統產生的對話紀錄。')">
-      <template #actions><button type="button" class="nr-button is-secondary" :disabled="historyLoading" @click="reloadHistory">{{ historyLoading ? dashboard.i18n.t('dashboard_loading', '載入中…') : dashboard.i18n.t('loadTicketHistoryBtn', '重新載入歷史') }}</button></template>
+      <template #actions><button type="button" class="nr-button is-secondary" :disabled="historyRefresh.disabled.value" @click="historyRefresh.run">{{ historyRefresh.label(dashboard.i18n.t('loadTicketHistoryBtn', '重新載入歷史')) }}</button></template>
       <p class="nr-history-meta">{{ dashboard.i18n.t('ticket_history_meta', '共 {count} 份紀錄・保留 {days} 天・本次清理 {cleaned} 份', { count: dashboard.state.ticketHistory.length, days: dashboard.state.ticketHistoryRetentionDays, cleaned: dashboard.state.ticketHistoryCleaned }) }}</p>
       <div v-if="dashboard.state.ticketHistory.length" class="nr-history-list">
         <article v-for="file in dashboard.state.ticketHistory" :key="file.name">

@@ -8,11 +8,15 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public final class WelcomePreviewService {
     private final WebControlServer owner;
@@ -82,19 +86,25 @@ public final class WelcomePreviewService {
         String thumbnailUrl = owner.sanitizeWelcomeUrl(welcome.getThumbnailUrl());
         String imageUrl = owner.sanitizeWelcomeUrl(welcome.getImageUrl());
         try {
-            channel.sendMessageEmbeds(owner.buildWelcomeEmbed(guild, user, title, message, thumbnailUrl, imageUrl).build()).complete();
-        } catch (Exception firstError) {
             try {
-                channel.sendMessageEmbeds(owner.buildWelcomeEmbed(guild, user, title, message, null, null).build()).complete();
-            } catch (Exception secondError) {
-                owner.sendJson(exchange, 500, DataObject.empty().put("error", owner.previewWelcomeSendFailed(lang)));
-                return;
+                sendPreview(channel, owner.buildWelcomeEmbed(guild, user, title, message, thumbnailUrl, imageUrl).build());
+            } catch (ErrorResponseException rejected) {
+                if (rejected.getErrorResponse() != ErrorResponse.INVALID_FORM_BODY
+                        || thumbnailUrl == null && imageUrl == null) throw rejected;
+                sendPreview(channel, owner.buildWelcomeEmbed(guild, user, title, message, null, null).build());
             }
+        } catch (RuntimeException failure) {
+            owner.sendJson(exchange, 500, DataObject.empty().put("error", owner.previewWelcomeSendFailed(lang)));
+            return;
         }
 
         owner.sendJson(exchange, 200, DataObject.empty()
                 .put("ok", true)
                 .put("message", owner.previewWelcomeSent(lang, channel.getAsMention())));
+    }
+
+    private void sendPreview(TextChannel channel, MessageEmbed embed) {
+        owner.awaitDashboardDiscord(channel.sendMessageEmbeds(embed).timeout(10, TimeUnit.SECONDS).submit(), 10);
     }
 }
 

@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { dashboardApi } from '../../composables/useDashboardApi'
+import { dashboardApi, dashboardDownload } from '../../composables/useDashboardApi'
+import { dashboardErrorMessage, useDashboardRefresh } from '../../composables/useDashboardRefresh'
 import { useDashboard } from '../../composables/useDashboard'
 import type { ActivityCounts, GuildActivityReport } from '../../types/dashboard'
 
 const dashboard = useDashboard()
 const { t } = dashboard.i18n
 const days = ref(90)
-const refresh = ref(0)
 const report = ref<GuildActivityReport | null>(null)
 const loading = ref(false)
-const failed = ref(false)
-const exportFailed = ref(false)
+const failed = ref('')
+const exportFailed = ref('')
 const exportRequest = ref<AbortController | null>(null)
 const trend = ref<'activeMembers' | 'membership'>('activeMembers')
 const hourMetric = ref<keyof ActivityCounts>('messages')
@@ -35,25 +35,61 @@ const percent = computed(() => new Intl.NumberFormat(dashboard.i18n.state.langua
   style: 'percent', maximumFractionDigits: 1,
 }))
 
-watch([reportUrl, refresh], async ([url], _, onCleanup) => {
+const loadedUrl = ref('')
+let currentRequest: AbortController | undefined
+const exportUrl = computed(() => reportUrl.value + '&format=csv')
+
+async function load(fresh = false) {
+  if (!guildId.value) return
+  currentRequest?.abort()
   const request = new AbortController()
-  onCleanup(() => request.abort())
-  exportRequest.value?.abort()
-  report.value = null
-  failed.value = false
-  exportFailed.value = false
+  currentRequest = request
+  const url = reportUrl.value
+  failed.value = ''
   loading.value = true
   try {
-    const result = await dashboardApi<GuildActivityReport>(url, { signal: request.signal })
-    if (!request.signal.aborted) report.value = result
-  } catch {
-    if (!request.signal.aborted) failed.value = true
+    const result = await dashboardApi<GuildActivityReport>(url, { signal: request.signal, fresh })
+    if (!request.signal.aborted) {
+      report.value = result
+      loadedUrl.value = url
+    }
+  } catch (error) {
+    if (!request.signal.aborted) failed.value = dashboardErrorMessage(error,
+      t('analytics_load_failed', '目前無法載入活動資料，請稍後重新載入。'))
   } finally {
-    if (!request.signal.aborted) loading.value = false
+    if (currentRequest === request) loading.value = false
   }
-}, { immediate: true })
+}
 
-onBeforeUnmount(() => exportRequest.value?.abort())
+watch(reportUrl, (_url, old) => {
+  currentRequest?.abort()
+  exportRequest.value?.abort()
+  exportFailed.value = ''
+  if (old && old.split('?')[0] !== reportUrl.value.split('?')[0]) {
+    report.value = null
+    loadedUrl.value = ''
+  }
+  void load()
+}, { immediate: true, flush: 'sync' })
+
+const refresh = useDashboardRefresh({
+  key: () => 'activity:' + guildId.value,
+  requests: () => [reportUrl.value],
+  busy: () => loading.value,
+  refresh: () => load(true),
+})
+const csv = useDashboardRefresh({
+  key: () => 'activity-export:' + guildId.value,
+  requests: () => [exportUrl.value],
+  busy: () => exportRequest.value !== null,
+  refresh: download,
+  cooldownMs: 0,
+})
+
+onBeforeUnmount(() => {
+  currentRequest?.abort()
+  exportRequest.value?.abort()
+})
 
 const dailyPeak = computed(() => Math.max(0, ...(report.value?.daily ?? []).map((day) =>
   trend.value === 'membership' ? Math.max(day.joined, day.left) : day.activeMembers,
@@ -98,27 +134,17 @@ function retentionRate(retained: number, eligible: number) {
 
 async function download() {
   const lastDay = report.value?.daily.at(-1)?.date
-  if (!lastDay || exportRequest.value) return
-  const selectedGuild = guildId.value
+  if (!lastDay || exportRequest.value || loadedUrl.value !== reportUrl.value) return
   const request = new AbortController()
   exportRequest.value = request
-  exportFailed.value = false
+  exportFailed.value = ''
   try {
-    const response = await fetch(`${reportUrl.value}&format=csv`, { signal: request.signal, credentials: 'same-origin' })
-    if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/csv')) throw new Error()
-    const file = await response.blob()
-    if (request.signal.aborted) return
-    const url = URL.createObjectURL(file)
-    const link = document.createElement('a')
-    link.href = url
-    const serverName = response.headers.get('Content-Disposition')?.match(/filename="(activity-[\d-]+\.csv)"/)?.[1]
-    link.download = serverName ?? `activity-${selectedGuild}-${lastDay}.csv`
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  } catch {
-    if (!request.signal.aborted) exportFailed.value = true
+    await dashboardDownload(exportUrl.value, ['activity', guildId.value, lastDay].join('-') + '.csv', request.signal)
+  } catch (error) {
+    if (!request.signal.aborted) exportFailed.value = dashboardErrorMessage(error,
+      t('analytics_export_failed', 'CSV 匯出失敗，請再試一次。'))
   } finally {
-    exportRequest.value = null
+    if (exportRequest.value === request) exportRequest.value = null
   }
 }
 </script>
@@ -134,18 +160,19 @@ async function download() {
           </option>
         </select>
       </label>
-      <button type="button" class="nr-button is-secondary" :disabled="loading" @click="refresh++">
-        {{ t('dashboard_reload_section', '重新載入') }}
+      <button type="button" class="nr-button is-secondary" :disabled="refresh.disabled.value" @click="refresh.run">
+        {{ refresh.label(t('dashboard_reload_section', '重新載入')) }}
       </button>
-      <button type="button" class="nr-button is-primary" :disabled="!report || !!exportRequest" @click="download">
-        {{ t('analytics_export', '匯出 CSV') }}
+      <button type="button" class="nr-button is-primary" :disabled="!report || loading || loadedUrl !== reportUrl || csv.disabled.value" @click="csv.run">
+        {{ csv.label(t('analytics_export', '匯出 CSV')) }}
       </button>
     </div>
-    <p v-if="exportFailed" role="alert">{{ t('analytics_export_failed', 'CSV 匯出失敗，請再試一次。') }}</p>
+    <p v-if="exportFailed" role="alert">{{ exportFailed }}</p>
     <p v-if="loading" role="status">{{ t('analytics_loading', '正在載入活動資料…') }}</p>
-    <p v-else-if="failed" role="alert">{{ t('analytics_load_failed', '目前無法載入活動資料，請稍後重新載入。') }}</p>
+    <p v-if="failed" role="alert">{{ failed }}</p>
+    <p v-if="report && loadedUrl !== reportUrl" role="status">{{ t('dashboard_previous_result', '目前顯示上一次成功載入的報表。') }}</p>
 
-    <template v-else-if="report">
+    <template v-if="report">
       <p class="activity-note">
         {{ t('analytics_coverage', '以 {timezone} 統計，包含今天的部分資料。歷史訊息可回溯，其他指標自啟用後開始累計。', { timezone: report.timezone }) }}
       </p>

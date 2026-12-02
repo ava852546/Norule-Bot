@@ -1,4 +1,4 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import type {
   BotProfile,
   DashboardSettings,
@@ -10,7 +10,8 @@ import type {
   ToastMessage,
   UserProfile,
 } from '../types/dashboard'
-import { dashboardApi } from './useDashboardApi'
+import { DashboardApiError, dashboardApi, dashboardGuildChanged, dashboardSessionChanged, dashboardSignedOut } from './useDashboardApi'
+import { dashboardErrorMessage, isDashboardAbort } from './useDashboardRefresh'
 import { useDashboardI18n } from './useDashboardI18n'
 
 function createDefaultTicketOption(overrides: Partial<TicketOption> = {}): TicketOption {
@@ -159,6 +160,9 @@ function createDashboardStore() {
     authenticated: false,
     loadingGuilds: false,
     loadingSection: false,
+    loadingMetadata: false,
+    historyLoading: false,
+    enabledFeatureCount: null as number | null,
     saving: false,
     sidebarOpen: false,
     guildDirectoryOpen: false,
@@ -185,6 +189,17 @@ function createDashboardStore() {
     selectedTicketOptionId: 'general',
   })
 
+  let guildRequest: AbortController | undefined
+  let sectionRequest: AbortController | undefined
+  let overviewRequest: AbortController | undefined
+  let metadataRequest: AbortController | undefined
+  let ticketRequest: AbortController | undefined
+  let guildListRequest: Promise<void> | undefined
+  let accountRevision = 0
+  const dirtyVersions = new Map<DashboardTab, number>()
+  const sectionLoadedAt = new Map<DashboardTab, number>()
+  const metadataLoadedAt = new Map<string, number>()
+  const draftChecks = new Set<() => boolean>()
   const manageableGuilds = computed(() => state.guilds.filter((guild) => guild.botInGuild))
   const invitationalGuilds = computed(() => state.guilds.filter((guild) => !guild.botInGuild))
   const currentGuild = computed(() => state.guilds.find((guild) => guild.id === state.selectedGuildId) || null)
@@ -211,6 +226,7 @@ function createDashboardStore() {
   function markDirty(section: DashboardTab) {
     if (!state.loadedSections.has(section)) return
     state.dirtySections.add(section)
+    dirtyVersions.set(section, (dirtyVersions.get(section) ?? 0) + 1)
   }
 
   function markClean(section: DashboardTab) {
@@ -269,7 +285,7 @@ function createDashboardStore() {
       || ''
   }
 
-  function applyLanguageDefaults() {
+  function applyLanguageDefaults(section?: DashboardTab) {
     const mappings: Array<[keyof DashboardSettings['notifications'], string]> = [
       ['memberJoinTitle', 'notifications_default_member_join_title'],
       ['memberJoinMessage', 'notifications_default_member_join'],
@@ -278,7 +294,7 @@ function createDashboardStore() {
       ['voiceLeaveMessage', 'notifications_default_voice_leave'],
       ['voiceMoveMessage', 'notifications_default_voice_move'],
     ]
-    for (const [field, key] of mappings) {
+    for (const [field, key] of section && section !== 'notifications' ? [] : mappings) {
       const current = String(state.settings.notifications[field] || '').trim()
       const knownDefaults = new Set(['zh-TW', 'zh-CN', 'en'].map((lang) => i18n.bundleText(lang, key)).filter(Boolean))
       if (!current || knownDefaults.has(current)) {
@@ -289,7 +305,7 @@ function createDashboardStore() {
       ['panelTitle', 'ticket_default_panel_title'],
       ['panelDescription', 'ticket_default_panel_desc'],
     ]
-    for (const [field, key] of ticketDefaults) {
+    for (const [field, key] of section && section !== 'ticket' ? [] : ticketDefaults) {
       const current = String(state.settings.ticket[field] || '').trim()
       const knownDefaults = new Set(['zh-TW', 'zh-CN', 'en'].map((lang) => i18n.bundleText(lang, key)).filter(Boolean))
       if (!current || knownDefaults.has(current)) {
@@ -298,157 +314,262 @@ function createDashboardStore() {
     }
   }
 
-  async function loadInitialSettings() {
-    if (!state.selectedGuildId) return
-    const guildId = state.selectedGuildId
-    const section = isIndependentTab(state.currentTab) ? 'general' : state.currentTab
-    state.loadingSection = true
+  function showError(error: unknown, key: string, fallback: string) {
+    if (isDashboardAbort(error)) return
+    const message = dashboardErrorMessage(error, i18n.t(key, fallback))
+    setStatus(message)
+    toast(message, 'error')
+  }
+
+  function resetGuild(guildId = '') {
+    guildRequest?.abort()
+    sectionRequest?.abort()
+    metadataRequest?.abort()
+    overviewRequest?.abort()
+    ticketRequest?.abort()
+    guildRequest = guildId ? new AbortController() : undefined
+    state.selectedGuildId = guildId
+    state.settings = createDefaultSettings()
+    state.enabledFeatureCount = null
+    state.textChannels = []
+    state.voiceChannels = []
+    state.roles = []
+    state.loadingSection = false
+    state.loadingMetadata = false
+    state.historyLoading = false
+    state.loadedSections.clear()
+    state.dirtySections.clear()
+    dirtyVersions.clear()
+    sectionLoadedAt.clear()
+    metadataLoadedAt.clear()
+    resetTicketHistory()
+  }
+
+  function registerDraft(check: () => boolean) {
+    draftChecks.add(check)
+    return () => { draftChecks.delete(check) }
+  }
+
+  function confirmIndependentDrafts() {
+    return ![...draftChecks].some(check => check())
+      || window.confirm(i18n.t('dashboard_discard_draft', '有尚未儲存的設定，確定要捨棄嗎？'))
+  }
+
+  async function checkSession() {
+    const revision = accountRevision
     try {
-      const data = await dashboardApi<Partial<DashboardSettings>>(`/api/guild/${guildId}/settings`)
-      if (guildId !== state.selectedGuildId) return
-      mergeSettings(data)
-      state.loadedSections.add(section)
-      markClean(section)
-      applyLanguageDefaults()
-      setStatus(i18n.t('settingsLoaded', '設定已載入'))
+      const user = await dashboardApi<UserProfile>('/api/me')
+      if (revision !== accountRevision) return
+      const needsGuilds = !state.authenticated
+      state.user = user
+      state.authenticated = true
+      if (needsGuilds) await loadGuilds()
     } catch (error) {
-      const message = error instanceof Error ? error.message : i18n.t('dashboard_load_settings_failed', '載入設定失敗')
-      setStatus(message)
-      toast(message, 'error')
-    } finally {
-      if (guildId === state.selectedGuildId) state.loadingSection = false
+      if (revision !== accountRevision) return
+      if (!(error instanceof DashboardApiError && error.status === 401)) {
+        showError(error, 'dashboard_load_guilds_failed', '伺服器清單載入失敗')
+      }
     }
   }
 
+  watch(dashboardSessionChanged, () => {
+    accountRevision++
+    state.authenticated = false
+    state.user = null
+    state.guilds = []
+    guildListRequest = undefined
+    state.loadingGuilds = false
+    state.saving = false
+    resetGuild()
+    if (!dashboardSignedOut.value) void checkSession()
+  })
+
+  watch(dashboardGuildChanged, ({ guild }) => {
+    if (guild !== state.selectedGuildId) return
+    sectionLoadedAt.clear()
+    metadataLoadedAt.clear()
+    state.ticketHistoryLoaded = false
+  })
+
   async function initialize() {
     if (state.initialized) return
-    await i18n.initializeI18n()
     try {
+      await i18n.initializeI18n()
       try {
         state.bot = await dashboardApi<BotProfile>('/api/bot')
       } catch {
         state.bot = null
       }
-      try {
-        state.user = await dashboardApi<UserProfile>('/api/me')
-        state.authenticated = true
-      } catch {
-        state.authenticated = false
-      }
-      if (state.authenticated) {
-        try {
-          await loadGuilds()
-        } catch (error) {
-          const message = error instanceof Error ? error.message : i18n.t('dashboard_load_guilds_failed', '伺服器清單載入失敗')
-          setStatus(message)
-          toast(message, 'error')
-        }
-      }
+      await checkSession()
     } finally {
       state.authenticating = false
       state.initialized = true
     }
   }
 
-  async function loadGuilds() {
+  async function loadGuilds(fresh = false, refreshOverview = false) {
+    if (guildListRequest) return guildListRequest
+    const revision = accountRevision
     state.loadingGuilds = true
+    const request = (async () => {
+      try {
+        const response = await dashboardApi<{ guilds: GuildSummary[] }>('/api/guilds', { fresh })
+        if (revision !== accountRevision) return
+        state.guilds = response.guilds || []
+        if (currentGuild.value?.botInGuild) {
+          if (refreshOverview && state.atHome) await loadOverview(true)
+          return
+        }
+        const requestedGuild = new URLSearchParams(window.location.search).get('guild') || ''
+        const firstGuild = manageableGuilds.value.find(guild => guild.id === requestedGuild) || manageableGuilds.value[0]
+        if (firstGuild) await selectGuild(firstGuild.id, { confirm: false })
+        else resetGuild()
+      } catch (error) {
+        if (revision === accountRevision) showError(error, 'dashboard_load_guilds_failed', '伺服器清單載入失敗')
+      } finally {
+        if (revision === accountRevision) {
+          state.loadingGuilds = false
+          guildListRequest = undefined
+        }
+      }
+    })()
+    guildListRequest = request
+    return request
+  }
+
+  async function loadOverview(fresh = false) {
+    if (!state.selectedGuildId) return
+    overviewRequest?.abort()
+    const request = new AbortController()
+    overviewRequest = request
     try {
-      const response = await dashboardApi<{ guilds: GuildSummary[] }>('/api/guilds')
-      state.guilds = response.guilds || []
-      const requestedGuild = new URLSearchParams(window.location.search).get('guild') || ''
-      const firstGuild = manageableGuilds.value.find((guild) => guild.id === requestedGuild)
-        || manageableGuilds.value[0]
-      if (firstGuild) await selectGuild(firstGuild.id, { confirm: false })
-    } finally {
-      state.loadingGuilds = false
+      const data = await dashboardApi<{ enabledFeatureCount: number }>(
+        `/api/guild/${state.selectedGuildId}/settings/overview`, { signal: request.signal, fresh },
+      )
+      if (!request.signal.aborted) state.enabledFeatureCount = data.enabledFeatureCount
+    } catch (error) {
+      if (!request.signal.aborted) showError(error, 'dashboard_load_settings_failed', '載入設定失敗')
     }
   }
 
-  async function loadGuildMetadata() {
-    if (!state.selectedGuildId) return
-    const guildId = state.selectedGuildId
-    const [channelsResult, rolesResult] = await Promise.allSettled([
-      dashboardApi<{ textChannels: DiscordOption[]; voiceChannels: DiscordOption[] }>(`/api/guild/${guildId}/channels`),
-      dashboardApi<{ roles: DiscordOption[] }>(`/api/guild/${guildId}/roles`),
-    ])
-    if (guildId !== state.selectedGuildId) return
-    if (channelsResult.status === 'fulfilled') {
-      state.textChannels = channelsResult.value.textChannels || []
-      state.voiceChannels = channelsResult.value.voiceChannels || []
-    }
-    if (rolesResult.status === 'fulfilled') {
-      state.roles = rolesResult.value.roles || []
-    }
-    const failed = [channelsResult, rolesResult].find((result) => result.status === 'rejected')
-    if (failed?.status === 'rejected') throw failed.reason
+  function metadataUrls(tab: DashboardTab) {
+    if (['general', 'analytics', 'selfRole'].includes(tab)) return []
+    const base = `/api/guild/${state.selectedGuildId}`
+    return [`${base}/channels`, ...(['ticket', 'leveling'].includes(tab) ? [`${base}/roles`] : [])]
+  }
+
+  async function loadGuildMetadata(tab: DashboardTab, fresh = false) {
+    metadataRequest?.abort()
+    const request = new AbortController()
+    metadataRequest = request
+    const urls = metadataUrls(tab).filter(url => fresh || Date.now() - (metadataLoadedAt.get(url) ?? 0) >= 60_000)
+    state.loadingMetadata = urls.length > 0
+    await Promise.all(urls.map(async url => {
+      try {
+        const result = await dashboardApi<{ textChannels?: DiscordOption[]; voiceChannels?: DiscordOption[]; roles?: DiscordOption[] }>(
+          url, { signal: request.signal, fresh },
+        )
+        if (request.signal.aborted) return
+        if (result.textChannels) state.textChannels = result.textChannels
+        if (result.voiceChannels) state.voiceChannels = result.voiceChannels
+        if (result.roles) state.roles = result.roles
+        metadataLoadedAt.set(url, Date.now())
+      } catch (error) {
+        if (!request.signal.aborted) showError(error, 'dashboard_load_settings_failed', '載入設定失敗')
+      }
+    }))
+    if (metadataRequest === request) state.loadingMetadata = false
   }
 
   async function selectGuild(guildId: string, options: { confirm?: boolean } = {}) {
-    if (state.loadingSection || state.saving) return
-    if (!guildId || guildId === state.selectedGuildId && state.loadedSections.size > 0) return
-    if (options.confirm !== false && !confirmDiscard()) return
-    state.selectedGuildId = guildId
-    state.settings = createDefaultSettings()
-    state.loadedSections.clear()
-    state.dirtySections.clear()
-    resetTicketHistory()
+    if (state.saving || !guildId || guildId === state.selectedGuildId) return
+    if (options.confirm !== false && (!confirmDiscard() || !confirmIndependentDrafts())) return
+    resetGuild(guildId)
     const url = new URL(window.location.href)
     url.searchParams.set('guild', guildId)
     history.replaceState(null, '', url)
-    await loadGuildMetadata().catch((error: Error) => setStatus(error.message))
-    await loadInitialSettings()
     state.guildDirectoryOpen = false
+    if (state.atHome) await loadOverview()
+    else await loadCurrentTab()
   }
 
   function isIndependentTab(tab: DashboardTab) {
     return tab === 'analytics' || tab === 'selfRole' || tab === 'leveling'
   }
 
+  async function loadCurrentTab(fresh = false) {
+    if (!state.selectedGuildId) return
+    const tab = state.currentTab
+    await Promise.all([
+      loadSection(tab, fresh),
+      tab === 'leveling' ? undefined : loadGuildMetadata(tab, fresh),
+      tab === 'ticket' && !fresh ? loadTicketHistory() : undefined,
+    ])
+  }
+
   async function switchTab(tab: DashboardTab) {
-    if (state.loadingSection || state.saving) return
+    if (state.saving) return
+    if (!state.atHome && state.currentTab === tab) return
+    if (!confirmIndependentDrafts()) return
+    sectionRequest?.abort()
+    overviewRequest?.abort()
+    metadataRequest?.abort()
+    ticketRequest?.abort()
+    state.loadingSection = false
+    state.loadingMetadata = false
+    state.historyLoading = false
     state.atHome = false
     state.currentTab = tab
     state.sidebarOpen = false
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}#${tab}`)
-    if (!isIndependentTab(tab) && state.selectedGuildId && !state.loadedSections.has(tab)) {
-      await loadSection(tab)
-    }
-    if (tab === 'ticket' && !state.ticketHistoryLoaded) {
-      await loadTicketHistory().catch(() => undefined)
-    }
+    await loadCurrentTab()
   }
 
   function openHome() {
+    if (state.atHome || state.saving || !confirmIndependentDrafts()) return
+    sectionRequest?.abort()
+    ticketRequest?.abort()
+    metadataRequest?.abort()
+    state.loadingSection = false
+    state.loadingMetadata = false
+    state.historyLoading = false
     state.atHome = true
     state.sidebarOpen = false
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}#home`)
     window.scrollTo({ top: 0, behavior: 'smooth' })
+    void loadOverview()
   }
 
-  async function loadSection(section: DashboardTab, force = false) {
-    if (isIndependentTab(section) || !state.selectedGuildId || state.loadingSection) return
-    if (!force && state.loadedSections.has(section)) return
-    if (force && state.dirtySections.has(section) && !confirmDiscard([section])) return
+  async function loadSection(section: DashboardTab, fresh = false) {
+    if (isIndependentTab(section) || !state.selectedGuildId) return
+    if (!fresh && (state.dirtySections.has(section)
+      || Date.now() - (sectionLoadedAt.get(section) ?? 0) < 15_000)) return
+    sectionRequest?.abort()
+    const request = new AbortController()
+    sectionRequest = request
+    const revision = dirtyVersions.get(section)
     state.loadingSection = true
     try {
-      const data = await dashboardApi<Partial<DashboardSettings>>(`/api/guild/${state.selectedGuildId}/settings/${section}`)
+      const data = await dashboardApi<Partial<DashboardSettings>>(
+        `/api/guild/${state.selectedGuildId}/settings/${section}`, { signal: request.signal, fresh },
+      )
+      if (request.signal.aborted || revision !== dirtyVersions.get(section)) return
       mergeSettings(data)
       state.loadedSections.add(section)
+      sectionLoadedAt.set(section, Date.now())
       markClean(section)
-      applyLanguageDefaults()
+      applyLanguageDefaults(section)
       setStatus(i18n.t('settingsLoaded', '設定已載入'))
     } catch (error) {
-      const message = error instanceof Error ? error.message : i18n.t('dashboard_load_settings_failed', '載入設定失敗')
-      setStatus(message)
-      toast(message, 'error')
+      if (!request.signal.aborted) showError(error, 'dashboard_load_settings_failed', '載入設定失敗')
     } finally {
-      state.loadingSection = false
+      if (sectionRequest === request) state.loadingSection = false
     }
   }
 
-  function buildSavePayload(): Partial<DashboardSettings> {
+  function buildSavePayload(sections: DashboardTab[]): Partial<DashboardSettings> {
     const payload: Partial<DashboardSettings> = {}
-    for (const section of state.loadedSections) {
+    for (const section of sections) {
       if (section === 'general') payload.language = state.settings.language
       if (section === 'notifications') payload.notifications = clone(state.settings.notifications)
       if (section === 'welcome') payload.welcome = clone(state.settings.welcome)
@@ -467,18 +588,28 @@ function createDashboardStore() {
   }
 
   async function saveSettings(): Promise<boolean> {
-    if (!state.selectedGuildId || state.saving) return false
+    if (!state.selectedGuildId || state.saving || state.loadingSection) return false
+    const sections = [...state.dirtySections]
+    if (!sections.length) return true
+    const versions = new Map(dirtyVersions)
+    const revision = accountRevision
     state.saving = true
     try {
       const result = await dashboardApi<{ privateRoomWarning?: string }>(`/api/guild/${state.selectedGuildId}/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildSavePayload()),
+        body: JSON.stringify(buildSavePayload(sections)),
+        signal: guildRequest?.signal,
       })
-      const loaded = [...state.loadedSections]
-      state.loadedSections.clear()
-      state.dirtySections.clear()
-      for (const section of loaded) await loadSection(section, true)
+      if (revision !== accountRevision) return false
+      for (const section of sections) {
+        if (versions.get(section) !== dirtyVersions.get(section)) continue
+        markClean(section)
+        sectionLoadedAt.delete(section)
+      }
+      state.enabledFeatureCount = null
+      if (state.atHome) await loadOverview(true)
+      else if (!state.dirtySections.has(state.currentTab)) await loadSection(state.currentTab, true)
       if (result.privateRoomWarning) {
         setStatus(result.privateRoomWarning)
         toast(result.privateRoomWarning, 'error')
@@ -519,36 +650,43 @@ function createDashboardStore() {
 
   async function sendWelcomePreview() {
     if (!state.selectedGuildId) return
+    const signal = guildRequest?.signal
     try {
       const result = await dashboardApi<{ message?: string }>(`/api/guild/${state.selectedGuildId}/welcome/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ welcome: state.settings.welcome }),
+        signal,
       })
+      if (signal?.aborted) return
       toast(result.message || i18n.t('welcomePreviewSent', '歡迎訊息預覽已送出'), 'success')
     } catch (error) {
-      toast(error instanceof Error ? error.message : i18n.t('welcomePreviewSendFailed', '預覽傳送失敗'), 'error')
+      showError(error, 'welcomePreviewSendFailed', '預覽傳送失敗')
     }
   }
 
   async function resetNumberChainProgress() {
     if (!state.selectedGuildId) return
+    const signal = guildRequest?.signal
     try {
-      const result = await dashboardApi<{ nextNumber: number }>(`/api/guild/${state.selectedGuildId}/number-chain/reset`, { method: 'POST' })
+      const result = await dashboardApi<{ nextNumber: number }>(`/api/guild/${state.selectedGuildId}/number-chain/reset`, { method: 'POST', signal })
+      if (signal?.aborted) return
       state.settings.numberChain.nextNumber = result.nextNumber ?? 1
       toast(i18n.t('numberChainResetSuccess', '數字接龍進度已重設'), 'success')
     } catch (error) {
-      toast(error instanceof Error ? error.message : i18n.t('numberChainResetFailed', '重設失敗'), 'error')
+      showError(error, 'numberChainResetFailed', '重設失敗')
     }
   }
 
   async function sendTicketPanel() {
     if (!state.selectedGuildId) return
+    const signal = guildRequest?.signal
     try {
-      const result = await dashboardApi<{ message?: string }>(`/api/guild/${state.selectedGuildId}/ticket/panel`, { method: 'POST' })
+      const result = await dashboardApi<{ message?: string }>(`/api/guild/${state.selectedGuildId}/ticket/panel`, { method: 'POST', signal })
+      if (signal?.aborted) return
       toast(result.message || i18n.t('ticketPanelSent', '票券面板已送出'), 'success')
     } catch (error) {
-      toast(error instanceof Error ? error.message : i18n.t('ticketPanelSendFailed', '票券面板傳送失敗'), 'error')
+      showError(error, 'ticketPanelSendFailed', '票券面板傳送失敗')
     }
   }
 
@@ -560,34 +698,42 @@ function createDashboardStore() {
     state.pendingTranscriptDelete = ''
   }
 
-  async function loadTicketHistory(force = false) {
-    if (!state.selectedGuildId || state.ticketHistoryLoaded && !force) return
+  async function loadTicketHistory(fresh = false) {
+    if (!state.selectedGuildId || state.historyLoading || state.ticketHistoryLoaded && !fresh) return
+    ticketRequest?.abort()
+    const request = new AbortController()
+    ticketRequest = request
+    state.historyLoading = true
     try {
       const result = await dashboardApi<{ files: TicketTranscript[]; retentionDays: number; cleaned: number }>(
-        `/api/guild/${state.selectedGuildId}/ticket/transcripts`,
+        `/api/guild/${state.selectedGuildId}/ticket/transcripts`, { signal: request.signal, fresh },
       )
+      if (request.signal.aborted) return
       state.ticketHistory = result.files || []
       state.ticketHistoryRetentionDays = Number(result.retentionDays || 90)
       state.ticketHistoryCleaned = Number(result.cleaned || 0)
       state.ticketHistoryLoaded = true
     } catch (error) {
-      toast(error instanceof Error ? error.message : i18n.t('ticket_history_load_failed', '歷史紀錄載入失敗'), 'error')
-      throw error
+      if (!request.signal.aborted) showError(error, 'ticket_history_load_failed', '歷史紀錄載入失敗')
+    } finally {
+      if (ticketRequest === request) state.historyLoading = false
     }
   }
 
   async function deleteTranscript(file: TicketTranscript) {
     if (!state.selectedGuildId || !file.name) return
+    const signal = guildRequest?.signal
     try {
       const result = await dashboardApi<{ message?: string }>(
         `/api/guild/${state.selectedGuildId}/ticket/transcript/${encodeURIComponent(file.name)}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', signal },
       )
+      if (signal?.aborted) return
       state.ticketHistory = state.ticketHistory.filter((item) => item.name !== file.name)
       state.pendingTranscriptDelete = ''
       toast(result.message || i18n.t('ticket_history_delete_success', '歷史紀錄已刪除'), 'success')
     } catch (error) {
-      toast(error instanceof Error ? error.message : i18n.t('ticket_history_delete_failed', '刪除失敗'), 'error')
+      showError(error, 'ticket_history_delete_failed', '刪除失敗')
     }
   }
 
@@ -612,7 +758,7 @@ function createDashboardStore() {
   }
 
   function beforeUnload(event: BeforeUnloadEvent) {
-    if (!hasDirtyChanges.value) return
+    if (!hasDirtyChanges.value && ![...draftChecks].some(check => check())) return
     event.preventDefault()
     event.returnValue = ''
   }
@@ -627,6 +773,10 @@ function createDashboardStore() {
     initialize,
     loadGuilds,
     loadGuildMetadata,
+    metadataUrls,
+    loadCurrentTab,
+    checkSession,
+    registerDraft,
     selectGuild,
     switchTab,
     openHome,

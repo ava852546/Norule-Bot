@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { dashboardApi } from '../../composables/useDashboardApi'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { dashboardApi, dashboardRetrySeconds } from '../../composables/useDashboardApi'
+import { dashboardErrorMessage, isDashboardAbort, useDashboardRefresh } from '../../composables/useDashboardRefresh'
 import { useDashboard } from '../../composables/useDashboard'
 import type { RoleAudit, RoleDashboard, RolePanel, RolePanelState, RoleSettings } from '../../types/selfRole'
 import SelfRolePanelEditor from './SelfRolePanelEditor.vue'
@@ -38,6 +39,22 @@ const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 const pendingDeletes = new Set<string>()
 let requestVersion = 0
 let mutationVersion = 0
+let guildRequest: AbortController | undefined
+let logsRequest: AbortController | undefined
+let lastLogsUrl = ''
+let savedPanel = ''
+let savedSettings = ''
+const pollRevision = ref(0)
+const panelDraft = () => JSON.stringify(panel.value)
+const settingsDraft = () => JSON.stringify(settings.value)
+const dirtyPanel = () => isNew.value || panelDraft() !== savedPanel
+const dirtySettings = () => settingsDraft() !== savedSettings
+const unregister = dashboard.registerDraft(() => !!data.value && (dirtyPanel() || dirtySettings()))
+onBeforeUnmount(unregister)
+
+function confirmDraft() {
+  return window.confirm(t('dashboard_discard_draft', '有尚未儲存的設定，確定要捨棄嗎？'))
+}
 
 function url(action = '', query: Record<string, string> = {}) {
   const params = new URLSearchParams({ lang: lang.value, ...query })
@@ -47,16 +64,29 @@ function url(action = '', query: Record<string, string> = {}) {
 function selectPanel(value: RolePanel | null, create = false) {
   panel.value = value ? copy(value) : null
   isNew.value = create
+  savedPanel = panelDraft()
   dialog.value = null
 }
 
-async function reload(signal?: AbortSignal, id = panel.value?.id) {
+async function reload(options: { fresh?: boolean; panel?: string; settings?: string; id?: string } = {}) {
   const version = requestVersion
-  const result = await dashboardApi<{ data: RoleDashboard }>(url(), { signal })
+  const signal = guildRequest?.signal
+  const initialPanel = panelDraft()
+  const initialSettings = settingsDraft()
+  const replacePanel = !dirtyPanel() || options.panel === initialPanel
+  const replaceSettings = !dirtySettings() || options.settings === initialSettings
+  const id = options.id ?? panel.value?.id
+  const result = await dashboardApi<{ data: RoleDashboard }>(url(), { signal, fresh: options.fresh })
   if (signal?.aborted || version !== requestVersion) return
   data.value = result.data
-  settings.value = copy(result.data.settings)
-  selectPanel(result.data.panels.find(value => value.id === id) ?? result.data.panels[0] ?? null)
+  if (replaceSettings && initialSettings === settingsDraft()) {
+    settings.value = copy(result.data.settings)
+    savedSettings = settingsDraft()
+  }
+  if (replacePanel && initialPanel === panelDraft()) {
+    selectPanel(result.data.panels.find(value => value.id === id) ?? result.data.panels[0] ?? null)
+  }
+  pollRevision.value++
   reportCompletedDeletes(result.data)
 }
 
@@ -68,12 +98,13 @@ function reportCompletedDeletes(result: Pick<RoleDashboard, 'panels'>) {
   }
 }
 
-watch([cleanupPending, guild], ([pending], _, onCleanup) => {
+watch([cleanupPending, guild, pollRevision], ([pending], _, onCleanup) => {
   if (!pending) return
   const controller = new AbortController()
   let loading = false
+  let failures = 0
   const timer = setInterval(async () => {
-    if (loading || busy.value) return
+    if (loading || busy.value || failures >= 3 || dashboardRetrySeconds(url('panel-state'))) return
     loading = true
     const version = requestVersion
     const mutation = mutationVersion
@@ -84,14 +115,15 @@ watch([cleanupPending, guild], ([pending], _, onCleanup) => {
       if (controller.signal.aborted || version !== requestVersion || mutation !== mutationVersion || !data.value) return
       const current = selected.value
       data.value = { ...data.value, panels: result.panels, panelStates: result.panelStates }
-      if (current && !result.panels.some(value => value.id === current.id)) selectPanel(result.panels[0] ?? null)
+      failures = 0
+      if (current && !dirtyPanel() && !result.panels.some(value => value.id === current.id)) selectPanel(result.panels[0] ?? null)
       reportCompletedDeletes(result)
     } catch {
-      // Keep the current view and retry the refresh on the next interval.
+      if (!controller.signal.aborted) failures++
     } finally {
       loading = false
     }
-  }, 3000)
+  }, 5000)
   onCleanup(() => {
     clearInterval(timer)
     controller.abort()
@@ -100,31 +132,38 @@ watch([cleanupPending, guild], ([pending], _, onCleanup) => {
 
 watch(guild, async (_, __, onCleanup) => {
   const controller = new AbortController()
-  onCleanup(() => controller.abort())
+  guildRequest = controller
+  onCleanup(() => {
+    controller.abort()
+    logsRequest?.abort()
+  })
   requestVersion++
   pendingDeletes.clear()
   data.value = null
   settings.value = null
+  savedSettings = settingsDraft()
   selectPanel(null)
   logs.value = []
+  lastLogsUrl = ''
   notice.value = ''
   error.value = ''
   tab.value = 'panels'
   busy.value = true
   try {
-    await reload(controller.signal)
+    if (guild.value) await reload()
   } catch (failure) {
     if (!controller.signal.aborted) error.value = message(failure)
   } finally {
     if (!controller.signal.aborted) busy.value = false
   }
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 
 function message(failure: unknown) {
-  return failure instanceof Error ? failure.message : key('failed')
+  return dashboardErrorMessage(failure, key('failed'))
 }
 
 function newPanel() {
+  if (dirtyPanel() && !confirmDraft()) return
   selectPanel({ id: '', version: 1, name: '', title: '', description: '', color: '#5865f2', image: '',
     thumbnail: '', footer: '', placeholder: '', layout: 'BUTTONS', mode: 'TOGGLE', enabled: true,
     min: 0, max: 25, channelId: '', messageId: '', items: [] }, true)
@@ -140,7 +179,7 @@ async function perform(work: () => Promise<void>) {
   try {
     await work()
   } catch (failure) {
-    if (version === requestVersion) error.value = message(failure)
+    if (version === requestVersion && !isDashboardAbort(failure)) error.value = message(failure)
   } finally {
     if (version === requestVersion) busy.value = false
   }
@@ -148,11 +187,13 @@ async function perform(work: () => Promise<void>) {
 
 async function mutate(action: string, payload: unknown, id?: string) {
   const version = requestVersion
+  const replacingPanel = ['create', 'save', 'publish'].includes(action) ? panelDraft() : undefined
+  const replacingSettings = action === 'settings' ? settingsDraft() : undefined
   await perform(async () => {
-    await dashboardApi(url(action), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+    await dashboardApi(url(action), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: guildRequest?.signal })
     if (version !== requestVersion) return
     notice.value = key(action === 'publish' ? 'published' : action === 'retry-cleanup' ? 'cleanup_pending' : 'saved')
-    await reload(undefined, id)
+    await reload({ id, panel: replacingPanel, settings: replacingSettings, fresh: true })
   })
 }
 
@@ -168,28 +209,58 @@ async function publish() {
 
 async function deletePanel(current: RolePanel) {
   const version = requestVersion
+  const replacingPanel = panelDraft()
   await perform(async () => {
     const { data: result } = await dashboardApi<{ data: { complete: boolean } }>(url('delete'), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: current.id, version: current.version }),
+      body: JSON.stringify({ id: current.id, version: current.version }), signal: guildRequest?.signal,
     })
     if (version !== requestVersion) return
     dialog.value = null
     if (!result.complete) pendingDeletes.add(current.id)
     else notice.value = key('deleted')
-    await reload(undefined, current.id)
+    await reload({ id: current.id, panel: replacingPanel, fresh: true })
   })
 }
 
-function loadLogs() {
-  const version = requestVersion
+const logsUrl = computed(() => url('logs', { member: logMember.value, role: logRole.value, days: String(logDays.value || 90) }))
+function loadLogs(fresh = false) {
+  const source = logsUrl.value
+  if (!fresh && source === lastLogsUrl) return
   return perform(async () => {
-    const result = await dashboardApi<{ data: RoleAudit[] }>(url('logs', { member: logMember.value, role: logRole.value, days: String(logDays.value || 90) }))
-    if (version === requestVersion) logs.value = result.data
+    logsRequest?.abort()
+    const request = new AbortController()
+    logsRequest = request
+    const result = await dashboardApi<{ data: RoleAudit[] }>(source, { signal: request.signal, fresh })
+    if (!request.signal.aborted && tab.value === 'logs') {
+      logs.value = result.data
+      lastLogsUrl = source
+    }
   })
+}
+
+const refresh = useDashboardRefresh({
+  key: () => 'self-role:' + guild.value + ':' + tab.value,
+  requests: () => [tab.value === 'logs' ? logsUrl.value : url()],
+  busy: () => busy.value,
+  confirm: () => tab.value === 'logs' || !(tab.value === 'panels' ? dirtyPanel() : dirtySettings()) || confirmDraft(),
+  refresh: async () => {
+    if (tab.value === 'logs') await loadLogs(true)
+    else await perform(() => reload({
+      fresh: true,
+      panel: tab.value === 'panels' ? panelDraft() : undefined,
+      settings: tab.value === 'rules' ? settingsDraft() : undefined,
+    }))
+  },
+})
+
+function selectExisting(item: RolePanel) {
+  if (!dirtyPanel() || confirmDraft()) selectPanel(item)
 }
 
 function switchTab(next: typeof tab.value) {
+  if (next === tab.value) return
+  if (tab.value === 'logs') logsRequest?.abort()
   tab.value = next
   if (next === 'logs') void loadLogs()
 }
@@ -199,19 +270,19 @@ function switchTab(next: typeof tab.value) {
   <div class="self-roles">
     <p v-if="error" role="alert" class="role-error">{{ error }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
-    <button v-if="!data && error" type="button" class="nr-button" @click="perform(() => reload())">{{ key('reload') }}</button>
+    <button v-if="!data && error" type="button" class="nr-button" :disabled="refresh.disabled.value" @click="refresh.run">{{ refresh.label(key('reload')) }}</button>
 
     <template v-if="data">
       <nav class="role-tools" :aria-label="key('title_section')">
         <button v-for="view in (['panels', 'rules', 'logs'] as const)" :key="view" type="button" class="nr-button" :class="{ 'is-primary': tab === view }" :aria-pressed="tab === view" :disabled="busy" @click="switchTab(view)">{{ key(view) }}</button>
-        <button type="button" class="nr-button" :disabled="busy" @click="perform(() => reload())">{{ key('reload') }}</button>
+        <button type="button" class="nr-button" :disabled="refresh.disabled.value" @click="refresh.run">{{ refresh.label(key('reload')) }}</button>
       </nav>
 
       <template v-if="tab === 'panels'">
         <DashboardSection :title="key('panels')" :description="key('summary', { total: data.panels.length, enabled: data.panels.filter(p => p.enabled && !isDeleting(data?.panelStates[p.id])).length, published: data.panels.filter(p => data?.panelStates[p.id]?.status === 'published').length })">
           <p>{{ key('activity_summary', { days: data.days, ...data.totals }) }}</p>
           <div class="role-tools">
-            <button v-for="item in data.panels" :key="item.id" type="button" class="nr-button" :class="{ 'is-primary': item.id === panel?.id && !isNew }" :disabled="busy" @click="selectPanel(item)">{{ item.name }} · {{ key(data.panelStates[item.id]?.status || 'draft') }}</button>
+            <button v-for="item in data.panels" :key="item.id" type="button" class="nr-button" :class="{ 'is-primary': item.id === panel?.id && !isNew }" :disabled="busy" @click="selectExisting(item)">{{ item.name }} · {{ key(data.panelStates[item.id]?.status || 'draft') }}</button>
             <button type="button" class="nr-button" :disabled="busy" @click="newPanel">{{ key('new_panel') }}</button>
           </div>
         </DashboardSection>
@@ -238,7 +309,7 @@ function switchTab(next: typeof tab.value) {
       <SelfRoleRules v-else-if="tab === 'rules' && settings" v-model="settings" :data="data" :busy="busy" @save="mutate('settings', settings)" />
 
       <DashboardSection v-else-if="tab === 'logs'" :title="key('logs')">
-        <form class="role-tools" @submit.prevent="loadLogs">
+        <form class="role-tools" @submit.prevent="loadLogs(true)">
           <label class="nr-field"><span>{{ key('member') }}</span><input v-model.trim="logMember" inputmode="numeric" pattern="[0-9]{1,20}"></label>
           <label class="nr-field"><span>{{ key('role') }}</span><select v-model="logRole"><option value="">{{ key('all') }}</option><option v-for="role in data.roles" :key="role.id" :value="role.id">{{ role.name }}</option></select></label>
           <label class="nr-field"><span>{{ key('days') }}</span><input v-model.number="logDays" type="number" min="1" max="365" required></label>

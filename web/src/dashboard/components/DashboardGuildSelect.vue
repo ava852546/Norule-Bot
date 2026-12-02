@@ -12,7 +12,7 @@ function initials(name?: string) {
 }
 
 function toggleMenu() {
-  if (dashboard.state.loadingSection || dashboard.state.saving) return
+  if (dashboard.state.saving) return
   open.value = !open.value
 }
 
@@ -47,7 +47,7 @@ onBeforeUnmount(() => {
       class="nr-server-select-trigger"
       aria-haspopup="listbox"
       :aria-expanded="open"
-      :disabled="dashboard.state.loadingSection || dashboard.state.saving"
+      :disabled="dashboard.state.saving"
       @click="toggleMenu"
     >
       <img v-if="selectedGuild?.iconUrl" class="nr-server-icon is-image" :src="selectedGuild.iconUrl" :alt="selectedGuild.name" referrerpolicy="no-referrer">

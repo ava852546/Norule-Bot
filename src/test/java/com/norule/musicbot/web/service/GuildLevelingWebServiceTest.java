@@ -192,7 +192,8 @@ class GuildLevelingWebServiceTest {
         });
         var settings = new GuildSettingsService(temp.resolve("guilds"), new BotConfig("", null, "&", false,
                 null, null, null, null, "en", 0, 0, null, null, null, null, null, null, null, null, null, null, null, null, null));
-        var owner = new WebControlServer(proxy(JDA.class, (self, method, args) -> guild), null, settings, null, null,
+        var owner = new WebControlServer(proxy(JDA.class, (self, method, args) ->
+                "getStatus".equals(method.getName()) ? JDA.Status.CONNECTED : guild), null, settings, null, null,
                 new ShortUrlService(proxy(ShortUrlRepository.class, (self, method, args) -> null)),
                 () -> new WebSettings(false, 60000, "https://example.com", 60, "", "", ""),
                 null, () -> temp.toString(), I18nService.load(temp.resolve("lang"), "en"));

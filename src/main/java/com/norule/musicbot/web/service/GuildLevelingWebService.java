@@ -7,7 +7,6 @@ import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.service.leveling.LevelingService;
-import com.norule.musicbot.shorturl.InMemoryRateLimitStore;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.sun.net.httpserver.HttpExchange;
 import net.dv8tion.jda.api.Permission;
@@ -43,7 +42,6 @@ final class GuildLevelingWebService {
     private static final long MAX_BODY = 32_768;
     private static final String CONFIRMATION_REQUIRED = "LEVELING_CONFIRMATION_REQUIRED";
     private final WebControlServer owner;
-    private final InMemoryRateLimitStore limits = new InMemoryRateLimitStore();
     private final SelfRolePermissionValidator rolePermissions = new SelfRolePermissionValidator();
     private final Map<String, Confirmation> confirmations = new ConcurrentHashMap<>();
 
@@ -59,20 +57,7 @@ final class GuildLevelingWebService {
             return;
         }
         String method = exchange.getRequestMethod();
-        boolean noticePreview = "POST".equals(method) && segments.length == 4
-                && "notifications".equals(segments[2]) && "preview".equals(segments[3]);
-        boolean write = !"GET".equals(method) && !noticePreview;
-        long now = System.currentTimeMillis();
-        var rate = limits.tryConsume((write ? "write:" : "read:") + actor.getId(), write ? 30 : 90, 60_000, now);
-        if (!rate.allowed()) {
-            rateLimited(exchange, rate.retryAfterSeconds());
-            return;
-        }
-        try (var lease = limits.tryAcquire(write ? "guild:" + guild.getId() : "user:" + actor.getId(), write ? 1 : 4, now)) {
-            if (!lease.acquired()) {
-                rateLimited(exchange, 1);
-                return;
-            }
+        try {
             dispatch(exchange, guild, actor, segments, service, method);
         } catch (ConfirmationRequired missing) {
             error(exchange, 409, CONFIRMATION_REQUIRED);
@@ -99,7 +84,9 @@ final class GuildLevelingWebService {
         switch (section) {
             case "settings" -> {
                 if ("GET".equals(method) && detail.isEmpty()) {
-                    json(exchange, settingsJson(service.settings(guildId)));
+                    json(exchange, owner.dashboardReads().read(
+                            new DashboardReadCache.Key<>(guildId, "leveling-settings", ""), 15,
+                            () -> settingsJson(service.settings(guildId))));
                 } else if ("POST".equals(method) && "preview".equals(detail)) {
                     previewFormula(exchange, guildId, actor.getIdLong(), service);
                 } else if ("PATCH".equals(method) && detail.isEmpty()) {
@@ -118,7 +105,11 @@ final class GuildLevelingWebService {
                 var period = LevelingService.Period.valueOf(query.getOrDefault("period", "ALL"));
                 long target = Long.parseLong(query.getOrDefault("userId", "0"));
                 if (target < 0) throw new IllegalArgumentException("Invalid member ID");
-                var board = service.leaderboard(guildId, ranking, period, integer(query, "page", 1), integer(query, "size", 20), target);
+                int page = integer(query, "page", 1);
+                int size = integer(query, "size", 20);
+                var board = owner.dashboardReads().read(new DashboardReadCache.Key<LevelRepository.Leaderboard>(
+                        guildId, "leaderboard", List.of(ranking, period, page, size, target)), 20,
+                        () -> service.leaderboard(guildId, ranking, period, page, size, target));
                 DataArray rows = DataArray.empty();
                 board.members().forEach(row -> rows.add(DataObject.empty().put("userId", Long.toString(row.userId()))
                         .put("name", cachedName(guild, row.userId())).put("level", row.level()).put("xp", row.xp())));
@@ -130,15 +121,10 @@ final class GuildLevelingWebService {
                     methodNotAllowed(exchange, "GET");
                     return;
                 }
-                DataArray days = DataArray.empty();
-                service.dailyStats(guildId, integer(query, "days", 7)).forEach(row -> days.add(DataObject.empty()
-                        .put("day", row.day().toString()).put("textXp", row.textXp()).put("voiceXp", row.voiceXp()).put("levelUps", row.levelUps())));
-                DataArray distribution = DataArray.empty();
-                var counts = service.levelDistribution(guildId);
-                counts.forEach(row -> distribution.add(DataObject.empty().put("level", row.level()).put("members", row.members())));
-                json(exchange, DataObject.empty().put("days", days).put("distribution", distribution)
-                        .put("members", counts.stream().mapToLong(LevelRepository.LevelCount::members).sum())
-                        .put("today", service.today(guildId).toString()).put("rewards", service.rewards(guildId).size()));
+                int days = integer(query, "days", 7);
+                json(exchange, owner.dashboardReads().read(
+                        new DashboardReadCache.Key<>(guildId, "leveling-stats", days), 45,
+                        () -> stats(service, guildId, days)));
             }
             case "members" -> {
                 if (!"GET".equals(method)) {
@@ -226,11 +212,6 @@ final class GuildLevelingWebService {
             case ORIGINAL -> original;
             case OFF -> 0;
         };
-        var rate = limits.tryConsume("test:" + guildId + ":" + actor.getId(), 3, 60_000, System.currentTimeMillis());
-        if (!rate.allowed()) {
-            rateLimited(exchange, rate.retryAfterSeconds());
-            return;
-        }
         String eventId = "test:" + UUID.randomUUID();
         try {
             if (notice.destination() == LevelSettings.Destination.OFF) {
@@ -347,21 +328,38 @@ final class GuildLevelingWebService {
         }
     }
 
+    private static DataObject stats(LevelingService service, long guildId, int range) {
+        DataArray days = DataArray.empty();
+        service.dailyStats(guildId, range).forEach(row -> days.add(DataObject.empty()
+                .put("day", row.day().toString()).put("textXp", row.textXp()).put("voiceXp", row.voiceXp()).put("levelUps", row.levelUps())));
+        DataArray distribution = DataArray.empty();
+        var counts = service.levelDistribution(guildId);
+        counts.forEach(row -> distribution.add(DataObject.empty().put("level", row.level()).put("members", row.members())));
+        return DataObject.empty().put("days", days).put("distribution", distribution)
+                .put("members", counts.stream().mapToLong(LevelRepository.LevelCount::members).sum())
+                .put("today", service.today(guildId).toString()).put("rewards", service.rewards(guildId).size());
+    }
+
     private void queryMembers(HttpExchange exchange, Guild guild, Map<String, String> query, LevelingService service) throws IOException {
         String search = query.getOrDefault("q", "").strip();
-        if (search.codePointCount(0, search.length()) > 32) throw new IllegalArgumentException("Invalid member search");
+        if (search.isEmpty() || search.codePointCount(0, search.length()) > 32) {
+            throw new IllegalArgumentException("Invalid member search");
+        }
+        json(exchange, owner.dashboardReads().read(new DashboardReadCache.Key<>(guild.getIdLong(), "member-search", search),
+                10, () -> searchMembers(guild, search, service)));
+    }
+
+    private DataObject searchMembers(Guild guild, String search, LevelingService service) {
         DataArray result = DataArray.empty();
         if (search.matches("[0-9]{17,19}")) {
             Member member = owner.resolveMember(guild, Long.parseLong(search));
             if (member != null && !member.getUser().isBot()) result.add(memberJson(service.rank(guild.getIdLong(), member.getIdLong()), member));
-        } else if (!search.isEmpty()) {
+        } else {
             for (Member member : guild.retrieveMembersByPrefix(search, 20).setTimeout(5, TimeUnit.SECONDS).get()) {
                 if (!member.getUser().isBot()) result.add(memberJson(service.rank(guild.getIdLong(), member.getIdLong()), member));
             }
-        } else {
-            throw new IllegalArgumentException("Enter a member ID or username");
         }
-        json(exchange, DataObject.empty().put("members", result));
+        return DataObject.empty().put("members", result);
     }
 
     private void export(HttpExchange exchange, long guildId, LevelingService service, String format) throws IOException {
@@ -561,11 +559,6 @@ final class GuildLevelingWebService {
     private void methodNotAllowed(HttpExchange exchange, String methods) throws IOException {
         exchange.getResponseHeaders().set("Allow", methods);
         error(exchange, 405, "METHOD_NOT_ALLOWED");
-    }
-
-    private void rateLimited(HttpExchange exchange, long seconds) throws IOException {
-        exchange.getResponseHeaders().set("Retry-After", Long.toString(seconds));
-        error(exchange, 429, "RATE_LIMITED");
     }
 
     private void error(HttpExchange exchange, int status, String code) throws IOException {

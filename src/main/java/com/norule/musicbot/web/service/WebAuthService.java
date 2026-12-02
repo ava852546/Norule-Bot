@@ -169,11 +169,12 @@ public final class WebAuthService {
             owner.sendJson(exchange, 401, net.dv8tion.jda.api.utils.data.DataObject.empty().put("error", "Unauthorized"));
             return;
         }
-        owner.sendJson(exchange, 200, net.dv8tion.jda.api.utils.data.DataObject.empty()
+        owner.dashboardGuard().metadata(exchange, session.userId, () -> owner.sendJson(exchange, 200,
+                net.dv8tion.jda.api.utils.data.DataObject.empty()
                 .put("id", session.userId)
                 .put("username", session.username)
                 .put("avatarUrl", session.avatarUrl)
-                .put("csrfToken", session.csrfToken));
+                .put("csrfToken", session.csrfToken)));
     }
 
     private String readCookie(HttpExchange exchange, String name) {

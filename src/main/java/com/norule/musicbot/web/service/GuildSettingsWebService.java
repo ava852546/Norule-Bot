@@ -71,6 +71,22 @@ public final class GuildSettingsWebService {
             return;
         }
 
+        var kind = DashboardRequestGuard.classify(exchange.getRequestMethod(), segments,
+                "analytics".equals(segments[1]) ? analyticsQuery(exchange) : Map.of());
+        owner.dashboardGuard().run(exchange, session.userId, kind, "leveling".equals(segments[1]),
+                () -> authorizeGuildRoute(exchange, guildId, session.userId, segments, kind));
+    }
+
+    private Map<String, String> analyticsQuery(HttpExchange exchange) {
+        try {
+            return owner.parseUrlEncoded(exchange.getRequestURI().getRawQuery());
+        } catch (IllegalArgumentException invalid) {
+            return Map.of();
+        }
+    }
+
+    private void authorizeGuildRoute(HttpExchange exchange, long guildId, String userId, String[] segments,
+                                     DashboardRequestGuard.Kind kind) throws IOException {
         Guild guild = owner.jda().getGuildById(guildId);
         if (guild == null) {
             owner.sendJson(exchange, 404, DataObject.empty().put("error", "Guild not found"));
@@ -78,12 +94,12 @@ public final class GuildSettingsWebService {
         }
 
         if ("self-role".equals(segments[1])) {
-            selfRoleWebService.handle(exchange, guild, session.userId,
-                    segments.length == 2 ? "" : segments.length == 3 ? segments[2] : "unknown");
+            selfRoleWebService.handle(exchange, guild, userId,
+                    segments.length == 2 ? "" : segments.length == 3 ? segments[2] : "unknown", kind);
             return;
         }
 
-        Member member = owner.resolveMember(guild, owner.parseLong(session.userId, -1L));
+        Member member = owner.resolveMember(guild, owner.parseLong(userId, -1L));
         if (member == null) {
             owner.sendJson(exchange, 403, DataObject.empty().put("error", "You are not in this guild"));
             return;
@@ -93,6 +109,10 @@ public final class GuildSettingsWebService {
             return;
         }
 
+        owner.dashboardGuard().runGuild(exchange, guildId, kind, () -> dispatch(exchange, guild, member, segments));
+    }
+
+    private void dispatch(HttpExchange exchange, Guild guild, Member member, String[] segments) throws IOException {
         String section = segments[1];
         if ("leveling".equals(section)) {
             guildLevelingWebService.handle(exchange, guild, member, segments);
@@ -319,6 +339,12 @@ public final class GuildSettingsWebService {
     }
 
     private void handleGuildChannelsGet(HttpExchange exchange, Guild guild) throws IOException {
+        owner.sendJson(exchange, 200, owner.dashboardReads().read(
+                new DashboardReadCache.Key<>(guild.getIdLong(), "discord-channels", ""), 60,
+                () -> buildChannelsPayload(guild)));
+    }
+
+    private DataObject buildChannelsPayload(Guild guild) {
         DataArray textChannels = DataArray.empty();
         guild.getTextChannels().forEach(ch -> {
             var target = MusicPanelTargetResolver.resolve(guild, ch.getIdLong(), null);
@@ -329,23 +355,33 @@ public final class GuildSettingsWebService {
         });
         DataArray voiceChannels = DataArray.empty();
         guild.getVoiceChannels().forEach(ch -> voiceChannels.add(DataObject.empty().put("id", ch.getId()).put("name", ch.getName()).put("mention", ch.getAsMention())));
-        owner.sendJson(exchange, 200, DataObject.empty().put("textChannels", textChannels).put("voiceChannels", voiceChannels));
+        return DataObject.empty().put("textChannels", textChannels).put("voiceChannels", voiceChannels);
     }
 
     private void handleGuildRolesGet(HttpExchange exchange, Guild guild) throws IOException {
-        DataArray roles = DataArray.empty();
-        guild.getRoles().stream().filter(role -> !role.isPublicRole()).sorted(Comparator.comparingInt(Role::getPositionRaw).reversed()).forEach(role -> roles.add(DataObject.empty().put("id", role.getId()).put("name", role.getName())));
-        owner.sendJson(exchange, 200, DataObject.empty().put("roles", roles));
+        var payload = owner.dashboardReads().read(new DashboardReadCache.Key<DataObject>(guild.getIdLong(), "discord-roles", ""), 60, () -> {
+            DataArray roles = DataArray.empty();
+            guild.getRoles().stream().filter(role -> !role.isPublicRole()).sorted(Comparator.comparingInt(Role::getPositionRaw).reversed())
+                    .forEach(role -> roles.add(DataObject.empty().put("id", role.getId()).put("name", role.getName())));
+            return DataObject.empty().put("roles", roles);
+        });
+        owner.sendJson(exchange, 200, payload);
     }
 
     void handleSettingsGet(HttpExchange exchange, Guild guild) throws IOException {
-        GuildSettingsService.GuildSettings settings = owner.settingsService().getSettings(guild.getIdLong());
-        owner.sendJson(exchange, 200, buildFullSettingsPayload(guild, settings));
+        long guildId = guild.getIdLong();
+        var settings = owner.settingsService().getSettings(guildId);
+        owner.sendJson(exchange, 200, owner.dashboardReads().read(
+                new DashboardReadCache.Key<>(guildId, "settings", settings), 15,
+                () -> buildFullSettingsPayload(guild, settings)));
     }
 
     private void handleSettingsSectionGet(HttpExchange exchange, Guild guild, String sectionName) throws IOException {
-        GuildSettingsService.GuildSettings settings = owner.settingsService().getSettings(guild.getIdLong());
-        DataObject payload = buildSectionSettingsPayload(guild, settings, sectionName);
+        long guildId = guild.getIdLong();
+        var settings = owner.settingsService().getSettings(guildId);
+        var payload = owner.dashboardReads().read(
+                new DashboardReadCache.Key<DataObject>(guildId, "settings", List.of(sectionName, settings)), 15,
+                () -> buildSectionSettingsPayload(guild, settings, sectionName));
         if (payload == null) {
             owner.sendJson(exchange, 404, DataObject.empty().put("error", "Unknown settings section"));
             return;
@@ -368,6 +404,11 @@ public final class GuildSettingsWebService {
 
     private DataObject buildSectionSettingsPayload(Guild guild, GuildSettingsService.GuildSettings settings, String sectionName) {
         return switch (sectionName) {
+            case "overview" -> DataObject.empty().put("enabledFeatureCount",
+                    java.util.stream.Stream.of(settings.getNotifications().isEnabled(), settings.getMessageLogs().isEnabled(),
+                            settings.getPrivateRoom().isEnabled(), settings.getWelcome().isEnabled(),
+                            owner.moderationService().isNumberChainEnabled(guild.getIdLong()), settings.getTicket().isEnabled())
+                            .filter(Boolean::booleanValue).count());
             case "general" -> DataObject.empty().put("language", settings.getLanguage());
             case "notifications" -> DataObject.empty().put("notifications", buildNotificationsPayload(settings));
             case "welcome" -> DataObject.empty().put("welcome", buildWelcomePayload(settings));
@@ -494,7 +535,7 @@ public final class GuildSettingsWebService {
     private DataObject buildNumberChainPayload(Guild guild) {
         DataArray topContributors = DataArray.empty();
         for (ModerationService.NumberChainContributor contributor : owner.moderationService().getTopNumberChainContributors(guild.getIdLong(), 5)) {
-            Member contributorMember = owner.resolveMember(guild, contributor.getUserId());
+            Member contributorMember = guild.getMemberById(contributor.getUserId());
             String displayName = contributorMember == null
                     ? String.valueOf(contributor.getUserId())
                     : contributorMember.getEffectiveName();

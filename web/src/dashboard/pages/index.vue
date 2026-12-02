@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useDashboardRefresh } from '../composables/useDashboardRefresh'
 import type { DashboardTab } from '../types/dashboard'
 import { useDashboard } from '../composables/useDashboard'
 import GeneralSettings from '../components/tabs/GeneralSettings.vue'
@@ -50,14 +51,40 @@ const activeMeta = computed(() => tabMeta.value[dashboard.state.currentTab])
 const activeComponent = computed(() => components[dashboard.state.currentTab])
 const activeCode = computed(() => String(Object.keys(components).indexOf(dashboard.state.currentTab) + 1).padStart(2, '0'))
 const configurableSectionCount = Object.keys(components).filter((tab) => tab !== 'analytics').length
-const enabledFeatureCount = computed(() => [
-  dashboard.state.settings.notifications.enabled,
-  dashboard.state.settings.messageLogs.enabled,
-  dashboard.state.settings.privateRoom.enabled,
-  dashboard.state.settings.welcome.enabled,
-  dashboard.state.settings.numberChain.enabled,
-  dashboard.state.settings.ticket.enabled,
-].filter(Boolean).length)
+const guildListUrl = '/api/guilds'
+const guildListKey = () => 'guild-list:' + (dashboard.state.user?.id ?? '')
+const overviewUrl = computed(() => '/api/guild/' + dashboard.state.selectedGuildId + '/settings/overview')
+const guildListRefresh = useDashboardRefresh({
+  key: guildListKey,
+  requests: () => [guildListUrl],
+  busy: () => dashboard.state.loadingGuilds,
+  refresh: () => dashboard.loadGuilds(true),
+})
+const homeRefresh = useDashboardRefresh({
+  key: guildListKey,
+  requests: () => [guildListUrl, overviewUrl.value],
+  busy: () => dashboard.state.loadingGuilds,
+  refresh: () => dashboard.loadGuilds(true, true),
+})
+const sectionRefresh = useDashboardRefresh({
+  key: () => 'settings:' + dashboard.state.selectedGuildId + ':' + dashboard.state.currentTab,
+  requests: () => [
+    '/api/guild/' + dashboard.state.selectedGuildId + '/settings/' + dashboard.state.currentTab,
+    ...dashboard.metadataUrls(dashboard.state.currentTab),
+  ],
+  busy: () => dashboard.state.loadingSection || dashboard.state.loadingMetadata || dashboard.state.saving,
+  confirm: () => dashboard.confirmDiscard([dashboard.state.currentTab]),
+  refresh: () => dashboard.loadCurrentTab(true),
+})
+const sectionReady = computed(() => dashboard.state.loadedSections.has(dashboard.state.currentTab))
+
+function checkVisibleSession() {
+  if (document.visibilityState === 'visible' && dashboard.state.initialized) void dashboard.checkSession()
+}
+
+function checkRestoredSession(event: PageTransitionEvent) {
+  if (event.persisted) void dashboard.checkSession()
+}
 
 const quickSettings = computed(() => [
   { tab: 'general' as DashboardTab, code: '01', title: dashboard.i18n.t('tabs_general', '一般設定'), description: dashboard.i18n.t('dashboard_tab_general_description', '管理語言與這個伺服器的基礎偏好。') },
@@ -85,10 +112,16 @@ function initializeFromHash() {
 onMounted(async () => {
   initializeFromHash()
   window.addEventListener('beforeunload', dashboard.beforeUnload)
+  window.addEventListener('pageshow', checkRestoredSession)
+  document.addEventListener('visibilitychange', checkVisibleSession)
   await dashboard.initialize()
 })
 
-onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.beforeUnload))
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', dashboard.beforeUnload)
+  window.removeEventListener('pageshow', checkRestoredSession)
+  document.removeEventListener('visibilitychange', checkVisibleSession)
+})
 </script>
 
 <template>
@@ -128,14 +161,14 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.befor
             <header class="nr-page-head">
               <span class="nr-page-code">{{ dashboard.state.atHome ? '00' : activeCode }}</span>
               <div><p class="nr-breadcrumb"><button type="button" :aria-current="dashboard.state.atHome ? 'page' : undefined" @click="dashboard.openHome">{{ dashboard.i18n.t('dashboard_breadcrumb', '控制台') }}</button><template v-if="!dashboard.state.atHome"> / <span>{{ activeMeta.title }}</span></template></p><h1>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_title', '控制台首頁') : activeMeta.title }}</h1><h2>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_description', '集中掌握伺服器狀態，快速前往常用管理功能。') : activeMeta.description }}</h2></div>
-              <div v-if="dashboard.state.atHome" class="nr-page-head-actions"><button type="button" class="nr-button is-secondary" :disabled="dashboard.state.loadingGuilds" @click="dashboard.loadGuilds">↻ {{ dashboard.state.loadingGuilds ? dashboard.i18n.t('dashboard_refreshing', '重新整理中…') : dashboard.i18n.t('dashboard_refresh_guilds', '重新整理伺服器') }}</button></div>
-              <div v-else-if="!usesOwnControls" class="nr-page-head-actions"><button type="button" class="nr-button is-secondary" :disabled="dashboard.state.loadingSection" @click="dashboard.loadSection(dashboard.state.currentTab, true)">↻ {{ dashboard.i18n.t('dashboard_reload_section', '重新載入') }}</button><button type="button" class="nr-button is-primary" :disabled="dashboard.state.saving || !dashboard.hasDirtyChanges.value" @click="dashboard.saveSettings">{{ dashboard.state.saving ? dashboard.i18n.t('dashboard_saving', '儲存中…') : dashboard.i18n.t('dashboard_save_changes', '儲存變更') }}</button></div>
+              <div v-if="dashboard.state.atHome" class="nr-page-head-actions"><button type="button" class="nr-button is-secondary" :disabled="homeRefresh.disabled.value" @click="homeRefresh.run">↻ {{ homeRefresh.label(dashboard.i18n.t('dashboard_refresh_guilds', '重新整理伺服器')) }}</button></div>
+              <div v-else-if="!usesOwnControls" class="nr-page-head-actions"><button type="button" class="nr-button is-secondary" :disabled="sectionRefresh.disabled.value" @click="sectionRefresh.run">↻ {{ sectionRefresh.label(dashboard.i18n.t('dashboard_reload_section', '重新載入')) }}</button><button type="button" class="nr-button is-primary" :disabled="dashboard.state.saving || !dashboard.hasDirtyChanges.value" @click="dashboard.saveSettings">{{ dashboard.state.saving ? dashboard.i18n.t('dashboard_saving', '儲存中…') : dashboard.i18n.t('dashboard_save_changes', '儲存變更') }}</button></div>
             </header>
 
             <section v-if="dashboard.state.atHome || !usesOwnControls" class="nr-status-card">
               <div class="nr-bot-avatar"><img v-if="dashboard.state.bot?.avatarUrl" :src="dashboard.state.bot.avatarUrl" :alt="dashboard.state.bot.username" referrerpolicy="no-referrer"><template v-else>N</template><i /></div>
               <div class="nr-bot-info"><div><h3>{{ dashboard.state.bot?.username || 'NoRule Bot' }}</h3><span>● {{ dashboard.i18n.t('dashboard_bot_operational', '運作正常') }}</span></div><p>{{ dashboard.i18n.t('dashboard_bot_connected', '已連線至 {guild}，可使用控制面板管理現有模組設定。', { guild: dashboard.currentGuild.value?.name || '' }) }}</p></div>
-              <div class="nr-status-stats"><div><small>{{ dashboard.i18n.t('dashboard_manageable_guilds', '可管理伺服器') }}</small><strong>{{ dashboard.manageableGuilds.value.length }} <em>{{ dashboard.i18n.t('dashboard_guild_unit', '個') }}</em></strong></div><div><small>{{ dashboard.i18n.t('dashboard_config_sections', '設定分類') }}</small><strong>{{ configurableSectionCount }} <em>{{ dashboard.i18n.t('dashboard_item_unit', '項') }}</em></strong></div><div><small>{{ dashboard.i18n.t('dashboard_enabled_features', '啟用中功能') }}</small><strong>{{ enabledFeatureCount }} <em>{{ dashboard.i18n.t('dashboard_item_unit', '項') }}</em></strong></div></div>
+              <div class="nr-status-stats"><div><small>{{ dashboard.i18n.t('dashboard_manageable_guilds', '可管理伺服器') }}</small><strong>{{ dashboard.manageableGuilds.value.length }} <em>{{ dashboard.i18n.t('dashboard_guild_unit', '個') }}</em></strong></div><div><small>{{ dashboard.i18n.t('dashboard_config_sections', '設定分類') }}</small><strong>{{ configurableSectionCount }} <em>{{ dashboard.i18n.t('dashboard_item_unit', '項') }}</em></strong></div><div><small>{{ dashboard.i18n.t('dashboard_enabled_features', '啟用中功能') }}</small><strong>{{ dashboard.state.enabledFeatureCount ?? "—" }} <em>{{ dashboard.i18n.t('dashboard_item_unit', '項') }}</em></strong></div></div>
             </section>
 
             <section v-if="dashboard.state.atHome" class="nr-quick-area">
@@ -147,9 +180,10 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.befor
               </div>
             </section>
 
-            <div v-else class="nr-settings-region" :class="{ 'is-loading': dashboard.state.loadingSection && !usesOwnControls }">
-              <div v-if="dashboard.state.loadingSection && !usesOwnControls" class="nr-section-loader"><span /><p>{{ dashboard.i18n.t('dashboard_loading_section', '正在讀取 {section}…', { section: activeMeta.title }) }}</p></div>
-              <component :is="activeComponent" v-else />
+            <div v-else class="nr-settings-region" :class="{ 'is-loading': dashboard.state.loadingSection && !sectionReady && !usesOwnControls }">
+              <div v-if="dashboard.state.loadingSection && !sectionReady && !usesOwnControls" class="nr-section-loader"><span /><p>{{ dashboard.i18n.t('dashboard_loading_section', '正在讀取 {section}…', { section: activeMeta.title }) }}</p></div>
+              <component :is="activeComponent" v-else-if="usesOwnControls || sectionReady" />
+              <p v-else role="alert">{{ dashboard.state.status }}</p>
             </div>
 
             <div v-if="dashboard.hasDirtyChanges.value" class="nr-save-dock">
@@ -160,7 +194,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.befor
 
           <section v-else class="nr-no-guilds">
             <span class="nr-setting-icon is-violet">◇</span><h1>{{ dashboard.i18n.t('dashboard_no_guild_title', '還沒有可管理的 NoRule 伺服器') }}</h1><p>{{ dashboard.i18n.t('dashboard_no_guild_description', '你擁有管理權限的伺服器會列在下方。先邀請 Bot，完成後再重新整理清單。') }}</p>
-            <button type="button" class="nr-button is-secondary" @click="dashboard.loadGuilds">{{ dashboard.i18n.t('dashboard_refresh_guilds', '重新整理伺服器') }}</button>
+            <button type="button" class="nr-button is-secondary" :disabled="guildListRefresh.disabled.value" @click="guildListRefresh.run">{{ guildListRefresh.label(dashboard.i18n.t('dashboard_refresh_guilds', '重新整理伺服器')) }}</button>
             <div class="nr-invite-grid"><article v-for="guild in dashboard.invitationalGuilds.value" :key="guild.id"><span class="nr-guild-mini">{{ guild.name.slice(0, 2).toUpperCase() }}</span><div><strong>{{ guild.name }}</strong><small>{{ dashboard.i18n.t('badgeBotMissing', 'Bot 尚未加入') }}</small></div><a class="nr-button is-primary" :href="guild.inviteUrl" target="_blank" rel="noopener">{{ dashboard.i18n.t('inviteBot', '邀請 Bot') }}</a></article></div>
           </section>
         </main>
@@ -175,7 +209,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dashboard.befor
             <a v-else class="nr-button is-primary" :href="guild.inviteUrl" target="_blank" rel="noopener">{{ dashboard.i18n.t('inviteBot', '邀請 Bot') }}</a>
           </article>
         </div>
-        <template #footer><button type="button" class="nr-button" @click="dashboard.state.guildDirectoryOpen = false">{{ dashboard.i18n.t('closeBtn', '關閉') }}</button><button type="button" class="nr-button is-secondary" :disabled="dashboard.state.loadingGuilds" @click="dashboard.loadGuilds">{{ dashboard.state.loadingGuilds ? dashboard.i18n.t('dashboard_refreshing', '重新整理中…') : dashboard.i18n.t('dashboard_refresh_list', '重新整理清單') }}</button></template>
+        <template #footer><button type="button" class="nr-button" @click="dashboard.state.guildDirectoryOpen = false">{{ dashboard.i18n.t('closeBtn', '關閉') }}</button><button type="button" class="nr-button is-secondary" :disabled="guildListRefresh.disabled.value" @click="guildListRefresh.run">{{ guildListRefresh.label(dashboard.i18n.t('dashboard_refresh_list', '重新整理清單')) }}</button></template>
       </DashboardModal>
     </template>
   </div>

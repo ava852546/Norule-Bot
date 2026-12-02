@@ -19,6 +19,8 @@ import com.norule.musicbot.web.controller.WebAuthController;
 import com.norule.musicbot.web.controller.WebMetadataController;
 import com.norule.musicbot.web.controller.WebStaticAssetController;
 import com.norule.musicbot.web.service.MinecraftStatusWebService;
+import com.norule.musicbot.web.service.DashboardReadCache;
+import com.norule.musicbot.web.service.DashboardRequestGuard;
 import com.norule.musicbot.web.service.WebLanguageService;
 import com.norule.musicbot.web.service.WebSessionService;
 import com.norule.musicbot.web.service.WelcomePreviewService;
@@ -49,8 +51,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
     public class WebControlServer {
     private static final String BIND_HOST = "0.0.0.0";
@@ -71,6 +76,8 @@ import java.util.function.Supplier;
         return t;
     });
     private final WebSessionManager sessionManager = new WebSessionManager();
+    private final DashboardReadCache dashboardReads = new DashboardReadCache();
+    private final DashboardRequestGuard dashboardGuard = new DashboardRequestGuard(this);
     private final WebAuthController webAuthController;
     private final WebMetadataController webMetadataController;
     private final WebStaticAssetController webStaticAssetController;
@@ -169,6 +176,7 @@ import java.util.function.Supplier;
                 webStaticAssetController
         );
         cleanupExecutor.scheduleAtFixedRate(sessionManager::cleanupExpired, 5, 5, TimeUnit.MINUTES);
+        cleanupExecutor.scheduleAtFixedRate(dashboardReads::cleanupAndReport, 1, 1, TimeUnit.MINUTES);
     }
     public synchronized void syncWithConfig() {
         WebSettings web = webSettings();
@@ -311,18 +319,51 @@ import java.util.function.Supplier;
     public WelcomePreviewService welcomePreviewService() {
         return welcomePreviewService;
     }
+    public DashboardReadCache dashboardReads() {
+        return dashboardReads;
+    }
+    public DashboardRequestGuard dashboardGuard() {
+        return dashboardGuard;
+    }
     public Member resolveMember(Guild guild, long userId) {
         if (userId <= 0L) {
             return null;
         }
-        Member cached = guild.getMemberById(userId);
-        if (cached != null) {
-            return cached;
-        }
         try {
-            return guild.retrieveMemberById(userId).complete();
-        } catch (Exception ignored) {
+            return dashboardMember(guild, userId, false);
+        } catch (RuntimeException ignored) {
             return null;
+        }
+    }
+    public Member dashboardMember(Guild guild, long userId, boolean fresh) {
+        boolean useGateway = !fresh && jda.getStatus() == JDA.Status.CONNECTED;
+        if (useGateway) {
+            Member cached = guild.getMemberById(userId);
+            if (cached != null) return cached;
+        }
+        if (fresh) return fetchDashboardMember(guild, userId, false);
+        return dashboardReads.read(new DashboardReadCache.Key<>(guild.getIdLong(), "authorization", userId),
+                0, () -> fetchDashboardMember(guild, userId, useGateway));
+    }
+
+    private Member fetchDashboardMember(Guild guild, long userId, boolean useGateway) {
+        return awaitDashboardDiscord(guild.retrieveMemberById(userId).useCache(useGateway)
+                .timeout(5, TimeUnit.SECONDS).submit(), 5);
+    }
+
+    public <T> T awaitDashboardDiscord(CompletableFuture<T> request, int timeoutSeconds) {
+        try {
+            return request.get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            request.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Dashboard Discord request interrupted", interrupted);
+        } catch (TimeoutException timeout) {
+            request.cancel(true);
+            throw new IllegalStateException("Dashboard Discord request timed out", timeout);
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof RuntimeException cause) throw cause;
+            throw new IllegalStateException("Dashboard Discord request failed", failed);
         }
     }
     public boolean hasControlPermission(Member member) {

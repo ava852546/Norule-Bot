@@ -8,6 +8,7 @@ import com.norule.musicbot.domain.selfrole.SelfRoleConfig;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Panel;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Rejected;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Settings;
+import com.norule.musicbot.service.selfrole.SelfRoleRepository;
 import com.norule.musicbot.service.selfrole.SelfRoleService.Snapshot;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.sun.net.httpserver.HttpExchange;
@@ -34,25 +35,28 @@ public final class SelfRoleWebService {
         this.owner = owner;
     }
 
-    public void handle(HttpExchange exchange, Guild guild, String userId, String action) throws IOException {
+    void handle(HttpExchange exchange, Guild guild, String userId, String action, DashboardRequestGuard.Kind kind)
+            throws IOException {
         String lang = owner.normalizeLang(owner.parseUrlEncoded(exchange.getRequestURI().getRawQuery()).get("lang"));
         try {
-            Member actor = guild.retrieveMemberById(userId).useCache(false).timeout(5, TimeUnit.SECONDS).complete();
+            String method = exchange.getRequestMethod();
+            Member actor = owner.dashboardMember(guild, Long.parseLong(userId), !"GET".equals(method));
             permissions.manager(actor);
             SelfRoleOps ops = owner.selfRoleOps();
             SelfRoleConfig.require(ops != null, "unavailable");
-            String method = exchange.getRequestMethod();
-            Object result;
-            if ("GET".equals(method)) {
-                result = read(ops, exchange, guild, actor, action);
-            } else if ("POST".equals(method)) {
-                result = write(ops, exchange, guild, actor, action);
-            } else {
-                error(exchange, 405, lang, "invalid");
-                return;
-            }
-            int status = result instanceof DeleteResult deletion && !deletion.complete() ? 202 : 200;
-            owner.sendJson(exchange, status, DataObject.fromJson(JSON.writeValueAsString(Map.of("data", result))));
+            owner.dashboardGuard().runGuild(exchange, guild.getIdLong(), kind, () -> {
+                Object result;
+                if ("GET".equals(method)) {
+                    result = read(ops, exchange, guild, actor, action);
+                } else if ("POST".equals(method)) {
+                    result = write(ops, exchange, guild, actor, action);
+                } else {
+                    error(exchange, 405, lang, "invalid");
+                    return;
+                }
+                int status = result instanceof DeleteResult deletion && !deletion.complete() ? 202 : 200;
+                owner.sendJson(exchange, status, DataObject.fromJson(JSON.writeValueAsString(Map.of("data", result))));
+            });
         } catch (Rejected failure) {
             int status = switch (failure.code()) {
                 case "permission", "protected_role" -> 403;
@@ -88,7 +92,9 @@ public final class SelfRoleWebService {
                         .map(role -> Map.of("id", role.getId(), "name", role.getName())).toList();
                 var assignable = ops.assignable(actor).stream().map(role -> role.getId()).toList();
                 int days = Math.min(30, snapshot.settings().retentionDays());
-                var totals = ops.totals(actor, System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days));
+                var totals = owner.dashboardReads().read(new DashboardReadCache.Key<SelfRoleRepository.Totals>(
+                        guild.getIdLong(), "self-role-totals", days), 30,
+                        () -> ops.totals(actor, System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days)));
                 yield Map.of("panels", snapshot.panels(), "settings", snapshot.settings(), "channels", channels,
                         "roles", roles, "assignable", assignable, "totals", totals, "days", days,
                         "panelStates", panelStates(snapshot));

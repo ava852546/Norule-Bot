@@ -98,6 +98,7 @@ class GuildActivityWebServiceTest {
             default -> throw new AssertionError(method.getName());
         });
         var jda = proxy(JDA.class, (o, method, args) -> {
+            if ("getStatus".equals(method.getName())) return JDA.Status.CONNECTED;
             assertEquals("getGuildById", method.getName());
             return (long) args[0] == 1 ? guild : null;
         });

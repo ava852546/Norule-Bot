@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { DashboardApiError, dashboardApi } from '../../composables/useDashboardApi'
+import { DashboardApiError, dashboardApi, dashboardDownload, dashboardRetrySeconds, type DashboardRequestOptions } from '../../composables/useDashboardApi'
+import { dashboardErrorMessage, isDashboardAbort, useDashboardRefresh } from '../../composables/useDashboardRefresh'
 import { useDashboard } from '../../composables/useDashboard'
 import type { LevelingAudit, LevelingBoard, LevelingMember, LevelingReward, LevelingSettings, LevelingSummary, LevelNoticePreview, LevelNoticeStatus, LevelNotificationSettings } from '../../types/leveling'
 import LevelNotificationPreview from './LevelNotificationPreview.vue'
@@ -9,7 +10,7 @@ const dashboard = useDashboard()
 const { t } = dashboard.i18n
 const views = ['overview', 'rules', 'rewards', 'leaderboard', 'members', 'notifications', 'appearance', 'multipliers', 'data'] as const
 type View = typeof views[number]
-type Request = <T>(path: string, options?: RequestInit) => Promise<T>
+type Request = <T>(path: string, options?: DashboardRequestOptions) => Promise<T>
 const view = ref<View>('overview')
 const form = ref<LevelingSettings>()
 const summary = ref<LevelingSummary>()
@@ -18,6 +19,7 @@ const rewards = ref<LevelingReward[]>([])
 const audits = ref<LevelingAudit[]>([])
 const members = ref<LevelingMember[]>([])
 const busy = ref(false)
+const writing = ref(false)
 const status = ref('')
 const failed = ref(false)
 const boardType = ref('TOTAL')
@@ -40,6 +42,12 @@ const specificLevelsInput = ref('')
 let currentRequest: AbortController | undefined
 let savedSettings = ''
 let savedSpecificLevels = ''
+let memberTimer: ReturnType<typeof setTimeout> | undefined
+let lastFocus = 0
+let loadedMemberQuery = ''
+let loadedBoardTarget = ''
+let loadedBoardPage = 1
+let loadedAuditCursor = ''
 
 const base = computed(() => `/api/guild/${encodeURIComponent(dashboard.state.selectedGuildId)}/leveling`)
 const number = computed(() => new Intl.NumberFormat(dashboard.i18n.state.language))
@@ -102,49 +110,93 @@ function apiError(error: unknown) {
   if (code === 'LEVELING_SETTINGS_CHANGED') return label('stale', '設定已更新，請重新載入後再試。')
   if (code === 'LEVELING_CONFIRMATION_REQUIRED') return label('expired', '確認已過期，請重新預覽。')
   if (code === 'LEVELING_MANAGE_ROLES_REQUIRED') return label('role_permission', '這項操作需要管理身分組權限。')
-  if (code === 'RATE_LIMITED') return label('rate_limit', '操作過於頻繁，請稍後再試。')
+  if (code === 'RATE_LIMITED') return dashboardErrorMessage(error, label('rate_limit', '操作過於頻繁，請稍後再試。'))
   if (code === 'INVALID_LEVELING_INPUT') return label('invalid_input', '請檢查輸入值。')
   return label('failed', '操作失敗，請稍後再試。')
 }
 
-async function run(action: (request: Request) => Promise<void>) {
-  if (busy.value || !dashboard.state.selectedGuildId) return
+async function run(action: (request: Request, signal: AbortSignal) => Promise<void>, mode: 'read' | 'write' = 'read', fresh = false) {
+  if (writing.value || !dashboard.state.selectedGuildId) return
+  currentRequest?.abort()
   const controller = new AbortController()
   currentRequest = controller
   const origin = base.value
-  const request: Request = async <T,>(path: string, options?: RequestInit) => {
-    const result = await dashboardApi<T>(`${origin}${path}`, { ...options, signal: controller.signal })
+  const request: Request = async <T,>(path: string, options?: DashboardRequestOptions) => {
+    const result = await dashboardApi<T>(`${origin}${path}`, { fresh, ...options, signal: controller.signal })
     if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError')
     return result
   }
   busy.value = true
+  writing.value = mode === 'write'
   failed.value = false
   status.value = ''
   try {
-    await action(request)
+    await action(request, controller.signal)
   } catch (error) {
-    if (!controller.signal.aborted) {
+    if (!controller.signal.aborted && !isDashboardAbort(error)) {
       failed.value = true
       status.value = apiError(error)
     }
   } finally {
-    if (currentRequest === controller) busy.value = false
+    if (currentRequest === controller) {
+      busy.value = false
+      writing.value = false
+    }
   }
 }
 
-async function loadBoard(request: Request, page = 1, target = '') {
-  board.value = await request<LevelingBoard>(`/leaderboard?type=${boardType.value}&period=${period.value}&page=${page}${target ? `&userId=${encodeURIComponent(target)}` : ''}`)
-  if (target) status.value = board.value.targetRank ? `${label('rank', '排名')} #${format(board.value.targetRank)}` : label('unranked', '這位成員在此範圍沒有排名。')
+function boardPath(page = 1, target = '') {
+  const params = new URLSearchParams({ type: boardType.value, period: period.value, page: String(page) })
+  if (target) params.set('userId', target)
+  return '/leaderboard?' + params
 }
 
-async function loadView(request: Request) {
-  if (!form.value) setForm(await request<LevelingSettings>('/settings'))
-  if (view.value === 'overview') summary.value = await request<LevelingSummary>('/stats')
-  if (view.value === 'leaderboard') await loadBoard(request)
-  if (view.value === 'rewards') rewards.value = (await request<{ rewards: LevelingReward[] }>('/rewards')).rewards
-  if (view.value === 'notifications') await loadNotices(request)
-  if (view.value === 'data') audits.value = (await request<{ entries: LevelingAudit[] }>('/audit-logs')).entries
+function needsSettings(section: View) {
+  return section === 'rules' || section === 'rewards' || section === 'notifications'
+    || section === 'appearance' || section === 'multipliers'
 }
+
+async function loadBoard(request: Request, page = 1, target = '') {
+  board.value = await request<LevelingBoard>(boardPath(page, target))
+  loadedBoardTarget = target
+  loadedBoardPage = board.value.page
+  if (target) status.value = board.value.targetRank
+    ? label('rank', '排名') + ' #' + format(board.value.targetRank) : label('unranked', '這位成員在此範圍沒有排名。')
+}
+
+async function loadView(request: Request, refresh = false) {
+  const current = view.value
+  if (needsSettings(current) && (!form.value || refresh)) {
+    const draft = JSON.stringify(form.value)
+    const input = specificLevelsInput.value
+    const settings = await request<LevelingSettings>('/settings')
+    if (draft === JSON.stringify(form.value) && input === specificLevelsInput.value) setForm(settings)
+  }
+  if (current === 'overview') summary.value = await request<LevelingSummary>('/stats')
+  if (current === 'leaderboard') await loadBoard(request, loadedBoardPage, loadedBoardTarget)
+  if (current === 'rewards') rewards.value = (await request<{ rewards: LevelingReward[] }>('/rewards')).rewards
+  if (current === 'notifications') await loadNotices(request)
+  if (current === 'data') audits.value = (await request<{ entries: LevelingAudit[] }>(
+    '/audit-logs' + (loadedAuditCursor ? '?before=' + loadedAuditCursor : ''),
+  )).entries
+  if (current === 'members' && loadedMemberQuery) await loadMembers(request, loadedMemberQuery)
+}
+
+function loadMetadata(section: View, fresh = false) {
+  if (section === 'rules' || section === 'rewards' || section === 'multipliers') {
+    return dashboard.loadGuildMetadata('leveling', fresh)
+  }
+}
+
+async function loadActive(refresh = false) {
+  const current = view.value
+  await Promise.all([
+    run(request => loadView(request, refresh), 'read', refresh),
+    loadMetadata(current, refresh),
+  ])
+}
+
+const unregisterDraft = dashboard.registerDraft(hasSettingsDraft)
 
 async function loadNotices(request: Request) {
   const result = await request<{
@@ -205,18 +257,27 @@ function testNotice() {
     failed.value = !result.sent
     status.value = result.sent ? label('notice_test_sent', '已發送測試通知。')
       : noticeReason(result.reason ?? 'DISCORD_ERROR')
-  })
+  }, 'write')
 }
 
 function open(section: View) {
+  if (writing.value || section === view.value) return
+  clearTimeout(memberTimer)
   view.value = section
-  void run(loadView)
+  void loadActive()
 }
 
 watch(base, () => {
   currentRequest?.abort()
   currentRequest = undefined
+  clearTimeout(memberTimer)
+  loadedMemberQuery = ''
+  loadedBoardTarget = ''
+  loadedBoardPage = 1
+  loadedAuditCursor = ''
+  lastFocus = 0
   busy.value = false
+  writing.value = false
   form.value = undefined
   summary.value = undefined
   board.value = undefined
@@ -231,20 +292,22 @@ watch(base, () => {
   selected.value = undefined
   rewardRole.value = ''
   search.value = ''
-  void run(loadView)
-}, { immediate: true })
+  void loadActive()
+}, { immediate: true, flush: 'sync' })
 function refreshPersistedSettings() {
-  if (hasSettingsDraft()) return
+  if (!form.value || !needsSettings(view.value) || hasSettingsDraft() || busy.value
+    || Date.now() - lastFocus < 15_000 || dashboardRetrySeconds(base.value + '/settings')) return
+  lastFocus = Date.now()
   void run(async request => {
     const settings = await request<LevelingSettings>('/settings')
     if (!hasSettingsDraft()) setForm(settings)
-    if (view.value === 'rewards') rewards.value = (await request<{ rewards: LevelingReward[] }>('/rewards')).rewards
-    if (view.value === 'notifications') await loadNotices(request)
-  })
+  }, 'read', true)
 }
 
 onMounted(() => window.addEventListener('focus', refreshPersistedSettings))
 onBeforeUnmount(() => {
+  unregisterDraft()
+  clearTimeout(memberTimer)
   window.removeEventListener('focus', refreshPersistedSettings)
   currentRequest?.abort()
 })
@@ -267,16 +330,65 @@ function save() {
       }))) return
       confirmation = impact.token
     }
-    setForm(await request<LevelingSettings>('/settings', payload('PATCH', {
+    const draft = JSON.stringify(settings)
+    const input = specificLevelsInput.value
+    const updated = await request<LevelingSettings>('/settings', payload('PATCH', {
       ...settings, notification: { ...settings.notification, specificLevels: specificLevels.value }, confirmation,
-    })))
+    }))
+    if (draft === JSON.stringify(form.value) && input === specificLevelsInput.value) setForm(updated)
+    else if (form.value) {
+      form.value.revision = updated.revision
+      savedSettings = JSON.stringify(updated)
+      savedFormula.value = JSON.stringify(updated.formula)
+      savedSpecificLevels = updated.notification.specificLevels.join(', ')
+    }
     status.value = label('saved', '已儲存。')
-  })
+  }, 'write')
 }
 
-function reload() {
-  form.value = undefined
-  void run(loadView)
+function refreshRequests() {
+  const current = view.value
+  const paths: Partial<Record<View, string>> = {
+    overview: '/stats',
+    leaderboard: boardPath(loadedBoardPage, loadedBoardTarget),
+    members: loadedMemberQuery ? '/members?q=' + encodeURIComponent(loadedMemberQuery) : undefined,
+    notifications: '/notifications',
+    rewards: '/rewards',
+    data: '/audit-logs' + (loadedAuditCursor ? '?before=' + loadedAuditCursor : ''),
+  }
+  const urls = [needsSettings(current) ? '/settings' : undefined, paths[current]]
+    .filter(Boolean).map(path => base.value + path)
+  if (['rules', 'rewards', 'multipliers'].includes(current)) urls.push(...dashboard.metadataUrls('leveling'))
+  return urls
+}
+
+const refresh = useDashboardRefresh({
+  key: () => base.value + ':' + view.value,
+  requests: refreshRequests,
+  busy: () => busy.value || dashboard.state.loadingMetadata,
+  confirm: () => !needsSettings(view.value) || !hasSettingsDraft()
+    || window.confirm(t('dashboard_discard_draft', '有尚未儲存的設定，確定要捨棄嗎？')),
+  refresh: () => loadActive(true),
+})
+const noticeRefresh = useDashboardRefresh({
+  key: () => base.value + ':notice-status',
+  requests: () => [base.value + '/notifications'],
+  busy: () => busy.value,
+  refresh: () => run(loadNotices, 'read', true),
+})
+const exports = useDashboardRefresh({
+  key: () => base.value + ':export',
+  requests: () => [base.value + '/export?format=csv'],
+  busy: () => busy.value,
+  refresh: () => download('csv'),
+  cooldownMs: 0,
+})
+
+function download(format: 'csv' | 'json') {
+  return run(async (_request, signal) => {
+    await dashboardDownload(base.value + '/export?format=' + format,
+      'leveling-' + dashboard.state.selectedGuildId + '.' + format, signal)
+  })
 }
 
 function selectPage(page: number) { void run(request => loadBoard(request, page)) }
@@ -293,16 +405,31 @@ function editReward(roleId = '') {
     }
     await loadView(request)
     status.value = label('saved', '已儲存。')
-  })
+  }, 'write')
+}
+
+async function loadMembers(request: Request, query: string) {
+  const result = await request<{ members: LevelingMember[] }>('/members?q=' + encodeURIComponent(query))
+  if (view.value !== 'members' || search.value.trim() !== query) return
+  members.value = result.members
+  selected.value = members.value.find(row => row.userId === selected.value?.userId)
+  loadedMemberQuery = query
+  if (!members.value.length) status.value = label('no_members', '找不到成員。')
 }
 
 function findMembers() {
-  void run(async request => {
-    selected.value = undefined
-    members.value = (await request<{ members: LevelingMember[] }>(`/members?q=${encodeURIComponent(search.value.trim())}`)).members
-    if (!members.value.length) status.value = label('no_members', '找不到成員。')
-  })
+  clearTimeout(memberTimer)
+  const query = search.value.trim()
+  if (!query) return
+  if (!writing.value) currentRequest?.abort()
+  memberTimer = setTimeout(() => {
+    if (search.value.trim() === query && view.value === 'members') void run(request => loadMembers(request, query))
+  }, 400)
 }
+
+watch(search, () => {
+  if (view.value === 'members') findMembers()
+})
 
 function adjust() {
   void run(async request => {
@@ -316,7 +443,7 @@ function adjust() {
     members.value = members.value.map(row => row.userId === updated.userId ? updated : row)
     selected.value = updated
     status.value = label('saved', '已儲存。')
-  })
+  }, 'write')
 }
 
 function olderAudits() {
@@ -324,7 +451,10 @@ function olderAudits() {
   if (!cursor) return
   void run(async request => {
     const entries = (await request<{ entries: LevelingAudit[] }>(`/audit-logs?before=${cursor}`)).entries
-    if (entries.length) audits.value = entries
+    if (entries.length) {
+      audits.value = entries
+      loadedAuditCursor = cursor
+    }
     else status.value = label('end_audit', '沒有更早的紀錄。')
   })
 }
@@ -335,13 +465,13 @@ function olderAudits() {
     <nav class="leveling-tools" :aria-label="label('title', '等級與經驗值')">
       <button v-for="section in views" :key="section" type="button" class="nr-button"
               :class="{ 'is-primary': view === section }" :aria-current="view === section ? 'page' : undefined"
-              :disabled="busy" @click="open(section)">{{ viewLabels[section] }}</button>
-      <button type="button" class="nr-button" :disabled="busy" @click="reload">{{ label('reload', '重新載入') }}</button>
+              :disabled="writing" @click="open(section)">{{ viewLabels[section] }}</button>
+      <button type="button" class="nr-button" :disabled="refresh.disabled.value" @click="refresh.run">{{ refresh.label(label('reload', '重新載入')) }}</button>
     </nav>
     <p v-if="status" :role="failed ? 'alert' : 'status'" class="leveling-status">{{ status }}</p>
     <p v-else-if="busy" role="status" class="leveling-status">{{ label('loading', '處理中…') }}</p>
 
-    <template v-if="form">
+    <template v-if="form || !needsSettings(view)">
       <DashboardSection v-if="view === 'overview' && summary" :title="viewLabels.overview">
         <dl class="leveling-metrics">
           <div><dt>{{ label('participants', '參與成員') }}</dt><dd>{{ format(summary.members) }}</dd></div>
@@ -367,7 +497,7 @@ function olderAudits() {
         </details>
       </DashboardSection>
 
-      <form v-if="view === 'rules'" class="leveling-workspace" @submit.prevent="save">
+      <form v-if="view === 'rules' && form" class="leveling-workspace" @submit.prevent="save">
         <DashboardSection :title="label('general', '基本設定')">
           <DashboardToggle v-model="form.enabled" :label="label('enable', '啟用等級系統')" :disabled="busy" />
           <div class="leveling-fields">
@@ -412,7 +542,7 @@ function olderAudits() {
         <div><button type="submit" class="nr-button is-primary" :disabled="busy">{{ label('save', '儲存設定') }}</button></div>
       </form>
 
-      <DashboardSection v-if="view === 'rewards'" :title="viewLabels.rewards">
+      <DashboardSection v-if="view === 'rewards' && form" :title="viewLabels.rewards">
         <form class="leveling-tools" @submit.prevent="save">
           <label class="nr-field"><span>{{ label('reward_mode', '授予模式') }}</span><select v-model="form.rewardMode"><option value="STACK">{{ label('stack', '累積') }}</option><option value="REPLACE">{{ label('replace', '只保留最高獎勵') }}</option></select></label>
           <button type="submit" class="nr-button" :disabled="busy">{{ label('save', '儲存設定') }}</button>
@@ -468,7 +598,7 @@ function olderAudits() {
         </form>
       </DashboardSection>
 
-      <form v-if="view === 'notifications'" @submit.prevent="save">
+      <form v-if="view === 'notifications' && form" @submit.prevent="save">
         <DashboardSection :title="viewLabels.notifications">
           <div class="leveling-fields">
             <label class="nr-field">
@@ -538,7 +668,7 @@ function olderAudits() {
           </div>
         </DashboardSection>
         <DashboardSection :title="label('notice_recent', '最近發送狀態')">
-          <button type="button" class="nr-button" :disabled="busy" @click="run(loadNotices)">{{ label('reload', '重新載入') }}</button>
+          <button type="button" class="nr-button" :disabled="noticeRefresh.disabled.value" @click="noticeRefresh.run">{{ noticeRefresh.label(label('reload', '重新載入')) }}</button>
           <p v-if="!noticeStatuses.length">{{ label('notice_no_history', '目前沒有通知紀錄。') }}</p>
           <div v-else class="leveling-audit">
             <table class="leveling-table">
@@ -556,7 +686,7 @@ function olderAudits() {
         </DashboardSection>
       </form>
 
-      <form v-if="view === 'appearance'" @submit.prevent="save">
+      <form v-if="view === 'appearance' && form" @submit.prevent="save">
         <DashboardSection :title="viewLabels.appearance">
           <div class="leveling-fields">
             <label class="nr-field"><span>{{ label('card_background', '卡片底色') }}</span><input type="color" :value="hex(form.options.rankStyle.background)" @input="form.options.rankStyle.background = color($event)"></label>
@@ -567,7 +697,7 @@ function olderAudits() {
         </DashboardSection>
       </form>
 
-      <form v-if="view === 'multipliers'" @submit.prevent="save">
+      <form v-if="view === 'multipliers' && form" @submit.prevent="save">
         <DashboardSection :title="viewLabels.multipliers" :description="label('boost_rule', '同一類型採用最高倍率。不同類型相乘，最多達到設定上限。')">
           <label class="nr-field"><span>{{ label('boost_cap', '倍率上限') }}</span><input v-model.number="form.options.multiplierCap" type="number" min="1" max="10" step="0.01" required></label>
           <fieldset v-for="(rule, index) in form.options.multipliers" :key="index" class="leveling-fields leveling-boost">
@@ -589,7 +719,7 @@ function olderAudits() {
 
       <template v-if="view === 'data'">
         <DashboardSection :title="label('export', '資料匯出')">
-          <div class="leveling-tools"><a class="nr-button" :href="`${base}/export?format=csv`">{{ label('export_csv', '匯出 CSV') }}</a><a class="nr-button" :href="`${base}/export?format=json`">{{ label('export_json', '匯出 JSON') }}</a></div>
+          <div class="leveling-tools"><button type="button" class="nr-button" :disabled="exports.disabled.value" @click="exports.run">{{ exports.label(label('export_csv', '匯出 CSV')) }}</button><button type="button" class="nr-button" :disabled="exports.disabled.value" @click="download('json')">{{ exports.label(label('export_json', '匯出 JSON')) }}</button></div>
         </DashboardSection>
         <DashboardSection :title="label('audit', '操作紀錄')">
           <p v-if="!audits.length">{{ label('no_audit', '目前沒有操作紀錄。') }}</p>

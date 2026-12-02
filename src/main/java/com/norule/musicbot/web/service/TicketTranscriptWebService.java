@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 public final class TicketTranscriptWebService {
     private final WebControlServer owner;
@@ -64,28 +65,27 @@ public final class TicketTranscriptWebService {
             }
         }
 
-        target.sendMessageEmbeds(panel.build())
-                .setComponents(buildTicketPanelOpenComponents(ticket, lang))
-                .queue(
-                        ok -> {
-                            try {
-                                owner.sendJson(exchange, 200, DataObject.empty()
-                                        .put("ok", true)
-                                        .put("message", owner.i18n().t(lang, "ticket.panel_sent", java.util.Map.of("channel", target.getAsMention()))));
-                            } catch (IOException ignored) {
-                            }
-                        },
-                        err -> {
-                            try {
-                                owner.sendJson(exchange, 500, DataObject.empty()
-                                        .put("error", owner.i18n().t(lang, "ticket.panel_send_failed")));
-                            } catch (IOException ignored) {
-                            }
-                        }
-                );
+        try {
+            owner.awaitDashboardDiscord(target.sendMessageEmbeds(panel.build())
+                    .setComponents(buildTicketPanelOpenComponents(ticket, lang))
+                    .timeout(10, TimeUnit.SECONDS).submit(), 10);
+        } catch (RuntimeException failure) {
+            owner.sendJson(exchange, 500, DataObject.empty()
+                    .put("error", owner.i18n().t(lang, "ticket.panel_send_failed")));
+            return;
+        }
+        owner.sendJson(exchange, 200, DataObject.empty().put("ok", true)
+                .put("message", owner.i18n().t(lang, "ticket.panel_sent", java.util.Map.of("channel", target.getAsMention()))));
     }
 
     public void handleTicketTranscriptList(HttpExchange exchange, Guild guild) throws IOException {
+        DataObject payload = owner.dashboardReads().read(
+                new DashboardReadCache.Key<>(guild.getIdLong(), "ticket-history", owner.resolveHomeUrl(owner.webSettings())),
+                15, () -> buildTicketTranscriptList(guild));
+        owner.sendJson(exchange, 200, payload);
+    }
+
+    private DataObject buildTicketTranscriptList(Guild guild) {
         long guildId = guild.getIdLong();
         int removed = owner.ticketService().cleanupOldTranscripts(guildId, 90);
         List<TicketService.TranscriptFile> files = owner.ticketService().listTranscripts(guildId, 500);
@@ -104,10 +104,7 @@ public final class TicketTranscriptWebService {
                     .put("url", resolvedUrl));
         }
 
-        owner.sendJson(exchange, 200, DataObject.empty()
-                .put("retentionDays", 90)
-                .put("cleaned", removed)
-                .put("files", rows));
+        return DataObject.empty().put("retentionDays", 90).put("cleaned", removed).put("files", rows);
     }
 
     public void handleTicketTranscriptDownload(HttpExchange exchange, Guild guild, String encodedFileName) throws IOException {

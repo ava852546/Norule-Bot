@@ -11,6 +11,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 
 public final class DiscordOAuthClient {
     private static final int DEFAULT_TIMEOUT_SECONDS = 15;
@@ -56,17 +57,43 @@ public final class DiscordOAuthClient {
         return DataObject.fromJson(response.body());
     }
 
-    public DataArray fetchUserGuilds(String accessToken) throws IOException, InterruptedException {
+    public record GuildList(DataArray guilds, int status, Instant retryAt) {
+        public int retryAfterSeconds() {
+            if (retryAt == null) return 0;
+            return (int) Math.clamp((Duration.between(Instant.now(), retryAt).toMillis() + 999) / 1000, 1, Integer.MAX_VALUE);
+        }
+    }
+
+    public GuildList fetchUserGuilds(String accessToken) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder(URI.create("https://discord.com/api/users/@me/guilds"))
                 .timeout(Duration.ofSeconds(DEFAULT_TIMEOUT_SECONDS))
                 .header("Authorization", "Bearer " + accessToken)
                 .GET()
                 .build();
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IllegalStateException("failed to load guilds: HTTP " + response.statusCode());
+        if (response.statusCode() == 429) {
+            return new GuildList(null, 429, Instant.now().plusSeconds(retryAfter(response)));
         }
-        return DataArray.fromJson(response.body());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            return new GuildList(null, response.statusCode(), null);
+        }
+        return new GuildList(DataArray.fromJson(response.body()), response.statusCode(), null);
+    }
+
+    private static long retryAfter(HttpResponse<String> response) {
+        double seconds = 1;
+        try {
+            seconds = Math.max(seconds, Double.parseDouble(response.headers().firstValue("Retry-After").orElse("1")));
+        } catch (NumberFormatException ignored) {
+            // Discord also includes a duration in its rate-limit response.
+        }
+        try {
+            double bodySeconds = Double.parseDouble(String.valueOf(DataObject.fromJson(response.body()).get("retry_after")));
+            if (Double.isFinite(bodySeconds)) seconds = Math.max(seconds, bodySeconds);
+        } catch (IllegalArgumentException | net.dv8tion.jda.api.exceptions.ParsingException ignored) {
+            // The header still applies when an upstream error has a different body format.
+        }
+        return Double.isFinite(seconds) ? Math.clamp((long) Math.ceil(seconds), 1, Integer.MAX_VALUE) : 1;
     }
 
     private String encode(String value) {
