@@ -34,6 +34,10 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
         return new LevelSettings(value, zone, formula, text, voice, excludedChannels, excludedRoles, rewardMode, notification, options);
     }
 
+    public LevelSettings withNotification(Notification value) {
+        return new LevelSettings(enabled, zone, formula, text, voice, excludedChannels, excludedRoles, rewardMode, value, options);
+    }
+
     public boolean preservesVoiceProgress(LevelSettings next) {
         return enabled && next.enabled && zone.equals(next.zone);
     }
@@ -115,6 +119,11 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
                             int milestone, int color, String image, boolean mention, String template) {
             this(destination, channelId, embed, when, milestone, color, image, mention, template,
                     "", true, true, true, true, false, 0, Set.of());
+        }
+
+        public Notification withDestination(Destination value, long targetId) {
+            return new Notification(value, targetId, embed, when, milestone, color, image, mention, template,
+                    title, showAvatar, showXp, showRank, showProgress, showRewards, deleteAfterSeconds, specificLevels);
         }
 
         public Notification {

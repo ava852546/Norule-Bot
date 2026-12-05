@@ -134,6 +134,35 @@ class GuildLevelingWebServiceTest {
     }
 
     @Test
+    void dashboardReadsTheResetRevisionAndInvalidatesCachedGuildChannels(@TempDir Path temp) throws Exception {
+        var owner = createOwner(temp);
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        try (var leveling = new LevelingService(repository, Clock.systemUTC(), owner.dashboardReads()::invalidateGuild)) {
+            owner.setLevelingService(leveling);
+            var route = new GuildSettingsWebService(owner);
+            var notice = LevelSettings.Notification.DEFAULT.withDestination(LevelSettings.Destination.CHANNEL, 123);
+            var settings = LevelSettings.DEFAULT.withEnabled(true).withNotification(notice);
+            leveling.saveSettings(1, 5, 0, settings);
+            var before = request(route, "GET", "/settings", null, 200);
+            assertEquals("123", before.getObject("notification").getString("channelId"));
+            var channels = new DashboardReadCache.Key<String>(1, "discord-channels", "");
+            assertEquals("123", owner.dashboardReads().read(channels, 60, () -> "123"));
+
+            assertNotNull(leveling.resetDeletedNotificationChannel(1, 123));
+
+            assertEquals("", owner.dashboardReads().read(channels, 60, () -> ""));
+            var latest = request(route, "GET", "/settings", null, 200);
+            assertEquals(2, latest.getLong("revision"));
+            assertEquals("ORIGINAL", latest.getObject("notification").getString("destination"));
+            assertEquals("0", latest.getObject("notification").getString("channelId"));
+            var stale = request(route, "PATCH", "/settings", DataObject.empty().put("revision", 1), 409);
+            assertEquals("LEVELING_SETTINGS_CHANGED", stale.getString("errorCode"));
+        } finally {
+            owner.shutdown();
+        }
+    }
+
+    @Test
     void voiceSettingsUseSharedBoundsAndRejectInvalidOrStaleUpdatesAtomically(@TempDir Path temp) throws Exception {
         var owner = createOwner(temp);
         var database = new SqliteDatabase(temp.resolve("leveling.db"));

@@ -90,8 +90,8 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     @Override
     public void onChannelDelete(ChannelDeleteEvent event) {
-        if (leveling != null && event.isFromGuild() && event.getChannelType().isAudio()) {
-            leveling.channelDeleted(event.getGuild(), event.getChannel().getIdLong());
+        if (leveling != null && event.isFromGuild()) {
+            leveling.channelDeleted(event.getGuild(), event.getChannel().getIdLong(), event.getChannelType().isAudio());
         }
     }
 

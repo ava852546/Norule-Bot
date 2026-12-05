@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.regex.Pattern;
 
 public final class LevelingService implements AutoCloseable {
@@ -46,6 +48,7 @@ public final class LevelingService implements AutoCloseable {
     private static final int MAX_TEXT_COOLDOWNS = 32_768;
     private final LevelRepository repository;
     private final Clock clock;
+    private final LongConsumer notificationDestinationChanged;
     private final ConcurrentHashMap<Long, SettingsVersion> enabled = new ConcurrentHashMap<>();
     private final Set<Long> configured = ConcurrentHashMap.newKeySet();
     private final ArrayBlockingQueue<Write> writes = new ArrayBlockingQueue<>(4_096);
@@ -57,8 +60,13 @@ public final class LevelingService implements AutoCloseable {
     private BiFunction<Long, LevelSettings, Consumer<Instant>> prepareVoiceRefresh;
 
     public LevelingService(LevelRepository repository, Clock clock) {
+        this(repository, clock, guildId -> {});
+    }
+
+    public LevelingService(LevelRepository repository, Clock clock, LongConsumer notificationDestinationChanged) {
         this.repository = repository;
         this.clock = clock;
+        this.notificationDestinationChanged = notificationDestinationChanged;
         for (long guildId : repository.configuredGuilds()) {
             configured.add(guildId);
             SettingsVersion settings = repository.settings(guildId);
@@ -88,6 +96,25 @@ public final class LevelingService implements AutoCloseable {
 
     public synchronized void onVoiceSettingsChanged(BiFunction<Long, LevelSettings, Consumer<Instant>> prepareRefresh) {
         prepareVoiceRefresh = prepareRefresh;
+    }
+
+    public synchronized SettingsVersion resetDeletedNotificationChannel(long guildId, long channelId) {
+        if (!configured.contains(guildId)) return null;
+        SettingsVersion current = active(guildId);
+        if (current == null) current = settings(guildId);
+        var notice = current.settings().notification();
+        if (notice.destination() != LevelSettings.Destination.CHANNEL || notice.channelId() != channelId) return null;
+
+        var proposed = current.settings().withNotification(notice.withDestination(LevelSettings.Destination.ORIGINAL, 0));
+        SettingsVersion saved;
+        try {
+            saved = saveSettings(guildId, 0, current.revision(), proposed);
+        } catch (ConcurrentModificationException changed) {
+            cache(guildId, settings(guildId));
+            return null;
+        }
+        notificationDestinationChanged.accept(guildId);
+        return saved;
     }
 
     public synchronized SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings proposed) {
@@ -152,8 +179,9 @@ public final class LevelingService implements AutoCloseable {
         return repository.previewFormula(guildId, formula);
     }
 
-    public void text(long guildId, long userId, long channelId, long parentId, Set<Long> roles,
-                     long messageId, Instant occurredAt, String raw) {
+    // Keep the settings snapshot and enqueue on the same side of the settings write barrier.
+    public synchronized void text(long guildId, long userId, long channelId, long parentId, Set<Long> roles,
+                                  long messageId, Instant occurredAt, String raw) {
         SettingsVersion version = active(guildId);
         if (version == null || version.settings().excludes(channelId, parentId, roles)) {
             return;

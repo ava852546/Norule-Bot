@@ -15,8 +15,11 @@ import com.norule.musicbot.service.leveling.LevelingService;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
+import net.dv8tion.jda.api.utils.messages.MessageCreateData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -26,9 +29,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -41,17 +47,24 @@ final class DiscordLevelingDelivery implements AutoCloseable {
     private final Supplier<JDA> connected;
     private final Supplier<I18nService> i18n;
     private final LongFunction<String> language;
+    private final BiConsumer<Guild, Long> verifyChannelExists;
     private final ScheduledExecutorService scheduler;
     private final DiscordRolePermissions roles = new DiscordRolePermissions();
     private boolean sending;
 
     DiscordLevelingDelivery(LevelingService leveling, Clock clock, Supplier<JDA> connected,
                             Supplier<I18nService> i18n, LongFunction<String> language) {
+        this(leveling, clock, connected, i18n, language, DiscordLevelNotification::verifyChannelExists);
+    }
+
+    DiscordLevelingDelivery(LevelingService leveling, Clock clock, Supplier<JDA> connected,
+                            Supplier<I18nService> i18n, LongFunction<String> language, BiConsumer<Guild, Long> verifyChannelExists) {
         this.leveling = leveling;
         this.clock = clock;
         this.connected = connected;
         this.i18n = i18n;
         this.language = language;
+        this.verifyChannelExists = verifyChannelExists;
         scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("leveling-delivery")::unstarted);
         scheduler.scheduleWithFixedDelay(this::tick, 2, 2, TimeUnit.SECONDS);
     }
@@ -117,7 +130,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
                 notify(jda, guild, member, version, job, channelId, remaining);
             } else if (sync(guild, member, version, job, rank.profile().level())) {
                 leveling.finishJob(job, null);
-            } else {
+            } else if (leveling.active(job.guildId()) == version && currentConnection(jda)) {
                 leveling.finishJob(job, retryAt(job, NoticeReason.ROLE_UNAVAILABLE));
             }
         } catch (RuntimeException failure) {
@@ -248,9 +261,9 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         }
         var message = DiscordLevelNotification.render(notice, member, job.oldLevel(), job.level(), rank.profile().totalXp(),
                 rank.rank(), version.settings().formula(), rewards, i18n.get(), language.apply(job.guildId()), false);
-        if (!leveling.jobCurrent(job) || leveling.active(job.guildId()) != version || !currentConnection(jda)) return;
-        var future = DiscordLevelNotification.send(guild, notice, channelId, message,
-                job.guildId() + ":" + job.key(), () -> currentConnection(jda) && leveling.active(job.guildId()) == version);
+        BooleanSupplier current = () -> currentConnection(jda) && leveling.active(job.guildId()) == version;
+        if (!current.getAsBoolean() || !leveling.jobCurrent(job)) return;
+        var future = sendNotice(guild, notice, job, channelId, message, current);
         sending = true;
         future.whenCompleteAsync((sent, failure) -> {
             sending = false;
@@ -258,14 +271,58 @@ final class DiscordLevelingDelivery implements AutoCloseable {
                 if (failure == null) {
                     DiscordLevelNotification.deleteLater(sent, notice, job.key());
                     leveling.finishNotice(job, null, sent.getChannel().getIdLong(), NoticeStatus.SENT, NoticeReason.SENT);
-                } else if (currentConnection(jda) && leveling.active(job.guildId()) == version) {
-                    fail(job, channelId, DiscordLevelNotification.failureReason(failure));
+                } else if (current.getAsBoolean()) {
+                    if (DiscordLevelNotification.isUnknownChannel(failure)) {
+                        recoverDeletedChannel(jda, guild, member, version, job, channelId, remaining);
+                    } else {
+                        fail(job, channelId, DiscordLevelNotification.failureReason(failure));
+                    }
                 }
-                drain(jda, remaining);
+                if (!sending) drain(jda, remaining);
             } catch (RuntimeException unavailable) {
                 logOutboxFailure(unavailable);
             }
         }, scheduler);
+    }
+
+    private CompletableFuture<Message> sendNotice(Guild guild, LevelSettings.Notification notice, Job job, long channelId,
+                                                  MessageCreateData message, BooleanSupplier current) {
+        try {
+            var channel = resolveNoticeChannel(guild, channelId, current);
+            return DiscordLevelNotification.send(channel, notice, message, job.guildId() + ":" + job.key(), current);
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    private GuildMessageChannel resolveNoticeChannel(Guild guild, long channelId, BooleanSupplier current) {
+        try {
+            return DiscordLevelNotification.guildChannel(guild, channelId);
+        } catch (DiscordLevelNotification.DeliveryFailure failure) {
+            if (channelId <= 0 || failure.reason() != NoticeReason.CHANNEL_MISSING || !current.getAsBoolean()) throw failure;
+            verifyChannelExists.accept(guild, channelId);
+            // A gateway update may have populated the cache during the lookup.
+            return DiscordLevelNotification.guildChannel(guild, channelId);
+        }
+    }
+
+    private void recoverDeletedChannel(JDA jda, Guild guild, Member member, SettingsVersion version, Job job,
+                                       long channelId, Iterator<Job> remaining) {
+        if (version.settings().notification().destination() == LevelSettings.Destination.ORIGINAL) {
+            leveling.finishNotice(job, null, channelId, NoticeStatus.FAILED, NoticeReason.CHANNEL_MISSING);
+            return;
+        }
+        SettingsVersion saved;
+        synchronized (leveling) {
+            if (!currentConnection(jda) || leveling.active(job.guildId()) != version) return;
+            saved = leveling.resetDeletedNotificationChannel(job.guildId(), channelId);
+        }
+        if (saved == null || leveling.active(job.guildId()) != saved || !currentConnection(jda)) return;
+        if (job.channelId() == channelId) {
+            leveling.finishNotice(job, null, channelId, NoticeStatus.FAILED, NoticeReason.CHANNEL_MISSING);
+        } else {
+            notify(jda, guild, member, saved, job, job.channelId(), remaining);
+        }
     }
 
     private static void rewardLog(Job job, String eventId, long roleId, String reason, boolean granted) {

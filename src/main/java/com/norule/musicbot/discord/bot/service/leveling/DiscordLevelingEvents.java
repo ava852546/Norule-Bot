@@ -125,9 +125,18 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         }
     }
 
-    public void channelDeleted(Guild guild, long channelId) {
-        synchronized (leveling) {
-            voice.observe(guild.getIdLong(), channelId, leveling.active(guild.getIdLong()), Map.of(), clock.instant());
+    public void channelDeleted(Guild guild, long channelId, boolean audio) {
+        long guildId = guild.getIdLong();
+        if (audio) {
+            synchronized (leveling) {
+                voice.observe(guildId, channelId, leveling.active(guildId), Map.of(), clock.instant());
+            }
+        }
+        try {
+            leveling.resetDeletedNotificationChannel(guildId, channelId);
+        } catch (RuntimeException failure) {
+            LoggerFactory.getLogger(DiscordLevelingEvents.class).warn(
+                    "Could not reset leveling notification channel {} in guild {}", channelId, guildId, failure);
         }
     }
 

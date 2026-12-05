@@ -207,10 +207,10 @@ async function loadBoard(request: Request, page = 1, target = '') {
 
 async function loadView(request: Request, refresh = false) {
   const current = view.value
-  if (needsSettings(current) && (!form.value || refresh)) {
+  if (needsSettings(current) && (!form.value || refresh || current === 'notifications' && !hasSettingsDraft())) {
     const draft = JSON.stringify(form.value)
     const input = specificLevelsInput.value
-    const settings = await request<LevelingSettings>('/settings')
+    const settings = await request<LevelingSettings>('/settings', { fresh: true })
     if (draft === JSON.stringify(form.value) && input === specificLevelsInput.value) setForm(settings)
   }
   if (current === 'overview') summary.value = await request<LevelingSummary>('/stats')
@@ -242,7 +242,7 @@ const unregisterDraft = dashboard.registerDraft(hasSettingsDraft)
 async function loadNotices(request: Request) {
   const result = await request<{
     entries: LevelNoticeStatus[]; defaults: LevelNotificationSettings; channels: Array<{ id: string; name: string }>
-  }>('/notifications')
+  }>('/notifications', { fresh: true })
   noticeStatuses.value = result.entries
   noticeDefaults.value = result.defaults
   noticeChannels.value = result.channels
@@ -342,6 +342,7 @@ function refreshPersistedSettings() {
   void run(async request => {
     const settings = await request<LevelingSettings>('/settings')
     if (!hasSettingsDraft()) setForm(settings)
+    if (view.value === 'notifications' && !dashboardRetrySeconds(base.value + '/notifications')) await loadNotices(request)
   }, 'read', true)
 }
 

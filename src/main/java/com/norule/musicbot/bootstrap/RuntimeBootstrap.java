@@ -993,7 +993,10 @@ public final class RuntimeBootstrap {
         try {
             SqliteDatabase database = shared != null ? shared : new SqliteDatabase(guildSettingsPath.resolve("leveling.db"));
             Clock clock = Clock.systemUTC();
-            leveling = new LevelingService(new LevelingSqliteRepository(database), clock);
+            leveling = new LevelingService(new LevelingSqliteRepository(database), clock, guildId -> {
+                WebControlServer server = WEB_SERVER.get();
+                if (server != null) server.dashboardReads().invalidateGuild(guildId);
+            });
             var events = new DiscordLevelingEvents(leveling, clock, I18N_SERVICE::get, guildSettingsService::getLanguage);
             LEVELING_SERVICE.set(leveling);
             return events;

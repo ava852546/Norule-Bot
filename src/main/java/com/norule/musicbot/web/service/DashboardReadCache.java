@@ -95,6 +95,10 @@ public final class DashboardReadCache {
 
     public synchronized void beginGuildWrite(long guildId) {
         writingGuilds.add(guildId);
+        invalidateGuild(guildId);
+    }
+
+    public synchronized void invalidateGuild(long guildId) {
         entries.keySet().removeIf(key -> key.guildId() == guildId && !"authorization".equals(key.apiType()));
     }
 

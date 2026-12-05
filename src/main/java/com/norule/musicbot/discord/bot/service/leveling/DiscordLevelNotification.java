@@ -1,5 +1,6 @@
 package com.norule.musicbot.discord.bot.service.leveling;
 
+import com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor;
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
 import com.norule.musicbot.domain.leveling.LevelSettings.Notification;
@@ -14,9 +15,11 @@ import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.exceptions.InsufficientPermissionException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
+import net.dv8tion.jda.api.requests.Route;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
 import net.dv8tion.jda.api.utils.messages.MessageCreateBuilder;
 import net.dv8tion.jda.api.utils.messages.MessageCreateData;
+import net.dv8tion.jda.internal.requests.RestActionImpl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,6 +30,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
@@ -119,9 +123,21 @@ public final class DiscordLevelNotification {
         }
     }
 
+    static void verifyChannelExists(Guild guild, long channelId) {
+        // A cache miss can also mean a thread is archived or the bot lost access.
+        String id = Long.toUnsignedString(channelId);
+        var get = new RestActionImpl<Void>(guild.getJDA(), Route.Channels.GET_CHANNEL.compile(id));
+        DiscordRateLimitInterceptor.track(get, "LEVEL_NOTIFICATION_CHANNEL_VERIFY", true, false, "GET", "/channels/" + id)
+                .timeout(5, TimeUnit.SECONDS).complete();
+    }
+
     public static CompletableFuture<Message> send(Guild guild, Notification notice, long target,
                                                    MessageCreateData message, String eventId, BooleanSupplier current) {
-        GuildMessageChannel channel = guildChannel(guild, target);
+        return send(guildChannel(guild, target), notice, message, eventId, current);
+    }
+
+    static CompletableFuture<Message> send(GuildMessageChannel channel, Notification notice,
+                                           MessageCreateData message, String eventId, BooleanSupplier current) {
         checkChannel(channel, notice.embed());
         String nonce = UUID.nameUUIDFromBytes(eventId.getBytes(StandardCharsets.UTF_8))
                 .toString().replace("-", "").substring(0, 24);
@@ -149,9 +165,7 @@ public final class DiscordLevelNotification {
     }
 
     public static NoticeReason failureReason(Throwable failure) {
-        while (failure instanceof CompletionException || failure instanceof java.util.concurrent.ExecutionException) {
-            failure = failure.getCause();
-        }
+        failure = unwrap(failure);
         if (failure instanceof DeliveryFailure delivery) return delivery.reason();
         if (failure instanceof InsufficientPermissionException permission) {
             return permission.getPermission() == Permission.MESSAGE_EMBED_LINKS
@@ -167,6 +181,18 @@ public final class DiscordLevelNotification {
             };
         }
         return NoticeReason.DISCORD_ERROR;
+    }
+
+    static boolean isUnknownChannel(Throwable failure) {
+        return unwrap(failure) instanceof ErrorResponseException discord
+                && discord.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL;
+    }
+
+    private static Throwable unwrap(Throwable failure) {
+        while (failure instanceof CompletionException || failure instanceof ExecutionException) {
+            failure = failure.getCause();
+        }
+        return failure;
     }
 
     private static String expand(String template, Map<String, String> values) {
