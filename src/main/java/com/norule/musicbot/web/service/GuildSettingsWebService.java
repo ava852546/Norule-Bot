@@ -1,5 +1,6 @@
 package com.norule.musicbot.web.service;
 
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.domain.music.MusicPanelMode;
 import com.norule.musicbot.discord.bot.gateway.panel.MusicPanelModeResolver;
 import com.norule.musicbot.discord.bot.gateway.panel.MusicPanelTargetResolver;
@@ -105,7 +106,11 @@ public final class GuildSettingsWebService {
             return;
         }
         if (!owner.hasControlPermission(member)) {
-            owner.sendJson(exchange, 403, DataObject.empty().put("error", "Missing permission: Manage Server"));
+            if ("leveling".equals(segments[1]) && segments.length > 2 && "rewards".equals(segments[2])) {
+                owner.sendJson(exchange, 403, DataObject.empty().put("errorCode", RoleAssignmentReason.ACTOR_PERMISSION.code()));
+            } else {
+                owner.sendJson(exchange, 403, DataObject.empty().put("error", "Missing permission: Manage Server"));
+            }
             return;
         }
 

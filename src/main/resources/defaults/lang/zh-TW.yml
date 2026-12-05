@@ -970,6 +970,20 @@ self_role:
   help_description: "用面板上的按鈕或下拉選單領取或移除身分組。`/role list` 查看可領取選項，`/role status` 查看已持有的身分組。管理員可從 `/role panel create` 開始建立面板。"
   clear: "清除這個面板的身分組"
 
+role_assignment:
+  role: "身分組「{role}」"
+  missing: "這個身分組已不存在。請選擇現有的身分組，或移除這筆失效設定。"
+  everyone: "Discord 會自動給所有成員 @everyone。請選擇其他身分組。"
+  managed: "這個身分組由整合服務管理。請選擇可由伺服器管理員指派的身分組。"
+  protected_role: "這個身分組在伺服器或頻道中具有受保護的權限。請選擇沒有這些權限的身分組。"
+  bot_permission: "Bot 缺少「管理身分組」權限。請前往「伺服器設定 → 身分組」，授予 Bot 身分組「管理身分組」權限後再試。"
+  bot_hierarchy: "這個身分組等於或高於 Bot 的最高身分組。請前往「伺服器設定 → 身分組」，將 Bot 的最高身分組移至目標身分組上方，再試一次。"
+  actor_permission: "這項操作需要「管理伺服器」與「管理身分組」權限。請伺服器擁有者授予權限或代為操作。"
+  actor_hierarchy: "你的最高身分組等於或低於此身分組。請伺服器擁有者或階級更高的管理員代為操作。"
+  member_hierarchy: "Bot 無法管理目標成員。請前往「伺服器設定 → 身分組」，將 Bot 的最高身分組移至該成員的最高身分組上方。Discord 不允許 Bot 管理伺服器擁有者。"
+  discord_api: "Discord 未能完成操作。請查看 Discord 服務狀態，稍後再試。"
+  settings_changed: "設定或獎勵已更新。請重新整理面板或 Dashboard，或重新執行指令。"
+
 leveling:
   panel:
     settings: "等級系統設定"
@@ -1098,7 +1112,8 @@ leveling:
     formula_explanation_value: "`a × n² + b × n + c`"
     entries: "項目"
     saved: "設定已儲存。"
-    denied: "你需要具備管理伺服器權限。"
+    denied: "你需要具備「管理伺服器」權限。請伺服器擁有者授予權限或代為操作。"
+    saved_refresh_failed: "變更已儲存。Discord 未能重新整理面板，請執行 /level settings 重新開啟。"
     expired: "這個面板或操作已過期。若按鈕無法使用，請重新執行 /level settings。"
     stale: "設定已更新，請重新整理面板後再編輯。"
     stale_confirmation: "設定或獎勵已更新，請取消後重新編輯及確認。"

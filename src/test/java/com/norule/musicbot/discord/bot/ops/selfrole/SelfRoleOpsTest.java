@@ -1,5 +1,6 @@
 package com.norule.musicbot.discord.bot.ops.selfrole;
 
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
 import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelLifecycle;
 import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelMessage;
@@ -85,10 +86,10 @@ class SelfRoleOpsTest {
         try (var f = fixture(0)) {
             f.members.get("101").addAll(Set.of("12", "99"));
             f.protectedOverride = true;
-            assertEquals("protected_role", f.claim("101", "201"));
+            assertEquals("ROLE_ASSIGNMENT_PROTECTED_ROLE", f.claim("101", "201"));
             f.protectedOverride = false;
             f.hierarchyBlocked = true;
-            assertEquals("protected_role", f.claim("101", "202"));
+            assertEquals("ROLE_ASSIGNMENT_BOT_HIERARCHY", f.claim("101", "202"));
             assertTrue(f.changes.isEmpty());
             assertEquals(Set.of("12", "99"), f.members.get("101"));
         }
@@ -99,7 +100,7 @@ class SelfRoleOpsTest {
         try (var f = fixture(0)) {
             f.members.get("101").addAll(Set.of("12", "99"));
             f.addFails = true;
-            assertEquals("pending", f.claim("101", "201"));
+            assertEquals("ROLE_ASSIGNMENT_DISCORD_API", f.claim("101", "201"));
             assertEquals(List.of("-12", "+11"), f.changes);
             assertEquals(Set.of("99"), f.members.get("101"));
             assertEquals("pending", f.claim("101", "202"));
@@ -328,7 +329,7 @@ class SelfRoleOpsTest {
                 case "getId" -> "1";
                 case "getJDA" -> jda();
                 case "getSelfMember" -> bot;
-                case "getRoleById" -> roles.get(args[0]);
+                case "getRoleById" -> roles.get(args[0].toString());
                 case "getGuildChannelById" -> channel.get(args[0]);
                 case "getChannels" -> List.copyOf(channel.values());
                 case "retrieveMemberById" -> action(CacheRestAction.class, () -> member((String) args[0]));
@@ -432,6 +433,8 @@ class SelfRoleOpsTest {
         String claim(String member, String interaction) {
             try {
                 return ops.apply(guild, member, interaction, "20", "21", "games", 2, true, Set.of("11"));
+            } catch (RoleAssignmentFailure failure) {
+                return failure.reason().code();
             } catch (Rejected failure) {
                 return failure.code();
             }
@@ -439,6 +442,7 @@ class SelfRoleOpsTest {
 
         Member member(String id) {
             return proxy(Member.class, (method, args) -> switch (method) {
+                case "getId" -> id;
                 case "getUser" -> proxy(User.class, (name, values) -> false);
                 case "isPending", "isTimedOut" -> false;
                 case "getRoles" -> members.get(id).stream().map(roles::get).toList();

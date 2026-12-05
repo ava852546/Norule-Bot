@@ -1,18 +1,20 @@
 package com.norule.musicbot.discord.bot.gateway.command.leveling;
 
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
 import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelNotification;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
-import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,7 +42,7 @@ final class LevelSettingsPanel {
     private static final long PANEL_SECONDS = 600;
     private static final long CONFIRM_SECONDS = 90;
     private final ConcurrentHashMap<String, Screen> screens = new ConcurrentHashMap<>();
-    private final SelfRolePermissionValidator rolePermissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions rolePermissions = new DiscordRolePermissions();
     private final Supplier<I18nService> i18n;
     private Supplier<String> dashboardBase = () -> "";
     private final Executor requests;
@@ -89,7 +91,8 @@ final class LevelSettingsPanel {
         event.deferEdit().queue(hook -> run(screen, context, hook, () -> {
             if (screen.pending != null) {
                 String status = "";
-                if (command[1].equals("confirm")) {
+                boolean confirm = command[1].equals("confirm");
+                if (confirm) {
                     if (screen.confirmAttempted) {
                         feedback(hook, lang, "expired");
                         return;
@@ -99,7 +102,14 @@ final class LevelSettingsPanel {
                 } else if (!command[1].equals("cancel")) {
                     throw new IllegalArgumentException("Unexpected confirmation action");
                 }
-                show(service, context, hook, screen, screen.page, screen.index, status, null);
+                try {
+                    show(service, context, hook, screen, screen.page, screen.index, status, null);
+                } catch (ErrorResponseException failure) {
+                    if (!confirm) throw failure;
+                    LOGGER.warn("Discord could not refresh the saved leveling panel guild={} reason={}", context.guildId(),
+                            failure.getErrorResponse());
+                    feedback(hook, lang, "saved_refresh_failed");
+                }
                 return;
             }
             switch (command[1]) {
@@ -156,21 +166,26 @@ final class LevelSettingsPanel {
 
     private void applyForm(LevelingService service, Context context, InteractionHook hook, Screen screen,
                            LevelSettingsForm form, LevelSettingsForm.Values values) {
-        requireCurrent(service, context, screen);
         if (form == LevelSettingsForm.REWARD) {
             boolean add = values.adding();
             var reward = new LevelRepository.Reward(values.integer("level"), values.id("role_id"));
-            validateReward(context, reward, add);
+            if (service.settings(context.guildId()).revision() != screen.version.revision()
+                    || !service.rewards(context.guildId()).equals(screen.rewards)) {
+                throw new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, reward.roleId(),
+                        context.guild().getRoleById(reward.roleId()));
+            }
+            rolePermissions.editReward(context.guild(), context.actor(), reward.roleId(), add);
             if (!add && !screen.rewards.contains(reward)) throw new IllegalArgumentException("Unknown reward");
             Pending pending = new Pending(text(context.lang(), add ? "confirm_reward_add" : "confirm_reward_remove")
                     + "\n" + LevelSettingsView.reward(reward), (current, actor) -> {
-                        validateReward(actor, reward, add);
+                        rolePermissions.editReward(actor.guild(), actor.actor(), reward.roleId(), add);
                         current.updateReward(actor.guildId(), actor.actor().getIdLong(), screen.version.revision(), screen.rewards, reward, add);
                         return text(actor.lang(), "saved");
                     });
             show(service, context, hook, screen, screen.page, screen.index, "", pending);
             return;
         }
+        requireCurrent(service, context, screen);
         LevelSettings before = screen.version.settings();
         LevelSettings next = form.apply(before, values);
         validateSettings(context, before, next);
@@ -296,16 +311,6 @@ final class LevelSettingsPanel {
         if (!valid) throw new IllegalArgumentException("Unknown multiplier target");
     }
 
-    private void validateReward(Context context, LevelRepository.Reward reward, boolean add) {
-        rolePermissions.manager(context.actor());
-        if (add) {
-            rolePermissions.target(context.guild(), context.actor(), Long.toString(reward.roleId()));
-        } else {
-            var role = context.guild().getRoleById(reward.roleId());
-            if (role != null && !context.actor().canInteract(role)) throw new IllegalArgumentException("Role hierarchy");
-        }
-    }
-
     private static void requireCurrent(LevelingService service, Context context, Screen screen) {
         if (service.settings(context.guildId()).revision() != screen.version.revision()) throw new ConcurrentModificationException();
     }
@@ -358,6 +363,10 @@ final class LevelSettingsPanel {
                     } else {
                         feedback(hook, context.lang(), "stale");
                     }
+                } catch (RoleAssignmentFailure failure) {
+                    // These checks run before a write. The same confirmation can be retried after a permission fix.
+                    if (failure.reason() != RoleAssignmentReason.SETTINGS_CHANGED) screen.confirmAttempted = false;
+                    roleFeedback(hook, context.lang(), failure);
                 } catch (LevelSettings.VoiceNumber.Invalid invalid) {
                     var field = invalid.field();
                     String template = text(context.lang(), invalid.invalidInteger() ? "voice_invalid_integer"
@@ -368,6 +377,10 @@ final class LevelSettingsPanel {
                             .setEphemeral(true).setAllowedMentions(List.of()).queue();
                 } catch (DiscordLevelNotification.DeliveryFailure failure) {
                     feedback(hook, context.lang(), "notice_reason_" + failure.reason().name().toLowerCase(Locale.ROOT));
+                } catch (ErrorResponseException failure) {
+                    LOGGER.warn("Discord rejected leveling settings interaction guild={} reason={}", context.guildId(),
+                            failure.getErrorResponse());
+                    roleFeedback(hook, context.lang(), new RoleAssignmentFailure(RoleAssignmentReason.DISCORD_API, 0, null));
                 } catch (IllegalArgumentException | DateTimeException invalid) {
                     feedback(hook, context.lang(), "invalid");
                 } catch (RuntimeException failure) {
@@ -417,6 +430,10 @@ final class LevelSettingsPanel {
         hook.sendMessage(text(lang, key)).setEphemeral(true).setAllowedMentions(List.of()).queue();
     }
 
+    private void roleFeedback(InteractionHook hook, String lang, RoleAssignmentFailure failure) {
+        hook.sendMessage(failure.text(i18n.get(), lang, true)).setEphemeral(true).setAllowedMentions(List.of()).queue();
+    }
+
     void cleanupExpiredRequests(Instant now) {
         screens.values().removeIf(screen -> !screen.expiresAt.isAfter(now) && !screen.busy.get());
     }
@@ -426,7 +443,7 @@ final class LevelSettingsPanel {
     }
 
     static boolean manager(Member actor) {
-        return actor != null && actor.hasPermission(Permission.MANAGE_SERVER);
+        return DiscordRolePermissions.canManageSettings(actor);
     }
 
     private record Context(Member actor, long channelId, String lang) {

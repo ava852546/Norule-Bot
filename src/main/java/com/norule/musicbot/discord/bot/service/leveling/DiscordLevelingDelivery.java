@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.service.leveling;
 
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.leveling.LevelRepository.Job;
 import com.norule.musicbot.domain.leveling.LevelRepository.JobKind;
 import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
@@ -8,7 +9,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelRepository.Reward;
 import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
 import com.norule.musicbot.domain.leveling.LevelSettings;
-import com.norule.musicbot.domain.selfrole.SelfRoleConfig;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import net.dv8tion.jda.api.JDA;
@@ -41,7 +42,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
     private final Supplier<I18nService> i18n;
     private final LongFunction<String> language;
     private final ScheduledExecutorService scheduler;
-    private final SelfRolePermissionValidator roles = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions roles = new DiscordRolePermissions();
     private boolean sending;
 
     DiscordLevelingDelivery(LevelingService leveling, Clock clock, Supplier<JDA> connected,
@@ -139,7 +140,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         if (job.kind() == JobKind.NOTIFICATION) {
             leveling.finishNotice(job, null, channelId, NoticeStatus.SKIPPED, reason);
         } else {
-            if (reason != NoticeReason.DISABLED) rewardLog(job, job.key(), 0, reason, false);
+            if (reason != NoticeReason.DISABLED) rewardLog(job, job.key(), 0, reason.name(), false);
             leveling.finishJob(job, null);
         }
     }
@@ -149,7 +150,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         if (job.kind() == JobKind.NOTIFICATION) {
             leveling.finishNotice(job, retryAt, channelId, retryAt == null ? NoticeStatus.FAILED : NoticeStatus.RETRY, reason);
         } else {
-            rewardLog(job, job.key(), 0, reason, false);
+            rewardLog(job, job.key(), 0, reason.name(), false);
             leveling.finishJob(job, retryAt);
         }
     }
@@ -195,30 +196,39 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         }
         Role role;
         try {
-            role = roles.target(guild, null, Long.toString(roleId));
-            if (!guild.getSelfMember().canInteract(member)) {
-                rewardLog(job, job.key(), roleId, NoticeReason.ROLE_UNAVAILABLE, false);
-                return false;
-            }
-        } catch (SelfRoleConfig.Rejected blocked) {
-            rewardLog(job, job.key(), roleId, NoticeReason.ROLE_UNAVAILABLE, false);
+            role = roles.target(guild, null, roleId);
+            roles.recipient(guild, member, role);
+        } catch (RoleAssignmentFailure blocked) {
+            rewardFailed(job, roleId, add, blocked.reason());
             return false;
         }
         try {
             var change = add ? guild.addRoleToMember(member, role) : guild.removeRoleFromMember(member, role);
             change.reason("NoRule leveling reward").timeout(5, TimeUnit.SECONDS).complete();
-            if (add) {
-                String eventId = leveling.recordRewardGrant(job, roleId);
-                rewardLog(job, eventId == null ? job.key() : eventId, roleId, NoticeReason.LEVEL_UP, true);
-            } else {
-                leveling.completeRoleChange(guildId, member.getIdLong(), roleId, false);
-            }
-            return true;
         } catch (RuntimeException failure) {
             if (currentConnection(guild.getJDA())) {
-                rewardLog(job, job.key(), roleId, DiscordLevelNotification.failureReason(failure), false);
+                rewardFailed(job, roleId, add, roles.changeFailure(guild, member, role, failure).reason());
             }
             return false;
+        }
+        if (add) {
+            String eventId = leveling.recordRewardGrant(job, roleId);
+            rewardLog(job, eventId == null ? job.key() : eventId, roleId, NoticeReason.LEVEL_UP.name(), true);
+        } else {
+            leveling.completeRoleChange(guildId, member.getIdLong(), roleId, false);
+        }
+        return true;
+    }
+
+    private void rewardFailed(Job job, long roleId, boolean add, RoleAssignmentReason reason) {
+        rewardLog(job, job.key(), roleId, reason.name(), false);
+        // Guild-wide restrictions are checked live. Retain failures specific to a grant attempt.
+        if (add && (reason == RoleAssignmentReason.MEMBER_HIERARCHY || reason == RoleAssignmentReason.DISCORD_API)) {
+            try {
+                leveling.recordRewardFailure(job, roleId, reason);
+            } catch (IllegalStateException storageFailure) {
+                LOGGER.warn("Could not save leveling reward failure guild={} roleId={}", job.guildId(), roleId, storageFailure);
+            }
         }
     }
 
@@ -258,7 +268,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
         }, scheduler);
     }
 
-    private static void rewardLog(Job job, String eventId, long roleId, NoticeReason reason, boolean granted) {
+    private static void rewardLog(Job job, String eventId, long roleId, String reason, boolean granted) {
         var log = granted ? LOGGER.atInfo() : LOGGER.atWarn();
         log.log("LEVEL_REWARD_{} guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} roleId={} reason={}",
                 granted ? "GRANTED" : "FAILED", job.guildId(), job.userId(), job.channelId(), job.oldLevel(), job.level(),

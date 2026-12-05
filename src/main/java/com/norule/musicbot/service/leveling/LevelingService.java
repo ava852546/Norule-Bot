@@ -5,6 +5,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelRepository.Award;
 import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,6 +23,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -296,6 +298,14 @@ public final class LevelingService implements AutoCloseable {
 
     public String recordRewardGrant(LevelRepository.Job job, long roleId) {
         return repository.recordRewardGrant(job, roleId);
+    }
+
+    public void recordRewardFailure(LevelRepository.Job job, long roleId, RoleAssignmentReason reason) {
+        repository.recordRewardFailure(job, roleId, reason);
+    }
+
+    public Map<Long, RoleAssignmentReason> rewardFailures(long guildId) {
+        return repository.rewardFailures(guildId);
     }
 
     public LevelRepository.Leaderboard leaderboard(long guildId, LevelRepository.Ranking ranking, Period period,

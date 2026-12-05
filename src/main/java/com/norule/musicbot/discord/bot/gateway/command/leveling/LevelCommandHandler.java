@@ -3,15 +3,16 @@ package com.norule.musicbot.discord.bot.gateway.command.leveling;
 import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import com.norule.musicbot.discord.bot.gateway.command.CommandOptions;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.leveling.LevelOptions.RankStyle;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelRepository.Ranking;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.service.leveling.LevelingService.Period;
 import net.dv8tion.jda.api.EmbedBuilder;
-import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.entities.Member;
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -49,7 +51,7 @@ public final class LevelCommandHandler implements AutoCloseable {
     private static final int PAGE_SIZE = 10;
     private final Supplier<I18nService> i18n;
     private final RankCardRenderer cards = new RankCardRenderer();
-    private final SelfRolePermissionValidator rolePermissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions rolePermissions = new DiscordRolePermissions();
     private final ConcurrentHashMap<String, PendingReset> confirmations = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor requests = workers("leveling-command", 2, 64);
     private final ThreadPoolExecutor images = workers("leveling-rank-card", 2, 16);
@@ -69,7 +71,8 @@ public final class LevelCommandHandler implements AutoCloseable {
     public void slash(SlashCommandInteractionEvent event, String lang) {
         LevelingService service = leveling;
         boolean manager = isAdminCommand(event);
-        if (event.getGuild() == null || service == null || (manager && !isManager(event.getMember()))) {
+        if (event.getGuild() == null || service == null
+                || (manager && !isRoleCommand(event) && !isManager(event.getMember()))) {
             event.reply(service == null ? unavailable(lang) : denied(lang)).setEphemeral(true).queue();
             return;
         }
@@ -100,16 +103,24 @@ public final class LevelCommandHandler implements AutoCloseable {
                     case CommandNames.LEVEL_SETTINGS -> settingsPanel.open(service, event.getMember(), hook, lang);
                     case CommandNames.LEVEL_REWARDS -> showRewards(service, guild, lang, hook);
                     case CommandNames.LEVEL_REWARD_ADD, CommandNames.LEVEL_REWARD_REMOVE -> {
-                        rolePermissions.manager(event.getMember());
-                        long role = event.getOption(CommandOptions.ROLE).getAsRole().getIdLong();
+                        var version = service.settings(guild);
+                        var expected = service.rewards(guild);
+                        long role = event.getOption(CommandOptions.ROLE).getAsLong();
                         boolean add = CommandNames.LEVEL_REWARD_ADD.equals(sub);
-                        if (add) rolePermissions.target(event.getGuild(), event.getMember(), Long.toString(role));
-                        service.updateReward(guild, actor, new LevelRepository.Reward(event.getOption(CommandOptions.LEVEL).getAsInt(), role), add);
+                        rolePermissions.editReward(event.getGuild(), event.getMember(), role, add);
+                        var reward = new LevelRepository.Reward(event.getOption(CommandOptions.LEVEL).getAsInt(), role);
+                        try {
+                            service.updateReward(guild, actor, version.revision(), expected, reward, add);
+                        } catch (ConcurrentModificationException stale) {
+                            throw new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, role, event.getGuild().getRoleById(role));
+                        }
                         reply(hook, text(lang, "saved", "Saved."));
                     }
                     case CommandNames.LEVEL_SYNC_ROLES -> {
                         rolePermissions.manager(event.getMember());
-                        service.syncRoles(guild, memberOption(event, true).getIdLong());
+                        Member member = memberOption(event, true);
+                        rolePermissions.recipient(event.getGuild(), member, null);
+                        service.syncRoles(guild, member.getIdLong());
                         reply(hook, text(lang, "sync_queued", "Reward sync queued."));
                     }
                     case CommandNames.LEVEL_EXPORT -> export(service, guild, hook, lang);
@@ -369,10 +380,16 @@ public final class LevelCommandHandler implements AutoCloseable {
             requests.execute(() -> {
                 try {
                     action.run();
+                } catch (RoleAssignmentFailure failure) {
+                    reply(hook, failure.text(i18n.get(), lang, true));
                 } catch (IllegalArgumentException invalid) {
                     reply(hook, text(lang, "invalid", "The member, settings or requested operation could not be accepted."));
-                } catch (java.util.ConcurrentModificationException stale) {
+                } catch (ConcurrentModificationException stale) {
                     reply(hook, text(lang, "stale", "Settings changed. Run the command again."));
+                } catch (ErrorResponseException failure) {
+                    LOGGER.warn("Discord rejected leveling interaction reason={}", failure.getErrorResponse());
+                    reply(hook, new RoleAssignmentFailure(RoleAssignmentReason.DISCORD_API, 0, null)
+                            .text(i18n.get(), lang, true));
                 } catch (RuntimeException failure) {
                     LOGGER.warn("Leveling interaction failed", failure);
                     reply(hook, unavailable(lang));
@@ -420,8 +437,14 @@ public final class LevelCommandHandler implements AutoCloseable {
                 && !CommandNames.LEVEL_INFO.equals(sub) && !CommandNames.LEVEL_REWARDS.equals(sub));
     }
 
+    private static boolean isRoleCommand(SlashCommandInteractionEvent event) {
+        String sub = event.getSubcommandName();
+        return CommandNames.CMD_LEVEL.equals(event.getName()) && (CommandNames.LEVEL_REWARD_ADD.equals(sub)
+                || CommandNames.LEVEL_REWARD_REMOVE.equals(sub) || CommandNames.LEVEL_SYNC_ROLES.equals(sub));
+    }
+
     private static boolean isManager(Member member) {
-        return member != null && member.hasPermission(Permission.MANAGE_SERVER);
+        return DiscordRolePermissions.canManageSettings(member);
     }
 
     private static ThreadPoolExecutor workers(String name, int threads, int capacity) {

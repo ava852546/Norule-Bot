@@ -3,8 +3,9 @@ package com.norule.musicbot.web.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps;
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Panel;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Rejected;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.Settings;
@@ -29,7 +30,7 @@ public final class SelfRoleWebService {
     private static final Logger LOGGER = LoggerFactory.getLogger(SelfRoleWebService.class);
     private static final ObjectMapper JSON = new ObjectMapper();
     private final WebControlServer owner;
-    private final SelfRolePermissionValidator permissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions permissions = new DiscordRolePermissions();
 
     public SelfRoleWebService(WebControlServer owner) {
         this.owner = owner;
@@ -57,6 +58,9 @@ public final class SelfRoleWebService {
                 int status = result instanceof DeleteResult deletion && !deletion.complete() ? 202 : 200;
                 owner.sendJson(exchange, status, DataObject.fromJson(JSON.writeValueAsString(Map.of("data", result))));
             });
+        } catch (RoleAssignmentFailure failure) {
+            owner.sendJson(exchange, RoleAssignmentWebError.status(failure.reason()), RoleAssignmentWebError.body(failure)
+                    .put("error", failure.text(owner.i18n(), lang, false)));
         } catch (Rejected failure) {
             int status = switch (failure.code()) {
                 case "permission", "protected_role" -> 403;

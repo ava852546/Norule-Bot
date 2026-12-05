@@ -4,7 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps;
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
 import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine;
 import com.norule.musicbot.i18n.I18nService;
@@ -31,11 +31,12 @@ public final class SelfRoleCommandHandler {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final Supplier<I18nService> i18n;
     private final SelfRoleInteractionHandler interactions;
-    private final SelfRolePermissionValidator permissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions permissions = new DiscordRolePermissions();
 
     public SelfRoleCommandHandler(Supplier<SelfRoleOps> ops, Supplier<I18nService> i18n, ScheduledExecutorService scheduler) {
         this.i18n = i18n;
-        this.interactions = new SelfRoleInteractionHandler(ops, this::text, scheduler);
+        this.interactions = new SelfRoleInteractionHandler(ops, this::text,
+                (lang, failure) -> failure.text(i18n.get(), lang, true), scheduler);
     }
 
     public void slash(SlashCommandInteractionEvent event, String defaultLang, Supplier<String> guildLang, Runnable logUsage) {

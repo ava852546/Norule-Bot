@@ -1,16 +1,17 @@
 package com.norule.musicbot.web.service;
 
-import com.norule.musicbot.discord.bot.ops.selfrole.SelfRolePermissionValidator;
 import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelNotification;
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.domain.leveling.LevelSettings.VoiceNumber;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.sun.net.httpserver.HttpExchange;
-import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
@@ -44,7 +45,7 @@ final class GuildLevelingWebService {
     private static final long MAX_BODY = 32_768;
     private static final String CONFIRMATION_REQUIRED = "LEVELING_CONFIRMATION_REQUIRED";
     private final WebControlServer owner;
-    private final SelfRolePermissionValidator rolePermissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions rolePermissions = new DiscordRolePermissions();
     private final Map<String, Confirmation> confirmations = new ConcurrentHashMap<>();
 
     GuildLevelingWebService(WebControlServer owner) {
@@ -63,6 +64,8 @@ final class GuildLevelingWebService {
             dispatch(exchange, guild, actor, segments, service, method);
         } catch (ConfirmationRequired missing) {
             error(exchange, 409, CONFIRMATION_REQUIRED);
+        } catch (RoleAssignmentFailure failure) {
+            owner.sendJson(exchange, RoleAssignmentWebError.status(failure.reason()), RoleAssignmentWebError.body(failure));
         } catch (ConcurrentModificationException stale) {
             error(exchange, 409, "LEVELING_SETTINGS_CHANGED");
         } catch (VoiceNumber.Invalid invalid) {
@@ -285,10 +288,7 @@ final class GuildLevelingWebService {
             }
         }
         var mode = LevelSettings.RewardMode.valueOf(body.getString("rewardMode", current.rewardMode().name()));
-        if (mode != current.rewardMode() && !actor.hasPermission(Permission.MANAGE_ROLES)) {
-            error(exchange, 403, "LEVELING_MANAGE_ROLES_REQUIRED");
-            return;
-        }
+        if (mode != current.rewardMode()) rolePermissions.manager(actor);
         var proposed = new LevelSettings(body.getBoolean("enabled", current.enabled()), ZoneId.of(body.getString("zone", current.zone().getId())),
                 formula, proposedText, proposedVoice, ids(body, "excludedChannels", current.excludedChannels()),
                 ids(body, "excludedRoles", current.excludedRoles()), mode, notice, options(object(body, "options"), current.options()));
@@ -302,35 +302,40 @@ final class GuildLevelingWebService {
         long guildId = guild.getIdLong();
         if ("GET".equals(method) && detail.isEmpty()) {
             DataArray values = DataArray.empty();
+            var failures = service.rewardFailures(guildId);
             for (var reward : service.rewards(guildId)) {
-                var role = guild.getRoleById(reward.roleId());
-                values.add(DataObject.empty().put("roleId", Long.toString(reward.roleId())).put("name", role == null ? "" : role.getName())
-                        .put("level", reward.level()));
+                long id = reward.roleId();
+                var row = DataObject.empty().put("roleId", Long.toString(id)).put("level", reward.level());
+                try {
+                    row.put("name", rolePermissions.target(guild, null, id).getName());
+                } catch (RoleAssignmentFailure failure) {
+                    row.put("name", failure.roleName()).put("issueCode", failure.reason().code());
+                }
+                RoleAssignmentReason delivery = failures.get(id);
+                if (delivery != null) row.put("deliveryIssueCode", delivery.code());
+                values.add(row);
             }
             json(exchange, DataObject.empty().put("rewards", values));
             return;
         }
-        if (!actor.hasPermission(Permission.MANAGE_ROLES)) {
-            error(exchange, 403, "LEVELING_MANAGE_ROLES_REQUIRED");
-        } else if ("POST".equals(method) && detail.isEmpty()) {
-            DataObject data = body(exchange, MAX_BODY);
-            long role = Long.parseLong(data.getString("roleId"));
-            rolePermissions.target(guild, actor, Long.toString(role));
-            service.updateReward(guildId, actor.getIdLong(), new LevelRepository.Reward(data.getInt("level"), role), true);
-            json(exchange, DataObject.empty().put("ok", true));
-        } else if ("DELETE".equals(method) && !detail.isEmpty()) {
-            long role = Long.parseLong(detail);
-            var found = guild.getRoleById(role);
-            if (found != null && !actor.canInteract(found)) {
-                error(exchange, 403, "LEVELING_MANAGE_ROLES_REQUIRED");
-                return;
-            }
-            service.rewards(guildId).stream().filter(item -> item.roleId() == role).findFirst()
-                    .ifPresent(item -> service.updateReward(guildId, actor.getIdLong(), item, false));
-            json(exchange, DataObject.empty().put("ok", true));
-        } else {
+        boolean add = "POST".equals(method) && detail.isEmpty();
+        if (!add && !("DELETE".equals(method) && !detail.isEmpty())) {
             methodNotAllowed(exchange, "GET, POST, DELETE");
+            return;
         }
+        var version = service.settings(guildId);
+        var expected = service.rewards(guildId);
+        DataObject data = add ? body(exchange, MAX_BODY) : null;
+        long role = Long.parseLong(add ? data.getString("roleId") : detail);
+        rolePermissions.editReward(guild, actor, role, add);
+        var reward = add ? new LevelRepository.Reward(data.getInt("level"), role)
+                : expected.stream().filter(item -> item.roleId() == role).findFirst().orElse(null);
+        try {
+            if (reward != null) service.updateReward(guildId, actor.getIdLong(), version.revision(), expected, reward, add);
+        } catch (ConcurrentModificationException stale) {
+            throw new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, role, guild.getRoleById(role));
+        }
+        json(exchange, DataObject.empty().put("ok", true));
     }
 
     private static DataObject stats(LevelingService service, long guildId, int range) {

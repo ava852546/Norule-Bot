@@ -1,5 +1,7 @@
 package com.norule.musicbot.discord.bot.ops.selfrole;
 
+import com.norule.musicbot.discord.bot.service.roles.DiscordRolePermissions;
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
 import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine;
 import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine.Change;
@@ -30,12 +32,12 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-import net.dv8tion.jda.api.entities.UserSnowflake;
 
 import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.MAX_PANELS;
 import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.require;
@@ -44,7 +46,7 @@ import static com.norule.musicbot.service.selfrole.SelfRoleService.matchesBindin
 public final class SelfRoleOps implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(SelfRoleOps.class);
     private static final int REST_SECONDS = 5;
-    private final SelfRolePermissionValidator permissions = new SelfRolePermissionValidator();
+    private final DiscordRolePermissions permissions = new DiscordRolePermissions();
     private final SelfRolePanelService messages = new SelfRolePanelService();
     private final SelfRoleService service;
     private final SelfRolePanelCleanup panelCleanup;
@@ -103,9 +105,9 @@ public final class SelfRoleOps implements AutoCloseable {
         Guild guild = actor.getGuild();
         return guild.getRoles().stream().filter(role -> {
             try {
-                permissions.target(guild, actor, role.getId());
+                permissions.target(guild, actor, role.getIdLong());
                 return true;
-            } catch (Rejected ignored) {
+            } catch (RoleAssignmentFailure unavailable) {
                 return false;
             }
         }).toList();
@@ -296,11 +298,11 @@ public final class SelfRoleOps implements AutoCloseable {
             snapshot.panels().forEach(panel -> panel.items().forEach(item -> configured.add(item.roleId())));
             proposed.groups().stream().filter(group -> !old.groups().contains(group)).forEach(group -> {
                 require(configured.containsAll(group.roleIds()), "missing_role");
-                group.roleIds().forEach(role -> permissions.target(guild, actor, role));
+                group.roleIds().forEach(role -> permissions.target(guild, actor, Long.parseUnsignedLong(role)));
             });
             proposed.rules().stream().filter(rule -> !old.rules().contains(rule)).forEach(rule -> {
                 require(configured.contains(rule.roleId()), "missing_role");
-                permissions.target(guild, actor, rule.roleId());
+                permissions.target(guild, actor, Long.parseUnsignedLong(rule.roleId()));
                 require(rule.requires().stream().allMatch(role -> guild.getRoleById(role) != null
                         && !guild.getRoleById(role).isPublicRole()), "missing_role");
             });
@@ -354,7 +356,7 @@ public final class SelfRoleOps implements AutoCloseable {
                     require(counts.get(role) < limit, "capacity");
                 });
             }
-            return execute(guild, memberId, interactionId, id, change);
+            return execute(guild, member, interactionId, id, change);
         });
     }
 
@@ -378,19 +380,24 @@ public final class SelfRoleOps implements AutoCloseable {
         }
     }
 
-    private String execute(Guild guild, String memberId, String operationId, String panel, Change change) {
-        var removal = change.remove().stream().sorted().map(role -> permissions.target(guild, null, role)).toList();
-        var additions = change.add().stream().sorted().map(role -> permissions.target(guild, null, role)).toList();
+    private String execute(Guild guild, Member member, String operationId, String panel, Change change) {
+        String memberId = member.getId();
+        var removal = change.remove().stream().sorted().map(role -> permissions.target(guild, null, Long.parseUnsignedLong(role))).toList();
+        var additions = change.add().stream().sorted().map(role -> permissions.target(guild, null, Long.parseUnsignedLong(role))).toList();
         var operation = new SelfRoleRepository.Operation(operationId, guild.getId(), memberId, panel, change,
                 System.currentTimeMillis());
         require(service.repository().begin(operation), "duplicate");
         // Role-specific edits preserve unrelated roles even if an administrator edits the member concurrently.
         // Remove conflicting roles before any grants. Failed or ambiguous requests are reconciled from Discord.
         long deadline = System.currentTimeMillis() + 35_000;
-        UserSnowflake user = UserSnowflake.fromId(memberId);
         try {
-            for (Role role : removal) changeRole(guild, user, role, false, deadline);
-            for (Role role : additions) changeRole(guild, user, role, true, deadline);
+            for (Role role : removal) changeRole(guild, member, role, false, deadline);
+            for (Role role : additions) changeRole(guild, member, role, true, deadline);
+        } catch (RoleAssignmentFailure failure) {
+            // Keep the journal pending so reconciliation can account for earlier or ambiguous changes.
+            LOGGER.warn("Self-role update interrupted guild={} operation={} roleId={} reason={}",
+                    guild.getId(), operationId, failure.roleId(), failure.reason());
+            throw failure;
         } catch (RuntimeException failure) {
             LOGGER.warn("Self-role update interrupted guild={} operation={} reason={}", guild.getId(), operationId,
                     failure.getClass().getSimpleName());
@@ -409,19 +416,28 @@ public final class SelfRoleOps implements AutoCloseable {
         return change.add().isEmpty() ? "removed" : "changed";
     }
 
-    private void changeRole(Guild guild, UserSnowflake user, Role role, boolean add, long deadline) {
+    private void changeRole(Guild guild, Member member, Role role, boolean add, long deadline) {
         require(!Thread.currentThread().isInterrupted() && System.currentTimeMillis() < deadline, "pending");
-        var current = permissions.target(guild, null, role.getId());
-        var request = add ? guild.addRoleToMember(user, current) : guild.removeRoleFromMember(user, current);
-        request.reason("NoRule Self Role").deadline(Math.min(deadline, System.currentTimeMillis() + REST_SECONDS * 1000L))
-                .setCheck(() -> {
-                    try {
-                        permissions.target(guild, null, role.getId());
-                        return !workers.isShutdown();
-                    } catch (Rejected failure) {
-                        return false;
-                    }
-                }).complete();
+        var current = permissions.target(guild, null, role.getIdLong());
+        var rejected = new AtomicReference<RoleAssignmentFailure>();
+        try {
+            var request = add ? guild.addRoleToMember(member, current) : guild.removeRoleFromMember(member, current);
+            request.reason("NoRule Self Role").deadline(Math.min(deadline, System.currentTimeMillis() + REST_SECONDS * 1000L))
+                    .setCheck(() -> {
+                        if (workers.isShutdown()) return false;
+                        try {
+                            permissions.target(guild, null, role.getIdLong());
+                            return true;
+                        } catch (RoleAssignmentFailure blocked) {
+                            rejected.set(blocked);
+                            return false;
+                        }
+                    }).complete();
+        } catch (RuntimeException failure) {
+            RoleAssignmentFailure blocked = rejected.get();
+            if (blocked != null) throw blocked;
+            throw permissions.changeFailure(guild, member, current, failure);
+        }
     }
 
     public void bindingDeleted(Guild guild, String channel, Set<String> messageIds) {
@@ -519,8 +535,9 @@ public final class SelfRoleOps implements AutoCloseable {
                         Snapshot snapshot = service.snapshot(guild.getId());
                         if (!snapshot.settings().removeUnqualified()
                                 || service.repository().hasPending(guild.getId(), memberId)) return null;
-                        Change change = service.reconcile(snapshot, rolesOf(member(guild, memberId)));
-                        if (!change.empty()) execute(guild, memberId, UUID.randomUUID().toString(), "", change);
+                        Member member = member(guild, memberId);
+                        Change change = service.reconcile(snapshot, rolesOf(member));
+                        if (!change.empty()) execute(guild, member, UUID.randomUUID().toString(), "", change);
                         return null;
                     });
                 } catch (Rejected failure) {
@@ -644,18 +661,17 @@ public final class SelfRoleOps implements AutoCloseable {
         Guild guild = actor.getGuild();
         for (Item item : panel.items()) {
             SelfRolePanelService.validateEmoji(item);
-            if (item.enabled()) permissions.target(guild, actor, item.roleId());
+            if (item.enabled()) permissions.target(guild, actor, Long.parseUnsignedLong(item.roleId()));
             checkHierarchy(guild, actor, item.roleId());
         }
     }
 
-    private static void checkHierarchy(Guild guild, Member actor, Panel panel) {
+    private void checkHierarchy(Guild guild, Member actor, Panel panel) {
         for (Item item : panel.items()) checkHierarchy(guild, actor, item.roleId());
     }
 
-    private static void checkHierarchy(Guild guild, Member actor, String roleId) {
-        Role role = guild.getRoleById(roleId);
-        require(role == null || actor.canInteract(role), "protected_role");
+    private void checkHierarchy(Guild guild, Member actor, String roleId) {
+        permissions.actorHierarchy(guild, actor, Long.parseUnsignedLong(roleId));
     }
 
     private static Member member(Guild guild, String id) {

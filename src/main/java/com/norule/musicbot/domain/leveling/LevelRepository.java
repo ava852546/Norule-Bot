@@ -1,8 +1,11 @@
 package com.norule.musicbot.domain.leveling;
 
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
+
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public interface LevelRepository {
@@ -135,6 +138,10 @@ public interface LevelRepository {
     void roleGrant(long guildId, long userId, long roleId, boolean granted);
 
     String recordRewardGrant(Job job, long roleId);
+
+    void recordRewardFailure(Job job, long roleId, RoleAssignmentReason reason);
+
+    Map<Long, RoleAssignmentReason> rewardFailures(long guildId);
 
     Set<Long> notificationRewards(Job job);
 

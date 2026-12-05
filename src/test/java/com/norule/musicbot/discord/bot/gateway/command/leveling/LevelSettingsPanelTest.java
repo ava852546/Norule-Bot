@@ -1,10 +1,12 @@
 package com.norule.musicbot.discord.bot.gateway.command.leveling;
 
+import com.norule.musicbot.domain.leveling.LevelRepository.Reward;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
 import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import gnu.trove.map.hash.TLongObjectHashMap;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.Component;
@@ -13,6 +15,8 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
@@ -20,6 +24,8 @@ import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEve
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
+import net.dv8tion.jda.api.interactions.commands.OptionMapping;
+import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction;
 import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
 import net.dv8tion.jda.api.interactions.components.selections.StringSelectInteraction;
@@ -32,6 +38,7 @@ import net.dv8tion.jda.api.requests.restaction.interactions.MessageEditCallbackA
 import net.dv8tion.jda.api.requests.restaction.interactions.ModalCallbackAction;
 import net.dv8tion.jda.api.requests.restaction.interactions.ReplyCallbackAction;
 import net.dv8tion.jda.api.utils.data.DataObject;
+import net.dv8tion.jda.api.utils.data.DataArray;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -41,6 +48,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -48,6 +56,51 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.*;
 
 class LevelSettingsPanelTest {
+    @Test
+    void rewardValidationKeepsThePanelAndCanRetryTheSameConfirmation(@TempDir Path temp) throws Exception {
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("rewards.db")));
+        var i18n = I18nService.load(temp.resolve("lang"), "en");
+        var discord = new Discord();
+        var assignable = new AtomicBoolean();
+        var manager = rewardManager(assignable);
+        var panel = new LevelSettingsPanel(() -> i18n, Runnable::run);
+        try (var leveling = new LevelingService(repository, Clock.systemUTC());
+             var handler = new LevelCommandHandler(() -> i18n)) {
+            handler.initialize(leveling, () -> "");
+            panel.open(leveling, manager, discord.hook, "zh-TW");
+            assertTrue(panel.select(leveling, discord.select(manager, discord.selectId(), "REWARDS"), "zh-TW"));
+            String form = discord.controlId(1, "form:REWARD");
+            assertTrue(panel.button(leveling, discord.button(manager, form), "zh-TW"));
+            assertTrue(panel.modal(leveling, discord.submitReward(manager), "zh-TW"));
+            assertEquals(form, discord.controlId(1, "form:REWARD"));
+            assertTrue(discord.feedback.contains("身分組「Regulars」"));
+            assertTrue(discord.feedback.contains("伺服器設定 → 身分組"));
+            assertTrue(discord.feedback.contains("將 Bot 的最高身分組移至目標身分組上方"));
+            String panelError = discord.feedback;
+            discord.replies.clear();
+            handler.slash(discord.rewardSlash(manager), "zh-TW");
+            assertEquals(panelError, discord.replies.poll(5, TimeUnit.SECONDS));
+            assertTrue(leveling.rewards(41).isEmpty());
+
+            assignable.set(true);
+            assertTrue(panel.button(leveling, discord.button(manager, form), "en"));
+            assertTrue(panel.modal(leveling, discord.submitReward(manager), "en"));
+            String confirm = discord.controlId("confirm");
+            assignable.set(false);
+            assertTrue(panel.button(leveling, discord.button(manager, confirm), "zh-CN"));
+            assertTrue(discord.feedback.contains("服务器设置 → 身份组"));
+            assertTrue(discord.feedback.contains("将 Bot 的最高身份组移至目标身份组上方"));
+            assertEquals(confirm, discord.controlId("confirm"));
+            assertTrue(leveling.rewards(41).isEmpty());
+
+            assignable.set(true);
+            assertTrue(panel.button(leveling, discord.button(manager, confirm), "en"));
+            assertEquals(List.of(new Reward(3, 71)), leveling.rewards(41));
+        } finally {
+            panel.close();
+        }
+    }
+
     @Test
     void infoAndSettingsHaveDistinctEmbedsAndPermissions(@TempDir Path temp) throws InterruptedException {
         var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
@@ -206,6 +259,34 @@ class LevelSettingsPanelTest {
         });
     }
 
+    private static Member rewardManager(AtomicBoolean assignable) {
+        Role role = proxy(Role.class, (self, method, args) -> switch (method.getName()) {
+            case "getName" -> "Regulars";
+            case "isManaged", "isPublicRole" -> false;
+            case "getPermissionsRaw" -> 0L;
+            default -> throw new AssertionError(method);
+        });
+        SelfMember bot = proxy(SelfMember.class, (self, method, args) -> switch (method.getName()) {
+            case "hasPermission" -> true;
+            case "canInteract" -> assignable.get();
+            default -> throw new AssertionError(method);
+        });
+        Guild guild = proxy(Guild.class, (self, method, args) -> switch (method.getName()) {
+            case "getIdLong" -> 41L;
+            case "getChannels" -> List.of();
+            case "getSelfMember" -> bot;
+            case "getRoleById" -> role;
+            default -> throw new AssertionError(method);
+        });
+        return proxy(Member.class, (self, method, args) -> switch (method.getName()) {
+            case "getId" -> "51";
+            case "getIdLong" -> 51L;
+            case "getGuild" -> guild;
+            case "hasPermission", "canInteract" -> true;
+            default -> throw new AssertionError(method);
+        });
+    }
+
     @SuppressWarnings("unchecked")
     private static final class Discord {
         private static final long MESSAGE_ID = 42;
@@ -215,6 +296,7 @@ class LevelSettingsPanelTest {
         private Modal modal;
         private String feedback;
         private final LinkedBlockingQueue<MessageEmbed> edits = new LinkedBlockingQueue<>();
+        private final LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();
         private final JDA jda = proxy(JDA.class, (self, method, args) -> { throw new AssertionError(method); });
         private final Message message = proxy(Message.class, (self, method, args) -> {
             assertEquals("getIdLong", method.getName());
@@ -225,8 +307,8 @@ class LevelSettingsPanelTest {
             return 8L;
         });
         private final InteractionHook hook = proxy(InteractionHook.class, (self, method, args) -> switch (method.getName()) {
-            case "editOriginal" -> edit(null);
-            case "editOriginalEmbeds" -> edit(firstEmbed(args[0]));
+            case "editOriginal" -> edit(null, args[0].toString());
+            case "editOriginalEmbeds" -> edit(firstEmbed(args[0]), "");
             case "sendMessage" -> {
                 feedback = (String) args[0];
                 yield proxy(WebhookMessageCreateAction.class, (create, call, values) -> switch (call.getName()) {
@@ -242,7 +324,7 @@ class LevelSettingsPanelTest {
             default -> throw new AssertionError(method);
         });
 
-        private WebhookMessageEditAction<?> edit(MessageEmbed originalEmbed) {
+        private WebhookMessageEditAction<?> edit(MessageEmbed originalEmbed, String content) {
             return proxy(WebhookMessageEditAction.class, new InvocationHandler() {
                 private MessageEmbed embed = originalEmbed;
 
@@ -260,6 +342,7 @@ class LevelSettingsPanelTest {
                         case "setAllowedMentions", "timeout" -> edit;
                         case "complete", "queue" -> {
                             if (embed != null) edits.add(embed);
+                            if (!content.isEmpty()) replies.add(content);
                             yield call.getName().equals("complete") ? message : null;
                         }
                         default -> throw new AssertionError(call);
@@ -282,12 +365,28 @@ class LevelSettingsPanelTest {
         }
 
         String controlId(String action) {
-            return rows.getLast().getComponents().stream().map(component -> component.asButton().getCustomId())
+            return controlId(rows.size() - 1, action);
+        }
+
+        String controlId(int row, String action) {
+            return rows.get(row).getComponents().stream().map(component -> component.asButton().getCustomId())
                     .filter(id -> id != null && id.endsWith(":" + action)).findFirst().orElseThrow();
         }
 
         SlashCommandInteractionEvent slash(Member actor, String subcommand) {
             return new SlashCommandInteractionEvent(jda, 0, interaction(SlashCommandInteraction.class, actor, subcommand, List.of()));
+        }
+
+        SlashCommandInteractionEvent rewardSlash(Member actor) {
+            var role = option(actor, OptionType.ROLE, "role", "71");
+            var level = option(actor, OptionType.INTEGER, "level", 3);
+            return new SlashCommandInteractionEvent(jda, 0,
+                    interaction(SlashCommandInteraction.class, actor, "reward-add", List.of(role, level)));
+        }
+
+        private OptionMapping option(Member actor, OptionType type, String name, Object value) {
+            return new OptionMapping(DataObject.empty().put("name", name).put("type", type.getKey()).put("value", value),
+                    new TLongObjectHashMap<>(), null, actor.getGuild());
         }
 
         StringSelectInteractionEvent select(Member actor, String id) {
@@ -313,6 +412,14 @@ class LevelSettingsPanelTest {
                     input("minimum_humans", humans), input("voice_rate", rate), input("voice_cap", cap), input("settlement", settlement))));
         }
 
+        ModalInteractionEvent submitReward(Member actor) {
+            var operation = new ModalMapping(null, DataObject.empty(), DataObject.empty().put("id", 1)
+                    .put("type", Component.Type.STRING_SELECT.getKey()).put("custom_id", "operation")
+                    .put("values", DataArray.empty().add("ADD")));
+            return new ModalInteractionEvent(jda, 3, interaction(ModalInteraction.class, actor, modal.getId(),
+                    List.of(operation, input("role_id", "71"), input("level", "3"))));
+        }
+
         private static ModalMapping input(String key, String value) {
             return new ModalMapping(null, DataObject.empty(), DataObject.empty().put("id", 1)
                     .put("type", Component.Type.TEXT_INPUT.getKey()).put("custom_id", key).put("value", value));
@@ -329,7 +436,7 @@ class LevelSettingsPanelTest {
                 case "getMessageIdLong" -> MESSAGE_ID;
                 case "getMessage" -> message;
                 case "getChannel" -> channel;
-                case "getValues" -> values;
+                case "getValues", "getOptions" -> values;
                 case "deferReply" -> proxy(ReplyCallbackAction.class, (reply, call, parameters) -> switch (call.getName()) {
                     case "setEphemeral" -> {
                         assertEquals(true, parameters[0]);

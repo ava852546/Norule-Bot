@@ -6,6 +6,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.domain.leveling.LevelSettings.Notification;
 import com.norule.musicbot.domain.leveling.LevelSettings.RewardMode;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -17,8 +18,10 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -90,6 +93,13 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         CREATE TABLE IF NOT EXISTS level_reward_grants (
                             guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role_id INTEGER NOT NULL,
                             PRIMARY KEY (guild_id, user_id, role_id)
+                        )
+                        """);
+                schema.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS level_reward_failures (
+                            guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                            reason TEXT NOT NULL, PRIMARY KEY (guild_id, role_id),
+                            FOREIGN KEY (guild_id, role_id) REFERENCES level_rewards ON DELETE CASCADE
                         )
                         """);
                 schema.executeUpdate("""
@@ -863,6 +873,8 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     DELETE FROM level_rewards WHERE guild_id = ? AND role_id = ? AND level = ?
                     """, guildId, reward.roleId(), reward.level());
             if (changed > 0) {
+                if (add) execute(connection, "DELETE FROM level_reward_failures WHERE guild_id = ? AND role_id = ?",
+                        guildId, reward.roleId());
                 if (settings(connection, guildId).settings().enabled()) {
                     enqueueGuildRoles(connection, guildId, now.toEpochMilli());
                 }
@@ -916,6 +928,8 @@ public final class LevelingSqliteRepository implements LevelRepository {
     @Override
     public String recordRewardGrant(Job job, long roleId) {
         return write(connection -> {
+            execute(connection, "DELETE FROM level_reward_failures WHERE guild_id = ? AND role_id = ? AND user_id = ?",
+                    job.guildId(), roleId, job.userId());
             if (insertRoleGrant(connection, job.guildId(), job.userId(), roleId) == 0) return null;
             try (PreparedStatement query = prepare(connection, """
                     INSERT INTO level_notice_rewards (guild_id, job_key, role_id)
@@ -928,6 +942,31 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     """, job.guildId(), job.userId(), roleId); ResultSet row = query.executeQuery()) {
                 return row.next() ? row.getString(1) : null;
             }
+        });
+    }
+
+    @Override
+    public void recordRewardFailure(Job job, long roleId, RoleAssignmentReason reason) {
+        write(connection -> execute(connection, """
+                INSERT INTO level_reward_failures (guild_id, role_id, user_id, reason)
+                SELECT reward.guild_id, reward.role_id, pending.user_id, ?
+                FROM level_rewards reward JOIN level_notification_outbox pending USING (guild_id)
+                WHERE reward.guild_id = ? AND reward.role_id = ? AND pending.job_key = ?
+                    AND pending.generation = ? AND pending.attempts = ?
+                ON CONFLICT (guild_id, role_id) DO UPDATE SET user_id = excluded.user_id, reason = excluded.reason
+                """, reason.name(), job.guildId(), roleId, job.key(), job.generation(), job.attempts()));
+    }
+
+    @Override
+    public Map<Long, RoleAssignmentReason> rewardFailures(long guildId) {
+        return read(connection -> {
+            Map<Long, RoleAssignmentReason> result = new HashMap<>();
+            try (PreparedStatement query = prepare(connection, """
+                    SELECT role_id, reason FROM level_reward_failures WHERE guild_id = ?
+                    """, guildId); ResultSet rows = query.executeQuery()) {
+                while (rows.next()) result.put(rows.getLong(1), RoleAssignmentReason.valueOf(rows.getString(2)));
+            }
+            return Map.copyOf(result);
         });
     }
 

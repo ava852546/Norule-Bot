@@ -99,6 +99,8 @@ export interface LevelingReward {
   roleId: string
   name: string
   level: number
+  issueCode?: string
+  deliveryIssueCode?: string
 }
 
 export interface LevelingAudit {

@@ -131,11 +131,20 @@ function showVoiceInputError(field: VoiceXpField, event: Event) {
   input.focus()
 }
 
+function roleIssue(code: string) {
+  return t(code.toLowerCase(), label('failed', '操作失敗，請稍後再試。'))
+}
+
 function apiError(error: unknown) {
   const code = error instanceof DashboardApiError ? error.code : undefined
-  if (code === 'LEVELING_SETTINGS_CHANGED') return label('stale', '設定已更新，請重新載入後再試。')
+  if (code === 'LEVELING_SETTINGS_CHANGED') return roleIssue('ROLE_ASSIGNMENT_SETTINGS_CHANGED')
   if (code === 'LEVELING_CONFIRMATION_REQUIRED') return label('expired', '確認已過期，請重新預覽。')
-  if (code === 'LEVELING_MANAGE_ROLES_REQUIRED') return label('role_permission', '這項操作需要管理身分組權限。')
+  if (error instanceof DashboardApiError && code?.startsWith('ROLE_ASSIGNMENT_')) {
+    const id = error.role?.roleId
+    if (!id) return roleIssue(code)
+    const name = error.role?.roleName || dashboard.state.roles.find(role => role.id === id)?.name || id
+    return t('role_assignment_role', '身分組「{role}」').replace('{role}', () => name) + '\n' + roleIssue(code)
+  }
   if (code === 'RATE_LIMITED') return dashboardErrorMessage(error, label('rate_limit', '操作過於頻繁，請稍後再試。'))
   if (code === 'INVALID_LEVELING_INPUT' && error instanceof DashboardApiError) {
     const { field, reason, min, max } = error.validation ?? {}
@@ -594,7 +603,16 @@ function olderAudits() {
           <button type="submit" class="nr-button" :disabled="busy">{{ label('save', '儲存設定') }}</button>
         </form>
         <ul v-if="rewards.length" class="leveling-list">
-          <li v-for="reward in rewards" :key="reward.roleId"><span>Lv. {{ reward.level }} · {{ reward.name || reward.roleId }}</span><button type="button" class="nr-button" :disabled="busy" @click="editReward(reward.roleId)">{{ label('remove', '移除') }}</button></li>
+          <li v-for="reward in rewards" :key="reward.roleId">
+            <div>
+              <span>Lv. {{ reward.level }} · {{ reward.name || reward.roleId }}</span>
+              <p v-if="reward.issueCode" class="leveling-reward-issue">{{ roleIssue(reward.issueCode) }}</p>
+              <p v-else-if="reward.deliveryIssueCode" class="leveling-reward-issue">
+                {{ t('leveling_reward_delivery_issue', '最近曾發放失敗。{reason}', { reason: roleIssue(reward.deliveryIssueCode) }) }}
+              </p>
+            </div>
+            <button type="button" class="nr-button" :disabled="busy" @click="editReward(reward.roleId)">{{ label('remove', '移除') }}</button>
+          </li>
         </ul>
         <p v-else>{{ label('no_rewards', '目前沒有等級獎勵。') }}</p>
         <form class="leveling-tools" @submit.prevent="editReward()">
@@ -786,8 +804,9 @@ function olderAudits() {
 .leveling-tools { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; }
 .leveling-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: .85rem; margin-block: .85rem; }
 .leveling-boost { border: 1px solid var(--nr-line); padding: .75rem; }
-.leveling-status { margin: 0; color: var(--nr-muted); }
+.leveling-status { margin: 0; color: var(--nr-muted); white-space: pre-line; }
 .leveling-status[role='alert'] { color: var(--nr-ink); font-weight: 700; }
+.leveling-reward-issue { margin: .25rem 0 0; color: var(--nr-muted); overflow-wrap: anywhere; }
 .leveling-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1rem; margin: 0 0 1.5rem; }
 .leveling-metrics > div { border-bottom: 1px solid var(--nr-line); padding-bottom: .5rem; }
 .leveling-metrics dt { color: var(--nr-muted); font-size: .85rem; }

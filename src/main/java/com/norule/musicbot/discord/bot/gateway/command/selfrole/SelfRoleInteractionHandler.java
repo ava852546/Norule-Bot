@@ -1,5 +1,7 @@
 package com.norule.musicbot.discord.bot.gateway.command.selfrole;
 
+import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
+
 import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import com.norule.musicbot.discord.bot.ops.selfrole.SelfRoleOps;
@@ -19,12 +21,14 @@ import static com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
 final class SelfRoleInteractionHandler {
     private final Supplier<SelfRoleOps> ops;
     private final BiFunction<String, String, String> text;
+    private final BiFunction<String, RoleAssignmentFailure, String> roleError;
     private final ScheduledExecutorService scheduler;
 
     SelfRoleInteractionHandler(Supplier<SelfRoleOps> ops, BiFunction<String, String, String> text,
-                               ScheduledExecutorService scheduler) {
+                               BiFunction<String, RoleAssignmentFailure, String> roleError, ScheduledExecutorService scheduler) {
         this.ops = ops;
         this.text = text;
+        this.roleError = roleError;
         this.scheduler = scheduler;
     }
 
@@ -34,6 +38,8 @@ final class SelfRoleInteractionHandler {
                 operations().submit(() -> response.run(() -> {
                     try {
                         response.text(task.get());
+                    } catch (RoleAssignmentFailure failure) {
+                        response.text(roleError.apply(lang, failure));
                     } catch (Rejected failure) {
                         response.text(text.apply(lang, failure.code()));
                     }

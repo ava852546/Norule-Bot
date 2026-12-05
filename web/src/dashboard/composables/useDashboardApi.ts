@@ -12,6 +12,8 @@ interface ApiErrorPayload {
   reason?: string
   min?: number
   max?: number
+  roleId?: string
+  roleName?: string
 }
 
 export interface DashboardRequestOptions extends RequestInit {
@@ -20,7 +22,8 @@ export interface DashboardRequestOptions extends RequestInit {
 
 export class DashboardApiError extends Error {
   constructor(message: string, readonly code?: string, readonly status?: number, readonly retryAfterSeconds?: number,
-    readonly validation?: Pick<ApiErrorPayload, 'field' | 'reason' | 'min' | 'max'>) {
+    readonly validation?: Pick<ApiErrorPayload, 'field' | 'reason' | 'min' | 'max'>,
+    readonly role?: Pick<ApiErrorPayload, 'roleId' | 'roleName'>) {
     super(message)
   }
 }
@@ -208,8 +211,9 @@ async function request<T>(url: string, options: RequestInit, asFile: boolean, ve
     const seconds = response.status === 429 ? retryAfter(response.headers.get('Retry-After'), payload?.retryAfterSeconds) : undefined
     if (seconds !== undefined) rememberCooldown(url, method, payload?.rateLimitScope, seconds)
     const validation = payload?.field ? { field: payload.field, reason: payload.reason, min: payload.min, max: payload.max } : undefined
+    const role = payload?.roleId ? { roleId: payload.roleId, roleName: payload.roleName } : undefined
     throw new DashboardApiError(payload?.error || payload?.message || `${response.status} ${response.statusText}`.trim(),
-      seconds === undefined ? payload?.errorCode : 'RATE_LIMITED', response.status, seconds, validation)
+      seconds === undefined ? payload?.errorCode : 'RATE_LIMITED', response.status, seconds, validation, role)
   }
 
   if (path === '/api/me') {

@@ -934,6 +934,20 @@ self_role:
   help_description: "用面板上的按钮或下拉菜单领取或移除身份组。`/role list` 查看可领取选项，`/role status` 查看已持有的身份组。管理员可以从 `/role panel create` 开始创建面板。"
   clear: "清除此面板的身份组"
 
+role_assignment:
+  role: "身份组「{role}」"
+  missing: "此身份组已不存在。请选择现有的身份组，或移除这项失效设置。"
+  everyone: "Discord 会自动为所有成员分配 @everyone。请选择其他身份组。"
+  managed: "此身份组由集成服务管理。请选择服务器管理员可分配的身份组。"
+  protected_role: "此身份组在服务器或频道中拥有受保护的权限。请选择没有这些权限的身份组。"
+  bot_permission: "Bot 缺少「管理身份组」权限。请前往「服务器设置 → 身份组」，为 Bot 的身份组授予「管理身份组」权限后再试。"
+  bot_hierarchy: "此身份组等于或高于 Bot 的最高身份组。请前往「服务器设置 → 身份组」，将 Bot 的最高身份组移至目标身份组上方，然后重试。"
+  actor_permission: "此操作需要「管理服务器」和「管理身份组」权限。请服务器所有者授予权限或代为操作。"
+  actor_hierarchy: "你的最高身份组等于或低于此身份组。请服务器所有者或层级更高的管理员代为操作。"
+  member_hierarchy: "Bot 无法管理目标成员。请前往「服务器设置 → 身份组」，将 Bot 的最高身份组移至该成员的最高身份组上方。Discord 不允许 Bot 管理服务器所有者。"
+  discord_api: "Discord 未能完成操作。请查看 Discord 服务状态，稍后重试。"
+  settings_changed: "设置或奖励已更新。请刷新面板或 Dashboard，或重新运行命令。"
+
 leveling:
   panel:
     settings: "等级系统设置"
@@ -1062,7 +1076,8 @@ leveling:
     formula_explanation_value: "`a × n² + b × n + c`"
     entries: "项目"
     saved: "设置已保存。"
-    denied: "你需要具备管理服务器权限。"
+    denied: "你需要具备「管理服务器」权限。请服务器所有者授予权限或代为操作。"
+    saved_refresh_failed: "更改已保存。Discord 未能刷新面板，请运行 /level settings 重新打开。"
     expired: "此面板或操作已过期。如果按钮无法使用，请重新运行 /level settings。"
     stale: "设置已更新，请刷新面板后再编辑。"
     stale_confirmation: "设置或奖励已更新，请取消后重新编辑和确认。"

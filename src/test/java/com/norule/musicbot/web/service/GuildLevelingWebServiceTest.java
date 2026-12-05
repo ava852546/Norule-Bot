@@ -3,7 +3,9 @@ package com.norule.musicbot.web.service;
 import com.norule.musicbot.ShortUrlService;
 import com.norule.musicbot.config.BotConfig;
 import com.norule.musicbot.config.GuildSettingsService;
+import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.shorturl.ShortUrlRepository;
@@ -17,6 +19,8 @@ import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import org.junit.jupiter.api.Test;
@@ -29,10 +33,106 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class GuildLevelingWebServiceTest {
+    @Test
+    void rejectsUnassignableRewardsAndListsLiveProblemsUntilTheyAreFixed(@TempDir Path temp) throws Exception {
+        var roles = new RewardRole();
+        var owner = createOwner(temp, true, roles);
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        try (var leveling = new LevelingService(repository, Clock.systemUTC())) {
+            owner.setLevelingService(leveling);
+            var route = new GuildSettingsWebService(owner);
+            var reward = DataObject.empty().put("roleId", "71").put("level", 3);
+            var initial = leveling.settings(1);
+
+            for (int position : List.of(4, 5)) {
+                roles.botPosition = position;
+                assertRoleError(route, reward, 403, RoleAssignmentReason.BOT_HIERARCHY, "Regulars");
+            }
+            roles.botPosition = 6;
+            roles.botPermission = false;
+            assertRoleError(route, reward, 403, RoleAssignmentReason.BOT_PERMISSION, "Regulars");
+            roles.botPermission = true;
+            roles.exists = false;
+            assertRoleError(route, reward, 404, RoleAssignmentReason.MISSING, "");
+            roles.exists = true;
+            roles.managed = true;
+            assertRoleError(route, reward, 400, RoleAssignmentReason.MANAGED, "Regulars");
+            roles.managed = false;
+            roles.everyone = true;
+            assertRoleError(route, reward, 400, RoleAssignmentReason.EVERYONE, "Regulars");
+            roles.everyone = false;
+            roles.actorPermission = false;
+            assertRoleError(route, reward, 403, RoleAssignmentReason.ACTOR_PERMISSION, "Regulars");
+            roles.actorPermission = true;
+            roles.actorPosition = 5;
+            assertRoleError(route, reward, 403, RoleAssignmentReason.ACTOR_HIERARCHY, "Regulars");
+            roles.actorPosition = 6;
+            assertEquals(initial, leveling.settings(1));
+            assertTrue(leveling.rewards(1).isEmpty());
+            assertTrue(leveling.audits(1, Long.MAX_VALUE, 10).isEmpty());
+
+            roles.onValidation = () -> leveling.saveSettings(1, 5, initial.revision(), initial.settings().withEnabled(true));
+            assertRoleError(route, reward, 409, RoleAssignmentReason.SETTINGS_CHANGED, "Regulars");
+            roles.onValidation = () -> {};
+            assertTrue(leveling.rewards(1).isEmpty());
+            assertTrue(request(route, "POST", "/rewards", reward, 200).getBoolean("ok"));
+            assertFalse(rewardRow(route).hasKey("issueCode"));
+
+            roles.botPosition = 5;
+            assertEquals("Regulars", rewardRow(route).getString("name"));
+            assertEquals(RoleAssignmentReason.BOT_HIERARCHY.code(), rewardRow(route).getString("issueCode"));
+            roles.botPosition = 6;
+            assertFalse(rewardRow(route).hasKey("issueCode"));
+            leveling.adjust(1, 5, 6, LevelRepository.Adjustment.SET, 1_000, "grant-reward");
+            var job = leveling.pendingJobs().stream().filter(pending -> pending.kind() == LevelRepository.JobKind.ROLES)
+                    .findFirst().orElseThrow();
+            repository.recordRewardFailure(job, 71, RoleAssignmentReason.MEMBER_HIERARCHY);
+            assertEquals(RoleAssignmentReason.MEMBER_HIERARCHY.code(), rewardRow(route).getString("deliveryIssueCode"));
+            repository.recordRewardGrant(job, 71);
+            assertFalse(rewardRow(route).hasKey("deliveryIssueCode"));
+            roles.exists = false;
+            assertEquals(RoleAssignmentReason.MISSING.code(), rewardRow(route).getString("issueCode"));
+            assertTrue(request(route, "DELETE", "/rewards/71", null, 200).getBoolean("ok"));
+            assertTrue(leveling.rewards(1).isEmpty());
+        } finally {
+            owner.shutdown();
+        }
+    }
+
+    @Test
+    void discordAndDashboardUseMatchingTranslationsForEveryRoleError(@TempDir Path temp) {
+        var discord = I18nService.load(temp, "en");
+        var dashboard = new WebLanguageService(temp::toString).loadWebBundles();
+        for (String lang : List.of("en", "zh-TW", "zh-CN")) {
+            for (var reason : RoleAssignmentReason.values()) {
+                String key = reason.code().toLowerCase(Locale.ROOT);
+                String web = dashboard.get(lang).get(key);
+                assertNotNull(web, lang + " " + key);
+                assertEquals(web, discord.t(lang, "role_assignment." + reason.name().toLowerCase(Locale.ROOT)));
+            }
+            assertEquals(dashboard.get(lang).get("role_assignment_role"), discord.t(lang, "role_assignment.role"));
+        }
+        assertEquals(3, dashboard.values().stream().map(bundle -> bundle.get("role_assignment_bot_hierarchy")).distinct().count());
+    }
+
+    private static void assertRoleError(GuildSettingsWebService route, DataObject reward, int status,
+                                        RoleAssignmentReason reason, String name) throws Exception {
+        var result = request(route, "POST", "/rewards", reward, status);
+        assertEquals(reason.code(), result.getString("errorCode"));
+        assertEquals("71", result.getString("roleId"));
+        assertEquals(name, result.getString("roleName"));
+        assertFalse(result.hasKey("exception"));
+    }
+
+    private static DataObject rewardRow(GuildSettingsWebService route) throws Exception {
+        return request(route, "GET", "/rewards", null, 200).getArray("rewards").getObject(0);
+    }
+
     @Test
     void voiceSettingsUseSharedBoundsAndRejectInvalidOrStaleUpdatesAtomically(@TempDir Path temp) throws Exception {
         var owner = createOwner(temp);
@@ -259,6 +359,10 @@ class GuildLevelingWebServiceTest {
     }
 
     private static WebControlServer createOwner(Path temp, boolean manager) throws Exception {
+        return createOwner(temp, manager, new RewardRole());
+    }
+
+    private static WebControlServer createOwner(Path temp, boolean manager, RewardRole roles) throws Exception {
         var user = proxy(User.class, (self, method, args) -> switch (method.getName()) {
             case "isBot" -> false;
             case "getName" -> "alex";
@@ -269,6 +373,15 @@ class GuildLevelingWebServiceTest {
             case "getIdLong" -> 1L;
             case "getName" -> "Test server";
             case "getChannels", "getThreadChannels" -> List.of();
+            case "getRoleById" -> roles.exists && (long) args[0] == 71L ? roles.role : null;
+            case "getSelfMember" -> proxy(SelfMember.class, (member, call, parameters) -> switch (call.getName()) {
+                case "hasPermission" -> roles.botPermission;
+                case "canInteract" -> {
+                    roles.onValidation.run();
+                    yield roles.botPosition > 5;
+                }
+                default -> throw new AssertionError(call);
+            });
             case "getMemberById" -> proxy(Member.class, (member, call, parameters) -> switch (call.getName()) {
                 case "getId" -> "5";
                 case "getIdLong" -> 5L;
@@ -276,7 +389,12 @@ class GuildLevelingWebServiceTest {
                 case "getEffectiveAvatarUrl" -> "https://example.com/avatar.png";
                 case "getGuild" -> self;
                 case "getUser" -> user;
-                case "hasPermission" -> manager && ((Permission[]) parameters[0])[0] == Permission.MANAGE_SERVER;
+                case "hasPermission" -> switch (((Permission[]) parameters[0])[0]) {
+                    case MANAGE_SERVER -> manager;
+                    case MANAGE_ROLES -> roles.actorPermission;
+                    default -> false;
+                };
+                case "canInteract" -> roles.actorPosition > 5;
                 default -> throw new AssertionError(call);
             });
             default -> throw new AssertionError(method);
@@ -291,6 +409,24 @@ class GuildLevelingWebServiceTest {
         owner.sessionManager().sessions().put("test-session", new WebSessionManager.WebSession(
                 "5", "member", "", "", "csrf", System.currentTimeMillis() + 60_000));
         return owner;
+    }
+
+    private static final class RewardRole {
+        private boolean exists = true;
+        private boolean managed;
+        private boolean everyone;
+        private boolean botPermission = true;
+        private boolean actorPermission = true;
+        private int actorPosition = 6;
+        private int botPosition = 6;
+        private Runnable onValidation = () -> {};
+        private final Role role = proxy(Role.class, (self, method, args) -> switch (method.getName()) {
+            case "getName" -> "Regulars";
+            case "isManaged" -> managed;
+            case "isPublicRole" -> everyone;
+            case "getPermissionsRaw" -> 0L;
+            default -> throw new AssertionError(method);
+        });
     }
 
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
