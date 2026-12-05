@@ -78,7 +78,11 @@ public final class ModerationSqliteRepository {
     }
 
     public GuildSnapshot loadGuild(long guildId) {
-        GuildSnapshot fallback = GuildSnapshot.empty();
+        GuildSnapshot persisted = findGuild(guildId);
+        return persisted == null ? GuildSnapshot.empty() : persisted;
+    }
+
+    public GuildSnapshot findGuild(long guildId) {
         try (Connection connection = database.open()) {
             boolean duplicateEnabled = false;
             boolean chainEnabled = false;
@@ -92,14 +96,13 @@ public final class ModerationSqliteRepository {
             )) {
                 state.setLong(1, guildId);
                 try (ResultSet rs = state.executeQuery()) {
-                    if (rs.next()) {
-                        duplicateEnabled = rs.getInt("duplicate_enabled") == 1;
-                        chainEnabled = rs.getInt("chain_enabled") == 1;
-                        chainChannelId = readNullableLong(rs.getString("chain_channel_id"));
-                        chainNext = Math.max(1L, rs.getLong("chain_next"));
-                        chainLastUserId = readNullableLong(rs.getString("chain_last_user_id"));
-                        chainHighest = Math.max(0L, rs.getLong("chain_highest"));
-                    }
+                    if (!rs.next()) return null;
+                    duplicateEnabled = rs.getInt("duplicate_enabled") == 1;
+                    chainEnabled = rs.getInt("chain_enabled") == 1;
+                    chainChannelId = readNullableLong(rs.getString("chain_channel_id"));
+                    chainNext = Math.max(1L, rs.getLong("chain_next"));
+                    chainLastUserId = readNullableLong(rs.getString("chain_last_user_id"));
+                    chainHighest = Math.max(0L, rs.getLong("chain_highest"));
                 }
             }
 
@@ -145,12 +148,20 @@ public final class ModerationSqliteRepository {
                     contributors,
                     warnings
             );
-        } catch (Exception ignored) {
-            return fallback;
+        } catch (SQLException ignored) {
+            return null;
         }
     }
 
     public void replaceGuild(long guildId, GuildSnapshot snapshot) {
+        try {
+            replaceGuildOrThrow(guildId, snapshot);
+        } catch (SQLException ignored) {
+            // Legacy moderation event recording continues if the SQLite copy is unavailable.
+        }
+    }
+
+    public void replaceGuildOrThrow(long guildId, GuildSnapshot snapshot) throws SQLException {
         if (snapshot == null) {
             return;
         }
@@ -224,10 +235,8 @@ public final class ModerationSqliteRepository {
                 connection.commit();
             } catch (SQLException e) {
                 connection.rollback();
-            } finally {
-                connection.setAutoCommit(true);
+                throw e;
             }
-        } catch (Exception ignored) {
         }
     }
 

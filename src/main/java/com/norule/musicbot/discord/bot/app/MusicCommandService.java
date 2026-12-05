@@ -37,9 +37,6 @@ import com.norule.musicbot.discord.bot.gateway.command.privateroom.PrivateRoomSe
 import com.norule.musicbot.discord.bot.gateway.command.report.ReportCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.quest.QuestNotificationCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.settings.SettingsCommandHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsLanguageMenuHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsNumberChainMenuHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsWordChainMenuHandler;
 import com.norule.musicbot.discord.bot.gateway.command.shorturl.UrlCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.welcome.WelcomeCommandHandler;
 import com.norule.musicbot.discord.bot.service.stats.MessageStatsEventService;
@@ -247,12 +244,6 @@ public class MusicCommandService extends ListenerAdapter {
     public AntiDuplicateCommandHandler antiDuplicateCommandHandler() {
         return commandHandlers.antiDuplicateCommandHandler();
     }
-    public SettingsLanguageMenuHandler languageMenuHandler() {
-        return commandHandlers.languageMenuHandler();
-    }
-    public SettingsNumberChainMenuHandler numberChainMenuHandler() {
-        return commandHandlers.numberChainMenuHandler();
-    }
     public NumberChainCommandHandler numberChainCommandHandler() {
         return commandHandlers.numberChainCommandHandler();
     }
@@ -264,9 +255,6 @@ public class MusicCommandService extends ListenerAdapter {
     }
     public QuestNotificationCommandHandler questNotificationCommandHandler() {
         return commandHandlers.questNotificationCommandHandler();
-    }
-    public SettingsWordChainMenuHandler wordChainMenuHandler() {
-        return commandHandlers.wordChainMenuHandler();
     }
     public WarningCommandHandler warningCommandHandler() {
         return commandHandlers.warningCommandHandler();

@@ -8,9 +8,10 @@ import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Writer;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -19,6 +20,12 @@ import java.util.List;
 import java.util.Map;
 
 public final class WordChainStateRepository {
+    public static final class WordChainWriteException extends RuntimeException {
+        private WordChainWriteException(IOException cause) {
+            super("Unable to persist word chain state", cause);
+        }
+    }
+
     private final Path dir;
 
     public WordChainStateRepository(Path dir) {
@@ -120,9 +127,20 @@ public final class WordChainStateRepository {
         options.setPrettyFlow(true);
         options.setIndent(2);
         Yaml yaml = new Yaml(options);
-        try (Writer writer = Files.newBufferedWriter(file)) {
-            yaml.dump(root, writer);
-        } catch (Exception ignored) {
+        try {
+            Path temporary = Files.createTempFile(dir, "wordchain-", ".tmp");
+            try {
+                Files.writeString(temporary, yaml.dump(root));
+                try {
+                    Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException unavailable) {
+                    Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        } catch (IOException failure) {
+            throw new WordChainWriteException(failure);
         }
     }
 

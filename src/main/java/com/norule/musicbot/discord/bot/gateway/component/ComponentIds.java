@@ -14,6 +14,8 @@ public final class ComponentIds {
     public static final String SELF_ROLE_CLEAR_PREFIX = "selfrole:clear:";
     public static final String HELP_SELECT_ID = "help:select";
     public static final String HELP_BUTTON_PREFIX = "help:cat:";
+    public static final String SETTINGS_PREFIX = "settings:";
+    public static final String SETTINGS_PANEL_PREFIX = SETTINGS_PREFIX + "panel:";
     public static final String SETTINGS_INFO_SELECT_ID = "settings:info:select";
     public static final String SETTINGS_INFO_BUTTON_PREFIX = "settings:info:btn:";
     public static final String SETTINGS_TEMPLATE_SELECT_PREFIX = "settings:template:select:";

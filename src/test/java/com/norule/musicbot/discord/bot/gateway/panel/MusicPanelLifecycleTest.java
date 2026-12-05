@@ -1287,21 +1287,37 @@ class MusicPanelLifecycleTest {
     @ValueSource(booleans = {true, false})
     void musicSettingsPersistOnlyAfterSuccessfulAckAndKeepMenuOnOriginal(boolean ackSucceeds) {
         var interaction = new PlaybackInteraction("");
-        var handler = new com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsMusicMenuHandler(owner);
-        handler.openMusicMenu(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
+        var handler = owner.settingsCommandHandler();
+        handler.handleSettings(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
                 discord.jda, 1, interaction.slash()), "en");
-        String originalMenuId = interaction.menuId;
-        interaction.selectionValue = "panel-mode-legacy";
-        interaction.delayAcks = true;
-        handler.handleMusicMenuSelect(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
+        String panelId = interaction.menuId.split(":", 4)[2];
+        interaction.selectionValue = "MUSIC";
+        handler.handleStringSelectInteraction(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
                 discord.jda, 2, interaction.selection()), "en");
+        drain();
+        interaction.currentSelectionId = nextInteractionId();
+        String buttonId = interaction.rows.get(1).getComponents().getFirst().asButton().getCustomId();
+        handler.handleButtonInteraction(new net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent(
+                discord.jda, 3, interaction.settingsButton(buttonId)), "en");
+        drain();
+        interaction.currentSelectionId = nextInteractionId();
+        interaction.selectionValue = "LEGACY";
+        int edits = interaction.hookEdits;
+        interaction.delayAcks = true;
+        handler.handleStringSelectInteraction(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
+                discord.jda, 4, interaction.selection()), "en");
         assertEquals(MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
-        assertEquals(0, interaction.hookEdits);
+        assertEquals(edits, interaction.hookEdits);
         if (ackSucceeds) interaction.ackCompleted.accept(interaction.hook);
         else interaction.ackFailed.accept(new IllegalStateException("simulated ACK failure"));
+        drain();
         assertEquals(ackSucceeds ? MusicPanelMode.LEGACY : MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
-        assertEquals(ackSucceeds ? 1 : 0, interaction.hookEdits);
-        assertEquals(originalMenuId, interaction.menuId);
+        assertEquals(edits + (ackSucceeds ? 1 : 0), interaction.hookEdits);
+        assertEquals(panelId, interaction.menuId.split(":", 4)[2]);
+        if (ackSucceeds) {
+            assertTrue(interaction.rows.getFirst().getComponents().getFirst().asStringSelectMenu().getOptions().stream()
+                    .anyMatch(option -> option.isDefault() && "MUSIC".equals(option.getValue())));
+        }
         assertEquals(0, interaction.panelErrors);
         assertTrue(discord.creates.isEmpty());
     }
@@ -1519,9 +1535,11 @@ class MusicPanelLifecycleTest {
     final class PlaybackInteraction {
         final long slashId = nextInteractionId();
         final long selectionId = nextInteractionId();
+        long currentSelectionId = selectionId;
         final String query;
         GuildMessageChannel incomingChannel = discord.channels.get(20L);
         String menuId;
+        List<ActionRow> rows = List.of();
         String selectionValue = "0";
         boolean delayAcks;
         Consumer<Object> ackCompleted;
@@ -1551,7 +1569,7 @@ class MusicPanelLifecycleTest {
                     if (m.getName().equals("getExpirationTimestamp")) return System.currentTimeMillis() + 900_000;
                     if (m.getName().equals("sendMessage")) panelErrors++;
                     if (m.getName().startsWith("editOriginal")) hookEdits++;
-                    return action(m.getReturnType(), proxy(Message.class, (msg, accessor, args) -> "12345"));
+                    return action(m.getReturnType(), settingsMessage());
                 });
 
         PlaybackInteraction(String query) { this.query = query; }
@@ -1564,9 +1582,21 @@ class MusicPanelLifecycleTest {
             return proxy(net.dv8tion.jda.api.interactions.components.selections.StringSelectInteraction.class, this::interaction);
         }
 
+        net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction settingsButton(String id) {
+            return proxy(net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction.class,
+                    (o, m, a) -> m.getName().equals("getComponentId") ? id : interaction(o, m, a));
+        }
+
+        private Message settingsMessage() {
+            return proxy(Message.class, (msg, accessor, args) -> switch (accessor.getName()) {
+                case "getIdLong" -> 12345L;
+                default -> "12345";
+            });
+        }
+
         Object interaction(Object proxy, java.lang.reflect.Method method, Object[] args) {
             return switch (method.getName()) {
-                case "getIdLong" -> proxy instanceof net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction ? slashId : selectionId;
+                case "getIdLong" -> proxy instanceof net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction ? slashId : currentSelectionId;
                 case "isAcknowledged" -> false;
                 case "getGuild" -> discord.guild;
                 case "getChannel" -> channel;
@@ -1578,6 +1608,7 @@ class MusicPanelLifecycleTest {
                         net.dv8tion.jda.api.utils.data.DataObject.empty().put("name", "query").put("type", 3).put("value", query),
                         new gnu.trove.map.hash.TLongObjectHashMap<>(), null, discord.guild));
                 case "getComponentId" -> menuId;
+                case "getMessage" -> settingsMessage();
                 case "getValues" -> List.of(selectionValue);
                 case "deferReply", "deferEdit", "replyEmbeds" -> action(method.getReturnType(), hook);
                 default -> throw new AssertionError("Unexpected interaction method " + method.getName());
@@ -1587,6 +1618,13 @@ class MusicPanelLifecycleTest {
         @SuppressWarnings("unchecked")
         Object action(Class<?> type, Object result) {
             return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (o, m, a) -> {
+                if (m.getName().equals("setComponents") && a[0] instanceof List<?>) {
+                    rows = (List<ActionRow>) a[0];
+                    if (!rows.isEmpty() && rows.getFirst().getComponents().getFirst()
+                            instanceof net.dv8tion.jda.api.components.selections.StringSelectMenu menu) {
+                        menuId = menu.getCustomId();
+                    }
+                }
                 if ((m.getName().equals("setComponents") || m.getName().equals("addComponents")) && a[0] instanceof Object[] rows && rows.length > 0) {
                     var child = ((ActionRow) rows[0]).getComponents().getFirst();
                     if (child instanceof net.dv8tion.jda.api.components.selections.StringSelectMenu menu) menuId = menu.getCustomId();

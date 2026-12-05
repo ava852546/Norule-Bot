@@ -127,6 +127,10 @@ public class MusicCommandListener extends ListenerAdapter {
         service.levelCommandHandler().initialize(leveling, dashboardBase);
     }
 
+    public void initializeSettingsDashboard(java.util.function.Supplier<String> dashboardBase) {
+        service.settingsCommandHandler().initializeDashboard(dashboardBase);
+    }
+
     public SelfRoleOps selfRoleOps() { return service.selfRoleOps(); }
 
     public void initializeMusicDiagnostics(MusicDiagnosticsSqliteRepository repository) {

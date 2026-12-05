@@ -9,12 +9,14 @@ import com.norule.musicbot.domain.wordchain.WordChainProcessResult;
 import com.norule.musicbot.domain.wordchain.WordChainStatusSnapshot;
 import com.norule.musicbot.domain.wordchain.WordChainValidationResult;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,8 +26,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class WordChainServiceTest {
+
+    @Test
+    void failedSettingsWritePreservesStateAndReleasesTheGuildQueue(@TempDir Path dir) throws Exception {
+        var service = new WordChainService(new WordChainStateRepository(dir),
+                new DictionaryApiService(new FakeGateway()));
+        var blocked = Files.createDirectory(dir.resolve("1.yml"));
+        var failure = assertThrows(ExecutionException.class,
+                () -> service.setChannel(1L, 10L).get(2, TimeUnit.SECONDS));
+        assertTrue(failure.getCause() instanceof WordChainStateRepository.WordChainWriteException);
+        assertFalse(service.status(1L).get(2, TimeUnit.SECONDS).enabled());
+        Files.delete(blocked);
+        assertEquals(20L, service.setChannel(1L, 20L).get(2, TimeUnit.SECONDS).channelId());
+    }
 
     @Test
     void setChannelStatusAndPersistenceWork() throws Exception {

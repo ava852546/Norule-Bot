@@ -3,7 +3,7 @@ package com.norule.musicbot.discord.bot.service.privateroom;
 import com.norule.musicbot.i18n.I18nService;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
-import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
+import net.dv8tion.jda.api.entities.channel.middleman.AudioChannel;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
 
 import java.util.ArrayList;
@@ -27,7 +27,8 @@ public final class PrivateRoomPermissions {
     }
 
     public static Check check(Guild guild, Long triggerId) {
-        VoiceChannel trigger = triggerId == null ? null : guild.getVoiceChannelById(triggerId);
+        AudioChannel trigger = triggerId == null ? null : guild.getVoiceChannelById(triggerId);
+        if (trigger == null && triggerId != null) trigger = guild.getStageChannelById(triggerId);
         if (trigger == null) return new Check(guild.getIdLong(), triggerId, null, false, List.of());
         var self = guild.getSelfMember();
         var category = trigger.getParentCategory();

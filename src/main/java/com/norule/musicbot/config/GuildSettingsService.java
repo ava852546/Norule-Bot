@@ -9,9 +9,10 @@ import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Writer;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +24,12 @@ import java.util.function.LongConsumer;
 import java.util.function.UnaryOperator;
 
 public class GuildSettingsService {
+    public static final class SettingsWriteException extends RuntimeException {
+        public SettingsWriteException(Throwable cause) {
+            super("Unable to persist settings", cause);
+        }
+    }
+
     public static class GuildSettings {
         private final String language;
         private final BotConfig.Notifications notifications;
@@ -212,12 +219,12 @@ public class GuildSettingsService {
         return updated;
     }
 
-    public GuildSettings reload(long guildId) {
+    public synchronized GuildSettings reload(long guildId) {
         cache.remove(guildId);
         return getSettings(guildId);
     }
 
-    public void reloadAll(BotConfig defaultsConfig) {
+    public synchronized void reloadAll(BotConfig defaultsConfig) {
         if (defaultsConfig != null) {
             this.defaults = new GuildSettings(
                     defaultsConfig.getDefaultLanguage(),
@@ -274,15 +281,19 @@ public class GuildSettingsService {
     }
 
     private void writeTemplate(Path guildFile, long guildId) {
-        writeToFile(guildFile, String.valueOf(guildId), defaults);
+        try {
+            writeToFile(guildFile, String.valueOf(guildId), defaults, false);
+        } catch (SettingsWriteException failure) {
+            LOGGER.warn("Could not initialize settings for guild {}", guildId);
+        }
     }
 
     private void writeSettings(long guildId, GuildSettings settings) {
         Path guildFile = settingsDir.resolve(guildId + ".yml");
-        writeToFile(guildFile, String.valueOf(guildId), settings);
+        writeToFile(guildFile, String.valueOf(guildId), settings, true);
     }
 
-    private void writeToFile(Path guildFile, String guildId, GuildSettings settings) {
+    private void writeToFile(Path guildFile, String guildId, GuildSettings settings, boolean update) {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("guildId", guildId);
         root.put("language", settings.getLanguage());
@@ -411,20 +422,34 @@ public class GuildSettingsService {
 
         Yaml yaml = new Yaml(options);
         String yamlPayload = yaml.dump(root);
-        try {
-            Files.createDirectories(guildFile.getParent());
-        } catch (IOException ignored) {
-        }
-
-        try (Writer writer = Files.newBufferedWriter(guildFile)) {
-            writer.write(yamlPayload);
-        } catch (IOException ignored) {
-        }
         if (sqliteRepository != null) {
             try {
                 sqliteRepository.saveGuildPayload(Long.parseLong(guildId), yamlPayload);
-            } catch (Exception ignored) {
+            } catch (RuntimeException failure) {
+                if (update) throw new SettingsWriteException(failure);
+                LOGGER.warn("Could not initialize SQLite settings for guild {}", guildId);
             }
+        }
+        try {
+            writeYamlSnapshot(guildFile, yamlPayload);
+        } catch (IOException failure) {
+            if (sqliteRepository == null) throw new SettingsWriteException(failure);
+            LOGGER.warn("Could not write the YAML settings snapshot for guild {}", guildId);
+        }
+    }
+
+    private void writeYamlSnapshot(Path guildFile, String yamlPayload) throws IOException {
+        Path directory = Files.createDirectories(guildFile.getParent());
+        Path temporary = Files.createTempFile(directory, guildFile.getFileName().toString(), ".tmp");
+        try {
+            Files.writeString(temporary, yamlPayload);
+            try {
+                Files.move(temporary, guildFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unavailable) {
+                Files.move(temporary, guildFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 

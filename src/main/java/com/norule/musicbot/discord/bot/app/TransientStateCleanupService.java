@@ -31,9 +31,6 @@ class TransientStateCleanupService {
         service.deleteMessagesCommandHandler().cleanupExpiredRequests(now);
         service.warningCommandHandler().cleanupExpiredRequests(now);
         service.privateRoomSettingsCommandHandler().cleanupExpiredRequests(now);
-        service.languageMenuHandler().cleanupExpiredRequests(now);
-        service.numberChainMenuHandler().cleanupExpiredRequests(now);
-        service.wordChainMenuHandler().cleanupExpiredRequests(now);
         cooldownService.cleanupExpired(nowMillis);
         service.playbackCommandHandler().cleanupExpiredRequests(now);
         service.playlistCommandHandler().cleanupExpiredRequests(now);

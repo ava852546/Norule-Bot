@@ -6,16 +6,19 @@ import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Writer;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 public class ModerationService {
     public enum NumberChainType {
@@ -193,12 +196,8 @@ public class ModerationService {
     }
 
     public boolean setNumberChainEnabled(long guildId, boolean enabled) {
-        GuildData data = get(guildId);
-        synchronized (data) {
-            data.numberChainEnabled = enabled;
-            save(guildId, data);
-            return data.numberChainEnabled;
-        }
+        updateNumberChainSettings(guildId, data -> data.numberChainEnabled = enabled);
+        return enabled;
     }
 
     public Long getNumberChainChannelId(long guildId) {
@@ -209,13 +208,11 @@ public class ModerationService {
     }
 
     public Long setNumberChainChannelId(long guildId, Long channelId) {
-        GuildData data = get(guildId);
-        synchronized (data) {
+        updateNumberChainSettings(guildId, data -> {
             data.numberChainChannelId = channelId;
             data.numberChainNext = 1L;
-            save(guildId, data);
-            return data.numberChainChannelId;
-        }
+        });
+        return channelId;
     }
 
     public long getNumberChainNext(long guildId) {
@@ -226,10 +223,40 @@ public class ModerationService {
     }
 
     public void resetNumberChain(long guildId) {
+        updateNumberChainSettings(guildId, data -> data.numberChainNext = 1L);
+    }
+
+    public void resetNumberChainSettings(long guildId) {
+        updateNumberChainSettings(guildId, data -> {
+            data.numberChainEnabled = false;
+            data.numberChainChannelId = null;
+            data.numberChainNext = 1L;
+        });
+    }
+
+    public static final class NumberChainWriteException extends RuntimeException {
+        private NumberChainWriteException(Throwable cause) {
+            super("Unable to persist number chain settings", cause);
+        }
+    }
+
+    private void updateNumberChainSettings(long guildId, Consumer<GuildData> update) {
         GuildData data = get(guildId);
         synchronized (data) {
-            data.numberChainNext = 1L;
-            save(guildId, data);
+            boolean enabled = data.numberChainEnabled;
+            Long channelId = data.numberChainChannelId;
+            long next = data.numberChainNext;
+            update.accept(data);
+            try {
+                if (sqliteRepository != null) sqliteRepository.replaceGuildOrThrow(guildId, toSnapshot(data));
+                writeYaml(guildId, data);
+            } catch (IOException | SQLException failure) {
+                if (failure instanceof IOException && sqliteRepository != null) return;
+                data.numberChainEnabled = enabled;
+                data.numberChainChannelId = channelId;
+                data.numberChainNext = next;
+                throw new NumberChainWriteException(failure);
+            }
         }
     }
 
@@ -305,8 +332,22 @@ public class ModerationService {
     }
 
     private GuildData loadGuildData(long guildId) {
-        Path file = file(guildId);
         GuildData defaults = new GuildData();
+        if (sqliteRepository != null) {
+            var snapshot = sqliteRepository.findGuild(guildId);
+            if (snapshot != null) {
+                defaults.duplicateDetectionEnabled = snapshot.duplicateDetectionEnabled();
+                defaults.numberChainEnabled = snapshot.numberChainEnabled();
+                defaults.numberChainChannelId = snapshot.numberChainChannelId();
+                defaults.numberChainNext = Math.max(1L, snapshot.numberChainNext());
+                defaults.numberChainLastUserId = snapshot.numberChainLastUserId();
+                defaults.numberChainHighestNumber = Math.max(0L, snapshot.numberChainHighestNumber());
+                defaults.numberChainSuccessContributors = new LinkedHashMap<>(snapshot.contributors());
+                defaults.warnings = new LinkedHashMap<>(snapshot.warnings());
+                return defaults;
+            }
+        }
+        Path file = file(guildId);
         if (!Files.exists(file)) {
             return defaults;
         }
@@ -342,23 +383,21 @@ public class ModerationService {
             }
         } catch (Exception ignored) {
         }
-        if (sqliteRepository != null) {
-            ModerationSqliteRepository.GuildSnapshot snapshot = sqliteRepository.loadGuild(guildId);
-            if (hasSnapshotData(snapshot)) {
-                defaults.duplicateDetectionEnabled = snapshot.duplicateDetectionEnabled();
-                defaults.numberChainEnabled = snapshot.numberChainEnabled();
-                defaults.numberChainChannelId = snapshot.numberChainChannelId();
-                defaults.numberChainNext = Math.max(1L, snapshot.numberChainNext());
-                defaults.numberChainLastUserId = snapshot.numberChainLastUserId();
-                defaults.numberChainHighestNumber = Math.max(0L, snapshot.numberChainHighestNumber());
-                defaults.numberChainSuccessContributors = new LinkedHashMap<>(snapshot.contributors());
-                defaults.warnings = new LinkedHashMap<>(snapshot.warnings());
-            }
-        }
         return defaults;
     }
 
     private void save(long guildId, GuildData data) {
+        try {
+            writeYaml(guildId, data);
+        } catch (IOException ignored) {
+            // Other moderation events still use the existing best-effort YAML snapshot.
+        }
+        if (sqliteRepository != null) {
+            sqliteRepository.replaceGuild(guildId, toSnapshot(data));
+        }
+    }
+
+    private void writeYaml(long guildId, GuildData data) throws IOException {
         Path file = file(guildId);
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("guildId", String.valueOf(guildId));
@@ -393,12 +432,16 @@ public class ModerationService {
         options.setPrettyFlow(true);
         options.setIndent(2);
         Yaml yaml = new Yaml(options);
-        try (Writer writer = Files.newBufferedWriter(file)) {
-            yaml.dump(root, writer);
-        } catch (Exception ignored) {
-        }
-        if (sqliteRepository != null) {
-            sqliteRepository.replaceGuild(guildId, toSnapshot(data));
+        Path temporary = Files.createTempFile(file.getParent(), "moderation-", ".tmp");
+        try {
+            Files.writeString(temporary, yaml.dump(root));
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unavailable) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 
@@ -433,20 +476,6 @@ public class ModerationService {
                 Map.copyOf(data.numberChainSuccessContributors),
                 Map.copyOf(data.warnings)
         );
-    }
-
-    private boolean hasSnapshotData(ModerationSqliteRepository.GuildSnapshot snapshot) {
-        if (snapshot == null) {
-            return false;
-        }
-        return snapshot.duplicateDetectionEnabled()
-                || snapshot.numberChainEnabled()
-                || snapshot.numberChainChannelId() != null
-                || snapshot.numberChainNext() > 1L
-                || snapshot.numberChainLastUserId() != null
-                || snapshot.numberChainHighestNumber() > 0L
-                || !snapshot.contributors().isEmpty()
-                || !snapshot.warnings().isEmpty();
     }
 
     private Path file(long guildId) {

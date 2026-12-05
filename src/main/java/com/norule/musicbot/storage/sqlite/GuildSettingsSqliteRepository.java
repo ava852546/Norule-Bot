@@ -37,9 +37,7 @@ public final class GuildSettingsSqliteRepository {
     }
 
     public void saveGuildPayload(long guildId, String payloadYaml) {
-        if (guildId <= 0L || payloadYaml == null) {
-            return;
-        }
+        if (guildId <= 0L || payloadYaml == null) throw new IllegalArgumentException("Invalid guild settings payload");
         try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement("""
                      INSERT INTO guild_settings_snapshot (guild_id, payload_yaml, updated_at)
@@ -52,7 +50,8 @@ public final class GuildSettingsSqliteRepository {
             statement.setString(2, payloadYaml);
             statement.setLong(3, System.currentTimeMillis());
             statement.executeUpdate();
-        } catch (Exception ignored) {
+        } catch (java.sql.SQLException failure) {
+            throw new IllegalStateException("Unable to persist guild settings", failure);
         }
     }
 }

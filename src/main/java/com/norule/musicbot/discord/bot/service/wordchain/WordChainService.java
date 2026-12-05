@@ -23,7 +23,6 @@ public final class WordChainService {
     private final DictionaryApiService dictionaryApiService;
     private final ConcurrentHashMap<Long, WordChainState> cache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CompletableFuture<Void>> guildQueues = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, Object> guildLocks = new ConcurrentHashMap<>();
 
     public WordChainService(WordChainStateRepository repository, DictionaryApiService dictionaryApiService) {
         if (repository == null) {
@@ -226,8 +225,8 @@ public final class WordChainService {
     }
 
     private void persist(long guildId, WordChainState state) {
-        cache.put(guildId, state);
         repository.save(guildId, state);
+        cache.put(guildId, state);
     }
 
     private String normalize(String raw) {
@@ -238,32 +237,12 @@ public final class WordChainService {
     }
 
     private <T> CompletableFuture<T> enqueue(long guildId, Supplier<CompletableFuture<T>> supplier) {
-        CompletableFuture<T> output = new CompletableFuture<>();
-        Object lock = guildLocks.computeIfAbsent(guildId, ignored -> new Object());
-        synchronized (lock) {
-            CompletableFuture<Void> tail = guildQueues.get(guildId);
-            CompletableFuture<Void> base = tail == null ? CompletableFuture.completedFuture(null) : tail;
-            CompletableFuture<Void> next = base.handle((ignored, error) -> null)
-                    .thenCompose(ignored -> supplier.get()
-                            .handle((value, error) -> {
-                                if (error != null) {
-                                    output.completeExceptionally(error);
-                                } else {
-                                    output.complete(value);
-                                }
-                                return null;
-                            }));
-            guildQueues.put(guildId, next);
-            next.whenComplete((ignored, error) -> {
-                synchronized (lock) {
-                    CompletableFuture<Void> current = guildQueues.get(guildId);
-                    if (current == next) {
-                        guildQueues.remove(guildId);
-                        guildLocks.remove(guildId, lock);
-                    }
-                }
-            });
-        }
-        return output;
+        CompletableFuture<Void> tail = new CompletableFuture<>();
+        CompletableFuture<Void> previous = guildQueues.put(guildId, tail);
+        CompletableFuture<Void> base = previous == null ? CompletableFuture.completedFuture(null) : previous;
+        return base.thenCompose(ignored -> supplier.get()).whenComplete((result, failure) -> {
+            guildQueues.remove(guildId, tail);
+            tail.complete(null);
+        }).copy();
     }
 }

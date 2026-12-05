@@ -29,9 +29,6 @@ import com.norule.musicbot.discord.bot.gateway.command.privateroom.PrivateRoomSe
 import com.norule.musicbot.discord.bot.gateway.command.quest.QuestNotificationCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.report.ReportCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.settings.SettingsCommandHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsLanguageMenuHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsNumberChainMenuHandler;
-import com.norule.musicbot.discord.bot.gateway.command.settings.menu.SettingsWordChainMenuHandler;
 import com.norule.musicbot.discord.bot.gateway.command.settings.view.SettingsUiText;
 import com.norule.musicbot.discord.bot.gateway.command.shorturl.UrlCommandHandler;
 import com.norule.musicbot.discord.bot.gateway.command.welcome.WelcomeCommandHandler;
@@ -52,9 +49,6 @@ class CommandHandlerRegistry {
     private final DeleteMessagesCommandHandler deleteMessagesCommandHandler;
     private final PrivateRoomSettingsCommandHandler privateRoomSettingsCommandHandler;
     private final AntiDuplicateCommandHandler antiDuplicateCommandHandler;
-    private final SettingsLanguageMenuHandler languageMenuHandler;
-    private final SettingsNumberChainMenuHandler numberChainMenuHandler;
-    private final SettingsWordChainMenuHandler wordChainMenuHandler;
     private final WarningCommandHandler warningCommandHandler;
     private final HoneypotCommandHandler honeypotCommandHandler;
     private final InfoCommandHandler infoCommandHandler;
@@ -93,9 +87,6 @@ class CommandHandlerRegistry {
         this.deleteMessagesCommandHandler = new DeleteMessagesCommandHandler(service);
         this.privateRoomSettingsCommandHandler = new PrivateRoomSettingsCommandHandler(service);
         this.antiDuplicateCommandHandler = new AntiDuplicateCommandHandler(service.moderationService(), service::i18nService, boolTextHelper);
-        this.languageMenuHandler = new SettingsLanguageMenuHandler(service::i18nService, service.settingsService(), service.scheduler());
-        this.numberChainMenuHandler = new SettingsNumberChainMenuHandler(service::i18nService, service.moderationService(), service.scheduler());
-        this.wordChainMenuHandler = new SettingsWordChainMenuHandler(service::i18nService, service.wordChainOps(), service.moderationService());
         this.warningCommandHandler = new WarningCommandHandler(service);
         this.honeypotCommandHandler = new HoneypotCommandHandler(service.honeypotService());
         this.infoCommandHandler = new InfoCommandHandler(service::i18nService, service.settingsService(), service.scheduler());
@@ -130,9 +121,6 @@ class CommandHandlerRegistry {
     DeleteMessagesCommandHandler deleteMessagesCommandHandler() { return deleteMessagesCommandHandler; }
     PrivateRoomSettingsCommandHandler privateRoomSettingsCommandHandler() { return privateRoomSettingsCommandHandler; }
     AntiDuplicateCommandHandler antiDuplicateCommandHandler() { return antiDuplicateCommandHandler; }
-    SettingsLanguageMenuHandler languageMenuHandler() { return languageMenuHandler; }
-    SettingsNumberChainMenuHandler numberChainMenuHandler() { return numberChainMenuHandler; }
-    SettingsWordChainMenuHandler wordChainMenuHandler() { return wordChainMenuHandler; }
     WarningCommandHandler warningCommandHandler() { return warningCommandHandler; }
     HoneypotCommandHandler honeypotCommandHandler() { return honeypotCommandHandler; }
     InfoCommandHandler infoCommandHandler() { return infoCommandHandler; }
