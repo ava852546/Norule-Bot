@@ -34,6 +34,93 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class GuildLevelingWebServiceTest {
     @Test
+    void voiceSettingsUseSharedBoundsAndRejectInvalidOrStaleUpdatesAtomically(@TempDir Path temp) throws Exception {
+        var owner = createOwner(temp);
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var repository = new LevelingSqliteRepository(database);
+        try (var leveling = new LevelingService(repository, Clock.systemUTC())) {
+            owner.setLevelingService(leveling);
+            var route = new GuildSettingsWebService(owner);
+            var initial = request(route, "GET", "/settings", null, 200);
+            assertEquals(2, initial.getObject("voice").getInt("minimumHumans"));
+            var limits = initial.getObject("voiceLimits").getObject("voice.minimumHumans");
+            assertEquals(1, limits.getInt("min"));
+            assertEquals(99, limits.getInt("max"));
+
+            for (int invalid : List.of(0, 100)) {
+                var result = request(route, "PATCH", "/settings", DataObject.empty().put("revision", 0)
+                        .put("voice", DataObject.empty().put("minimumHumans", invalid).put("xpPerMinute", 60)), 400);
+                assertVoiceError(result, "voice.minimumHumans", "OUT_OF_RANGE", 1, 99);
+                assertEquals(0, repository.settings(1).revision());
+                assertEquals(5, repository.settings(1).settings().voice().xpPerMinute());
+            }
+            var voice = DataObject.empty().put("xpPerMinute", 60).put("minimumHumans", 1).put("dailyCap", 100_000);
+            var saved = request(route, "PATCH", "/settings", DataObject.empty().put("revision", 0).put("voice", voice), 200);
+            assertEquals(1, saved.getLong("revision"));
+            assertEquals(1, new LevelingSqliteRepository(database).settings(1).settings().voice().minimumHumans());
+            assertEquals(100_000, leveling.settings(1).settings().voice().dailyCap());
+
+            var current = leveling.settings(1);
+            leveling.saveSettings(1, 99, current.revision(), current.settings().withEnabled(true));
+            assertTrue(request(route, "GET", "/settings", null, 200).getBoolean("enabled"));
+            var stale = request(route, "PATCH", "/settings", DataObject.empty().put("revision", 1)
+                    .put("voice", DataObject.empty().put("minimumHumans", 2)), 409);
+            assertEquals("LEVELING_SETTINGS_CHANGED", stale.getString("errorCode"));
+            assertEquals(1, repository.settings(1).settings().voice().minimumHumans());
+            for (int allowed : List.of(2, 99)) {
+                var next = request(route, "PATCH", "/settings", DataObject.empty().put("revision", leveling.settings(1).revision())
+                        .put("voice", DataObject.empty().put("minimumHumans", allowed)), 200);
+                assertEquals(allowed, next.getObject("voice").getInt("minimumHumans"));
+            }
+        } finally {
+            owner.shutdown();
+        }
+    }
+
+    @Test
+    void voiceApiIdentifiesMalformedNumbersAndKeepsManagerPermission(@TempDir Path temp) throws Exception {
+        var owner = createOwner(temp);
+        var database = new SqliteDatabase(temp.resolve("levelling.db"));
+        try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {
+            owner.setLevelingService(leveling);
+            var route = new GuildSettingsWebService(owner);
+            for (String value : List.of("1.5", "null", "\"\"", "4294967297")) {
+                var result = request(route, "PATCH", "/settings", DataObject.fromJson(
+                        "{\"revision\":0,\"voice\":{\"minimumHumans\":" + value + "}}"), 400);
+                assertVoiceError(result, "voice.minimumHumans", "INVALID_INTEGER", 1, 99);
+            }
+            var invalid = request(route, "PATCH", "/settings", DataObject.fromJson("""
+                    {"revision":0,"options":{"voiceSettlementSeconds":121}}
+                    """), 400);
+            assertVoiceError(invalid, "options.voiceSettlementSeconds", "OUT_OF_RANGE", 15, 120);
+            assertEquals(0, leveling.settings(1).revision());
+
+            var unprivileged = createOwner(temp, false);
+            try {
+                unprivileged.setLevelingService(leveling);
+                var denied = exchange("PATCH", "/settings", DataObject.fromJson("""
+                        {"revision":0,"voice":{"minimumHumans":1}}
+                        """));
+                new GuildSettingsWebService(unprivileged).handleApiGuildRoute(denied);
+                assertEquals(403, denied.responseCode());
+                assertEquals(0, leveling.settings(1).revision());
+            } finally {
+                unprivileged.shutdown();
+            }
+        } finally {
+            owner.shutdown();
+        }
+    }
+
+    private static void assertVoiceError(DataObject result, String field, String reason, int min, int max) {
+        assertEquals("INVALID_LEVELING_INPUT", result.getString("errorCode"));
+        assertEquals(field, result.getString("field"));
+        assertEquals(reason, result.getString("reason"));
+        assertEquals(min, result.getInt("min"));
+        assertEquals(max, result.getInt("max"));
+    }
+
+    @Test
     void dashboardCanRestoreAndPreviewTheSharedDefaultsAndCannotSelectDirectMessages(@TempDir Path temp) throws Exception {
         var owner = createOwner(temp);
         var database = new SqliteDatabase(temp.resolve("leveling.db"));
@@ -168,6 +255,10 @@ class GuildLevelingWebServiceTest {
     }
 
     private static WebControlServer createOwner(Path temp) throws Exception {
+        return createOwner(temp, true);
+    }
+
+    private static WebControlServer createOwner(Path temp, boolean manager) throws Exception {
         var user = proxy(User.class, (self, method, args) -> switch (method.getName()) {
             case "isBot" -> false;
             case "getName" -> "alex";
@@ -185,7 +276,7 @@ class GuildLevelingWebServiceTest {
                 case "getEffectiveAvatarUrl" -> "https://example.com/avatar.png";
                 case "getGuild" -> self;
                 case "getUser" -> user;
-                case "hasPermission" -> ((Permission[]) parameters[0])[0] == Permission.MANAGE_SERVER;
+                case "hasPermission" -> manager && ((Permission[]) parameters[0])[0] == Permission.MANAGE_SERVER;
                 default -> throw new AssertionError(call);
             });
             default -> throw new AssertionError(method);

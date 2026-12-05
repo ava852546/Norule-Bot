@@ -88,7 +88,12 @@ public interface LevelRepository {
 
     SettingsVersion settings(long guildId);
 
-    SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings settings, Instant now);
+    default SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings settings, Instant now) {
+        return saveSettings(guildId, actorId, revision, settings, now, List.of());
+    }
+
+    SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings settings, Instant now,
+                                 List<VoiceCheckpoint> finalVoiceCheckpoints);
 
     FormulaImpact previewFormula(long guildId, LevelFormula formula);
 

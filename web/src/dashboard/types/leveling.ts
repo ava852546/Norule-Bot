@@ -1,3 +1,6 @@
+export type VoiceXpField = 'voice.xpPerMinute' | 'voice.minimumHumans' | 'voice.dailyCap' | 'options.voiceSettlementSeconds'
+export interface VoiceXpRange { min: number; max: number }
+
 export interface LevelingSettings {
   revision: number
   enabled: boolean
@@ -5,6 +8,7 @@ export interface LevelingSettings {
   formula: { quadratic: number; linear: number; base: number; maximumLevel: number }
   text: { minimumXp: number; maximumXp: number; cooldownSeconds: number; minimumLength: number; dailyCap: number; duplicateSeconds: number; allowNonAlphanumeric: boolean }
   voice: { xpPerMinute: number; minimumHumans: number; dailyCap: number; allowSelfMute: boolean; allowSelfDeafen: boolean; allowServerDeafen: boolean; allowStage: boolean; allowPrivateRooms: boolean }
+  voiceLimits: Record<VoiceXpField, VoiceXpRange>
   excludedChannels: string[]
   excludedRoles: string[]
   rewardMode: 'STACK' | 'REPLACE'

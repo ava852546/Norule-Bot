@@ -34,6 +34,10 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
         return new LevelSettings(value, zone, formula, text, voice, excludedChannels, excludedRoles, rewardMode, notification, options);
     }
 
+    public boolean preservesVoiceProgress(LevelSettings next) {
+        return enabled && next.enabled && zone.equals(next.zone);
+    }
+
     public boolean excludes(long channel, long parent, Set<Long> memberRoles) {
         return excludedChannels.contains(channel) || excludedChannels.contains(parent)
                 || memberRoles.stream().anyMatch(excludedRoles::contains);
@@ -54,10 +58,45 @@ public record LevelSettings(boolean enabled, ZoneId zone, LevelFormula formula, 
                         boolean allowSelfDeafen, boolean allowServerDeafen, boolean allowStage,
                         boolean allowPrivateRooms) {
         public Voice {
-            if (xpPerMinute < 1 || xpPerMinute > 10_000 || minimumHumans < 2 || minimumHumans > 99
-                    || dailyCap < 1 || dailyCap > 1_000_000) {
-                throw new IllegalArgumentException("Invalid voice XP settings");
+            VoiceNumber.XP_PER_MINUTE.validate(xpPerMinute);
+            VoiceNumber.MINIMUM_HUMANS.validate(minimumHumans);
+            VoiceNumber.DAILY_CAP.validate(dailyCap);
+        }
+    }
+
+    public enum VoiceNumber {
+        XP_PER_MINUTE(1, 10_000), MINIMUM_HUMANS(1, 99), DAILY_CAP(1, 1_000_000), SETTLEMENT_SECONDS(15, 120);
+
+        private final int min;
+        private final int max;
+
+        VoiceNumber(int min, int max) {
+            this.min = min;
+            this.max = max;
+        }
+
+        public int min() { return min; }
+        public int max() { return max; }
+
+        public int validate(int value) {
+            if (value < min || value > max) throw new Invalid(this, false);
+            return value;
+        }
+
+        public Invalid invalidInteger() { return new Invalid(this, true); }
+
+        public static final class Invalid extends IllegalArgumentException {
+            private final VoiceNumber field;
+            private final boolean invalidInteger;
+
+            private Invalid(VoiceNumber field, boolean invalidInteger) {
+                super("Invalid voice XP setting: " + field);
+                this.field = field;
+                this.invalidInteger = invalidInteger;
             }
+
+            public VoiceNumber field() { return field; }
+            public boolean invalidInteger() { return invalidInteger; }
         }
     }
 

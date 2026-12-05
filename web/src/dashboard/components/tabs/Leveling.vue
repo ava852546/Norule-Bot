@@ -4,6 +4,7 @@ import { DashboardApiError, dashboardApi, dashboardDownload, dashboardRetrySecon
 import { dashboardErrorMessage, isDashboardAbort, useDashboardRefresh } from '../../composables/useDashboardRefresh'
 import { useDashboard } from '../../composables/useDashboard'
 import type { LevelingAudit, LevelingBoard, LevelingMember, LevelingReward, LevelingSettings, LevelingSummary, LevelNoticePreview, LevelNoticeStatus, LevelNotificationSettings } from '../../types/leveling'
+import type { VoiceXpField, VoiceXpRange } from '../../types/leveling'
 import LevelNotificationPreview from './LevelNotificationPreview.vue'
 
 const dashboard = useDashboard()
@@ -77,6 +78,13 @@ const viewLabels = computed(() => ({
   appearance: label('appearance', '等級卡片'), multipliers: label('multipliers', 'XP 加成'),
 }))
 
+const voiceFieldLabels = computed<Record<VoiceXpField, string>>(() => ({
+  'voice.xpPerMinute': label('voice_rate', '每分鐘 XP'),
+  'voice.minimumHumans': label('voice_humans', '最少有效真人數'),
+  'voice.dailyCap': label('daily_cap', '每日 XP 上限'),
+  'options.voiceSettlementSeconds': label('settlement', '語音結算間隔（秒）'),
+}))
+
 const multiplierScopes = computed(() => ({
   SERVER: label('boost_server', '全伺服器'), ROLE: label('boost_role', '身分組'),
   CHANNEL: label('boost_channel', '文字頻道'), VOICE_CHANNEL: label('boost_voice', '語音頻道'),
@@ -105,13 +113,37 @@ function payload(method: string, data: object): RequestInit {
 
 function format(value: number) { return number.value.format(value) }
 
+function voiceError(field: VoiceXpField, range: VoiceXpRange, invalidInteger: boolean) {
+  const values = { field: voiceFieldLabels.value[field], ...range }
+  return invalidInteger
+    ? t('leveling_voice_invalid_integer', '「{field}」請輸入 {min} 至 {max} 的整數。', values)
+    : t('leveling_voice_invalid_range', '「{field}」必須介於 {min} 至 {max}。', values)
+}
+
+function showVoiceInputError(field: VoiceXpField, event: Event) {
+  if (!form.value) return
+  const input = event.target as HTMLInputElement
+  if (input.form?.querySelector('input:invalid, select:invalid, textarea:invalid') !== input) return
+  event.preventDefault()
+  const { badInput, stepMismatch, valueMissing } = input.validity
+  failed.value = true
+  status.value = voiceError(field, form.value.voiceLimits[field], badInput || stepMismatch || valueMissing)
+  input.focus()
+}
+
 function apiError(error: unknown) {
   const code = error instanceof DashboardApiError ? error.code : undefined
   if (code === 'LEVELING_SETTINGS_CHANGED') return label('stale', '設定已更新，請重新載入後再試。')
   if (code === 'LEVELING_CONFIRMATION_REQUIRED') return label('expired', '確認已過期，請重新預覽。')
   if (code === 'LEVELING_MANAGE_ROLES_REQUIRED') return label('role_permission', '這項操作需要管理身分組權限。')
   if (code === 'RATE_LIMITED') return dashboardErrorMessage(error, label('rate_limit', '操作過於頻繁，請稍後再試。'))
-  if (code === 'INVALID_LEVELING_INPUT') return label('invalid_input', '請檢查輸入值。')
+  if (code === 'INVALID_LEVELING_INPUT' && error instanceof DashboardApiError) {
+    const { field, reason, min, max } = error.validation ?? {}
+    if (field && Object.hasOwn(voiceFieldLabels.value, field) && typeof min === 'number' && typeof max === 'number') {
+      return voiceError(field as VoiceXpField, { min, max }, reason === 'INVALID_INTEGER')
+    }
+    return label('invalid_input', '請檢查輸入值。')
+  }
   return label('failed', '操作失敗，請稍後再試。')
 }
 
@@ -332,8 +364,9 @@ function save() {
     }
     const draft = JSON.stringify(settings)
     const input = specificLevelsInput.value
+    const { voiceLimits: _voiceLimits, ...changes } = settings
     const updated = await request<LevelingSettings>('/settings', payload('PATCH', {
-      ...settings, notification: { ...settings.notification, specificLevels: specificLevels.value }, confirmation,
+      ...changes, notification: { ...settings.notification, specificLevels: specificLevels.value }, confirmation,
     }))
     if (draft === JSON.stringify(form.value) && input === specificLevelsInput.value) setForm(updated)
     else if (form.value) {
@@ -521,10 +554,23 @@ function olderAudits() {
         </DashboardSection>
         <DashboardSection :title="label('voice_xp', '語音 XP')">
           <div class="leveling-fields">
-            <label class="nr-field"><span>{{ label('voice_rate', '每分鐘 XP') }}</span><input v-model.number="form.voice.xpPerMinute" type="number" min="1" max="10000" required></label>
-            <label class="nr-field"><span>{{ label('voice_humans', '最少有效真人數') }}</span><input v-model.number="form.voice.minimumHumans" type="number" min="2" max="99" required></label>
-            <label class="nr-field"><span>{{ label('daily_cap', '每日 XP 上限') }}</span><input v-model.number="form.voice.dailyCap" type="number" min="1" max="1000000" required></label>
-            <label class="nr-field"><span>{{ label('settlement', '語音結算間隔（秒）') }}</span><input v-model.number="form.options.voiceSettlementSeconds" type="number" min="15" max="120" required></label>
+            <label class="nr-field"><span>{{ voiceFieldLabels['voice.xpPerMinute'] }}</span>
+              <input v-model.number="form.voice.xpPerMinute" v-bind="form.voiceLimits['voice.xpPerMinute']" type="number" required
+                @invalid="showVoiceInputError('voice.xpPerMinute', $event)">
+            </label>
+            <label class="nr-field"><span>{{ voiceFieldLabels['voice.minimumHumans'] }}</span>
+              <input v-model.number="form.voice.minimumHumans" v-bind="form.voiceLimits['voice.minimumHumans']" type="number" required
+                aria-describedby="leveling-voice-solo" @invalid="showVoiceInputError('voice.minimumHumans', $event)">
+              <small id="leveling-voice-solo">{{ label('voice_solo', '設為 1 時，符合資格的成員可單獨累積語音 XP。') }}</small>
+            </label>
+            <label class="nr-field"><span>{{ voiceFieldLabels['voice.dailyCap'] }}</span>
+              <input v-model.number="form.voice.dailyCap" v-bind="form.voiceLimits['voice.dailyCap']" type="number" required
+                @invalid="showVoiceInputError('voice.dailyCap', $event)">
+            </label>
+            <label class="nr-field"><span>{{ voiceFieldLabels['options.voiceSettlementSeconds'] }}</span>
+              <input v-model.number="form.options.voiceSettlementSeconds" v-bind="form.voiceLimits['options.voiceSettlementSeconds']" type="number" required
+                @invalid="showVoiceInputError('options.voiceSettlementSeconds', $event)">
+            </label>
           </div>
           <DashboardToggle v-model="form.voice.allowSelfMute" :label="label('self_mute', '計入自行靜音的成員')" :disabled="busy" />
           <DashboardToggle v-model="form.voice.allowSelfDeafen" :label="label('self_deafen', '計入自行拒聽的成員')" :disabled="busy" />

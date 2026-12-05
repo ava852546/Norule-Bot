@@ -6,6 +6,7 @@ import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.leveling.LevelSettings.VoiceNumber;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.sun.net.httpserver.HttpExchange;
@@ -20,6 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.Instant;
@@ -63,6 +65,10 @@ final class GuildLevelingWebService {
             error(exchange, 409, CONFIRMATION_REQUIRED);
         } catch (ConcurrentModificationException stale) {
             error(exchange, 409, "LEVELING_SETTINGS_CHANGED");
+        } catch (VoiceNumber.Invalid invalid) {
+            VoiceNumber field = invalid.field();
+            owner.sendJson(exchange, 400, voiceLimits(field).put("errorCode", "INVALID_LEVELING_INPUT")
+                    .put("field", voicePath(field)).put("reason", invalid.invalidInteger() ? "INVALID_INTEGER" : "OUT_OF_RANGE"));
         } catch (ParsingException | IllegalArgumentException | DateTimeException invalid) {
             error(exchange, 400, "INVALID_LEVELING_INPUT");
         } catch (IllegalStateException unavailable) {
@@ -84,9 +90,7 @@ final class GuildLevelingWebService {
         switch (section) {
             case "settings" -> {
                 if ("GET".equals(method) && detail.isEmpty()) {
-                    json(exchange, owner.dashboardReads().read(
-                            new DashboardReadCache.Key<>(guildId, "leveling-settings", ""), 15,
-                            () -> settingsJson(service.settings(guildId))));
+                    json(exchange, settingsJson(service.settings(guildId)));
                 } else if ("POST".equals(method) && "preview".equals(detail)) {
                     previewFormula(exchange, guildId, actor.getIdLong(), service);
                 } else if ("PATCH".equals(method) && detail.isEmpty()) {
@@ -266,8 +270,9 @@ final class GuildLevelingWebService {
                 tx.getBoolean("allowNonAlphanumeric", text.allowNonAlphanumeric()));
         var voice = current.voice();
         DataObject v = object(body, "voice");
-        var proposedVoice = new LevelSettings.Voice(v.getInt("xpPerMinute", voice.xpPerMinute()), v.getInt("minimumHumans", voice.minimumHumans()),
-                v.getInt("dailyCap", voice.dailyCap()), v.getBoolean("allowSelfMute", voice.allowSelfMute()),
+        var proposedVoice = new LevelSettings.Voice(voiceInteger(v, VoiceNumber.XP_PER_MINUTE, voice.xpPerMinute()),
+                voiceInteger(v, VoiceNumber.MINIMUM_HUMANS, voice.minimumHumans()),
+                voiceInteger(v, VoiceNumber.DAILY_CAP, voice.dailyCap()), v.getBoolean("allowSelfMute", voice.allowSelfMute()),
                 v.getBoolean("allowSelfDeafen", voice.allowSelfDeafen()), v.getBoolean("allowServerDeafen", voice.allowServerDeafen()),
                 v.getBoolean("allowStage", voice.allowStage()), v.getBoolean("allowPrivateRooms", voice.allowPrivateRooms()));
         LevelSettings.Notification notice = notice(object(body, "notification"), current.notification(), false);
@@ -413,6 +418,8 @@ final class GuildLevelingWebService {
         var f = value.formula();
         var t = value.text();
         var v = value.voice();
+        DataObject limits = DataObject.empty();
+        for (VoiceNumber field : VoiceNumber.values()) limits.put(voicePath(field), voiceLimits(field));
         return DataObject.empty().put("enabled", value.enabled()).put("revision", version.revision()).put("zone", value.zone().getId())
                 .put("formula", DataObject.empty().put("quadratic", f.quadratic()).put("linear", f.linear()).put("base", f.base()).put("maximumLevel", f.maximumLevel()))
                 .put("text", DataObject.empty().put("minimumXp", t.minimumXp()).put("maximumXp", t.maximumXp())
@@ -421,7 +428,8 @@ final class GuildLevelingWebService {
                 .put("voice", DataObject.empty().put("xpPerMinute", v.xpPerMinute()).put("minimumHumans", v.minimumHumans())
                         .put("dailyCap", v.dailyCap()).put("allowSelfMute", v.allowSelfMute()).put("allowSelfDeafen", v.allowSelfDeafen())
                         .put("allowServerDeafen", v.allowServerDeafen()).put("allowStage", v.allowStage()).put("allowPrivateRooms", v.allowPrivateRooms()))
-                .put("excludedChannels", idList(value.excludedChannels())).put("excludedRoles", idList(value.excludedRoles()))
+                .put("voiceLimits", limits).put("excludedChannels", idList(value.excludedChannels()))
+                .put("excludedRoles", idList(value.excludedRoles()))
                 .put("rewardMode", value.rewardMode().name()).put("options", optionsJson(value.options()))
                 .put("notification", notificationJson(value.notification()));
     }
@@ -456,9 +464,33 @@ final class GuildLevelingWebService {
                         start.isEmpty() ? null : Instant.parse(start), end.isEmpty() ? null : Instant.parse(end)));
             }
         }
-        return new LevelOptions(data.getInt("voiceSettlementSeconds", current.voiceSettlementSeconds()),
+        return new LevelOptions(voiceInteger(data, VoiceNumber.SETTLEMENT_SECONDS, current.voiceSettlementSeconds()),
                 ids(data, "leaderboardExcludedMembers", current.leaderboardExcludedMembers()),
                 data.getDouble("multiplierCap", current.multiplierCap()), multipliers, proposedStyle);
+    }
+
+    private static String voicePath(VoiceNumber field) {
+        return switch (field) {
+            case XP_PER_MINUTE -> "voice.xpPerMinute";
+            case MINIMUM_HUMANS -> "voice.minimumHumans";
+            case DAILY_CAP -> "voice.dailyCap";
+            case SETTLEMENT_SECONDS -> "options.voiceSettlementSeconds";
+        };
+    }
+
+    private static DataObject voiceLimits(VoiceNumber field) {
+        return DataObject.empty().put("min", field.min()).put("max", field.max());
+    }
+
+    private static int voiceInteger(DataObject data, VoiceNumber field, int current) {
+        String key = voicePath(field).split("\\.")[1];
+        if (!data.hasKey(key)) return current;
+        if (data.isNull(key) || !(data.get(key) instanceof Number number)) throw field.invalidInteger();
+        try {
+            return field.validate(new BigDecimal(number.toString()).intValueExact());
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            throw field.invalidInteger();
+        }
     }
 
     private static DataObject optionsJson(LevelOptions options) {

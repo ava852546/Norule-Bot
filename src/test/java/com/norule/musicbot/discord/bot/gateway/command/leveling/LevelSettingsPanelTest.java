@@ -125,6 +125,46 @@ class LevelSettingsPanelTest {
     }
 
     @Test
+    void voiceModalReportsInvalidFieldsAndLetsTheManagerRetry(@TempDir Path temp) {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var i18n = I18nService.load(temp.resolve("lang"), "en");
+        var panel = new LevelSettingsPanel(() -> i18n, Runnable::run);
+        var discord = new Discord();
+        var manager = member(41, 51, true);
+        try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {
+            panel.open(leveling, manager, discord.hook, "zh-TW");
+            assertTrue(panel.select(leveling, discord.select(manager, discord.selectId(), "VOICE_XP"), "zh-TW"));
+            String edit = discord.firstFormButtonId();
+            assertTrue(panel.button(leveling, discord.button(manager, edit), "zh-TW"));
+            assertTrue(panel.modal(leveling, discord.submitVoice(manager, "0", "60", "100000", "60"), "zh-TW"));
+            assertTrue(discord.feedback.contains("最低有效真人數」必須介於 1 至 99"));
+            assertTrue(discord.feedback.contains("再次點選"));
+            assertEquals(0, leveling.settings(41).revision());
+            assertEquals(edit, discord.firstFormButtonId());
+
+            assertTrue(panel.button(leveling, discord.button(manager, edit), "zh-CN"));
+            assertTrue(panel.modal(leveling, discord.submitVoice(manager, "1", "60.5", "100000", "60"), "zh-CN"));
+            assertTrue(discord.feedback.contains("每分钟语音 XP」请输入 1 至 10000 的整数"));
+            assertEquals(0, leveling.settings(41).revision());
+
+            assertTrue(panel.button(leveling, discord.button(manager, edit), "en"));
+            assertTrue(panel.modal(leveling, discord.submitVoice(manager, "1", "60", "100000", "121"), "en"));
+            assertTrue(discord.feedback.contains("must be between 15 and 120 seconds"));
+            assertEquals(0, leveling.settings(41).revision());
+
+            assertTrue(panel.button(leveling, discord.button(manager, edit), "en"));
+            assertTrue(panel.modal(leveling, discord.submitVoice(manager, "1", "60", "100000", "60"), "en"));
+            var saved = new LevelingSqliteRepository(database).settings(41);
+            assertEquals(1, saved.revision());
+            assertEquals(1, saved.settings().voice().minimumHumans());
+            assertEquals(60, saved.settings().voice().xpPerMinute());
+            assertEquals(100_000, saved.settings().voice().dailyCap());
+        } finally {
+            panel.close();
+        }
+    }
+
+    @Test
     void restoringDefaultsPersistsTheNotificationValuesUsedByTheDiscordModal(@TempDir Path temp) {
         var database = new SqliteDatabase(temp.resolve("leveling.db"));
         var i18n = I18nService.load(temp.resolve("lang"), "en");
@@ -251,7 +291,11 @@ class LevelSettingsPanelTest {
         }
 
         StringSelectInteractionEvent select(Member actor, String id) {
-            return new StringSelectInteractionEvent(jda, 1, interaction(StringSelectInteraction.class, actor, id, List.of("TEXT_XP")));
+            return select(actor, id, "TEXT_XP");
+        }
+
+        StringSelectInteractionEvent select(Member actor, String id, String page) {
+            return new StringSelectInteractionEvent(jda, 1, interaction(StringSelectInteraction.class, actor, id, List.of(page)));
         }
 
         ButtonInteractionEvent button(Member actor, String id) {
@@ -262,6 +306,11 @@ class LevelSettingsPanelTest {
             return new ModalInteractionEvent(jda, 3, interaction(ModalInteraction.class, actor, id, List.of(
                     input("minimum_xp", "31"), input("maximum_xp", "42"), input("cooldown", "30"),
                     input("minimum_length", "4"), input("text_cap", "800"))));
+        }
+
+        ModalInteractionEvent submitVoice(Member actor, String humans, String rate, String cap, String settlement) {
+            return new ModalInteractionEvent(jda, 3, interaction(ModalInteraction.class, actor, modal.getId(), List.of(
+                    input("minimum_humans", humans), input("voice_rate", rate), input("voice_cap", cap), input("settlement", settlement))));
         }
 
         private static ModalMapping input(String key, String value) {

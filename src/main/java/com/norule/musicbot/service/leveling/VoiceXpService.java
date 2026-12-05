@@ -9,11 +9,15 @@ import com.norule.musicbot.domain.leveling.LevelRepository.VoiceCheckpoint;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 public final class VoiceXpService {
     static final long REMAINDER_TTL_SECONDS = 300;
@@ -47,13 +51,38 @@ public final class VoiceXpService {
             return;
         }
         if (previous != null && previous.revision() == settings.revision()) {
-            settle(channel, settings, previous, at);
+            settle(channel, settings, previous, at, remainders, leveling::voice);
         }
         if (eligible.isEmpty()) {
             observations.remove(channel);
         } else {
             observations.put(channel, new Observation(at, settings.revision(), Map.copyOf(eligible)));
         }
+    }
+
+    synchronized SettingsVersion changeSettings(long guildId, SettingsVersion previous, Instant at,
+                                                Function<List<VoiceCheckpoint>, SettingsVersion> save) {
+        var pending = new LinkedHashMap<Participant, Remainder>();
+        var checkpoints = new ArrayList<VoiceCheckpoint>();
+        observations.forEach((channel, observation) -> {
+            if (channel.guildId() == guildId && observation.revision() == previous.revision()) {
+                settle(channel, previous, observation, at, pending, checkpoints::add);
+            }
+        });
+        // Leave the observation and its progress intact if the settings transaction fails.
+        SettingsVersion saved = save.apply(checkpoints);
+        if (saved.revision() == previous.revision()) return saved;
+
+        discontinue(guildId);
+        if (previous.settings().preservesVoiceProgress(saved.settings())) {
+            pending.forEach(this::remember);
+            remainders.replaceAll((member, remainder) -> member.guildId() == guildId && remainder.revision() == previous.revision()
+                    ? new Remainder(remainder.day(), saved.revision(), remainder.lastSeenMs(), remainder.milliseconds(), remainder.weightedXp())
+                    : remainder);
+        } else {
+            remainders.keySet().removeIf(member -> member.guildId() == guildId);
+        }
+        return saved;
     }
 
     public synchronized void prune(Instant now, Set<Long> activeGuilds) {
@@ -70,7 +99,8 @@ public final class VoiceXpService {
         }
     }
 
-    private void settle(Channel channel, SettingsVersion settings, Observation previous, Instant at) {
+    private void settle(Channel channel, SettingsVersion settings, Observation previous, Instant at,
+                        Map<Participant, Remainder> progress, Consumer<VoiceCheckpoint> checkpoint) {
         long start = previous.at().toEpochMilli();
         long end = at.toEpochMilli();
         if (end <= start || end - start > Math.max(MAX_OBSERVED_GAP_MS, settings.settings().options().voiceSettlementSeconds() * 2_000L)) {
@@ -82,15 +112,17 @@ public final class VoiceXpService {
             long boundary = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
             long until = Math.min(end, boundary);
             for (var member : previous.eligible().entrySet()) {
-                credit(channel, member.getKey(), member.getValue(), settings, day, start, until);
+                credit(channel, member.getKey(), member.getValue(), settings, day, start, until, progress, checkpoint);
             }
             start = until;
         }
     }
 
-    private void credit(Channel channel, long userId, Set<Long> roles, SettingsVersion settings, LocalDate day, long start, long end) {
+    private void credit(Channel channel, long userId, Set<Long> roles, SettingsVersion settings, LocalDate day, long start, long end,
+                        Map<Participant, Remainder> progress, Consumer<VoiceCheckpoint> checkpoint) {
         Participant member = new Participant(channel.guildId, userId);
-        Remainder prior = remainders.get(member);
+        Remainder prior = progress.get(member);
+        if (prior == null && progress != remainders) prior = remainders.get(member);
         long milliseconds = 0;
         long weightedXp = 0;
         if (prior != null && prior.day().equals(day) && prior.revision() == settings.revision()
@@ -120,15 +152,19 @@ public final class VoiceXpService {
         }
         milliseconds += elapsed;
         weightedXp += elapsed * rate;
-        remainders.put(member, new Remainder(day, settings.revision(), end, milliseconds, weightedXp));
-        if (remainders.size() > MAX_REMAINDERS) {
-            remainders.pollFirstEntry();
-        }
+        Remainder remainder = new Remainder(day, settings.revision(), end, milliseconds, weightedXp);
+        if (progress == remainders) remember(member, remainder);
+        else progress.put(member, remainder);
         Instant observedAt = Instant.ofEpochMilli(end);
         Award award = xp == 0 ? null : new Award(channel.guildId, userId, channel.channelId, LevelRepository.Source.VOICE,
                 "voice:" + generation + ":" + ++sequence, observedAt, day, xp, rules.dailyCap(), 0, 0, null, settings.revision());
-        leveling.voice(new VoiceCheckpoint(new VoiceProgress(channel.guildId, userId, day, settings.revision(), observedAt,
+        checkpoint.accept(new VoiceCheckpoint(new VoiceProgress(channel.guildId, userId, day, settings.revision(), observedAt,
                 milliseconds, weightedXp), award));
+    }
+
+    private void remember(Participant member, Remainder remainder) {
+        remainders.put(member, remainder);
+        if (remainders.size() > MAX_REMAINDERS) remainders.pollFirstEntry();
     }
 
     private record Channel(long guildId, long channelId) {}

@@ -59,6 +59,16 @@ class LevelSettingsViewTest {
             var voice = view.render("token", LevelSettingsView.Page.VOICE_XP, 0, version, rewards, notices, "", "", null);
             assertTrue(voice.embed().getFields().stream().anyMatch(field ->
                     t.apply("settlement").equals(field.getName()) && "42".equals(field.getValue())));
+            for (var field : LevelSettingsForm.VOICE.fields(settings)) {
+                var range = field.voiceNumber();
+                String hint = field.component(t).getDescription();
+                assertTrue(hint.contains(Integer.toString(range.min())), lang);
+                assertTrue(hint.contains(Integer.toString(range.max())), lang);
+                assertFalse(hint.contains("{"), lang);
+                if (range == LevelSettings.VoiceNumber.MINIMUM_HUMANS) {
+                    assertTrue(hint.contains("XP"), lang);
+                }
+            }
         }
     }
 }

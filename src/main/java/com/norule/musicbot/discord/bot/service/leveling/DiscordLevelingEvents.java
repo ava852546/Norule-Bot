@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.service.leveling;
 
 import com.norule.musicbot.discord.bot.service.privateroom.PrivateRoomService;
+import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -42,11 +44,12 @@ public final class DiscordLevelingEvents implements AutoCloseable {
     public DiscordLevelingEvents(LevelingService leveling, Clock clock, Supplier<I18nService> i18n,
                                  LongFunction<String> language) {
         this.leveling = leveling;
-        this.voice = new VoiceXpService(leveling);
+        this.voice = leveling.voiceTracker();
         this.clock = clock;
         scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("leveling-voice")::unstarted);
         scheduler.scheduleWithFixedDelay(this::tick, 5, 5, TimeUnit.SECONDS);
         delivery = new DiscordLevelingDelivery(leveling, clock, () -> connected, i18n, language);
+        leveling.onVoiceSettingsChanged(this::prepareSettingsRefresh);
     }
 
     public void message(MessageReceivedEvent event) {
@@ -76,37 +79,42 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         voiceStateChanged(member);
     }
 
-    public synchronized void ready(JDA jda) {
-        connected = jda;
-        if (!scheduler.isShutdown()) scheduler.execute(this::tick);
-    }
-
-    public synchronized void unavailable(Long guildId) {
-        if (guildId == null) {
-            connected = null;
-            nextSettlement.clear();
-        } else {
-            nextSettlement.remove(guildId);
-        }
-        voice.discontinue(guildId);
-    }
-
-    public synchronized void observeGuild(Guild guild) {
-        if (connected == guild.getJDA() && leveling.active(guild.getIdLong()) != null) {
-            observeGuild(guild, clock.instant());
+    public void ready(JDA jda) {
+        synchronized (leveling) {
+            if (scheduler.isShutdown()) return;
+            connected = jda;
+            scheduler.execute(this::tick);
         }
     }
 
-    public synchronized void voiceChanged(Guild guild, AudioChannel left, AudioChannel joined) {
-        if (connected != guild.getJDA() || leveling.active(guild.getIdLong()) == null) {
-            return;
+    public void unavailable(Long guildId) {
+        synchronized (leveling) {
+            if (guildId == null) {
+                connected = null;
+                nextSettlement.clear();
+            } else {
+                nextSettlement.remove(guildId);
+            }
+            voice.discontinue(guildId);
         }
-        Instant now = clock.instant();
-        if (left != null) {
-            observe(guild, left, now);
+    }
+
+    public void observeGuild(Guild guild) {
+        synchronized (leveling) {
+            var settings = leveling.active(guild.getIdLong());
+            if (connected == guild.getJDA() && settings != null) {
+                observeGuild(guild, settings, clock.instant());
+            }
         }
-        if (joined != null && joined != left) {
-            observe(guild, joined, now);
+    }
+
+    public void voiceChanged(Guild guild, AudioChannel left, AudioChannel joined) {
+        synchronized (leveling) {
+            var settings = leveling.active(guild.getIdLong());
+            if (connected != guild.getJDA() || settings == null) return;
+            Instant now = clock.instant();
+            if (left != null) observe(guild, left, settings, now);
+            if (joined != null && joined != left) observe(guild, joined, settings, now);
         }
     }
 
@@ -117,8 +125,10 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         }
     }
 
-    public synchronized void channelDeleted(Guild guild, long channelId) {
-        voice.observe(guild.getIdLong(), channelId, leveling.active(guild.getIdLong()), Map.of(), clock.instant());
+    public void channelDeleted(Guild guild, long channelId) {
+        synchronized (leveling) {
+            voice.observe(guild.getIdLong(), channelId, leveling.active(guild.getIdLong()), Map.of(), clock.instant());
+        }
     }
 
     private void tick() {
@@ -134,38 +144,51 @@ public final class DiscordLevelingEvents implements AutoCloseable {
     }
 
     private void refresh(JDA jda) {
-        Set<Long> active = leveling.activeGuilds();
-        synchronized (this) {
+        Set<Long> active;
+        synchronized (leveling) {
             if (connected != jda) return;
+            active = leveling.activeGuilds();
             nextSettlement.keySet().retainAll(active);
             voice.prune(clock.instant(), active);
         }
         for (long guildId : active) {
             Guild guild = jda.getGuildById(guildId);
             if (guild == null) continue;
-            synchronized (this) {
+            synchronized (leveling) {
                 if (connected != jda) return;
                 var settings = leveling.active(guildId);
                 Instant now = clock.instant();
                 if (settings != null && !nextSettlement.getOrDefault(guildId, Instant.MIN).isAfter(now)) {
-                    observeGuild(guild, now);
+                    observeGuild(guild, settings, now);
                     nextSettlement.put(guildId, now.plusSeconds(settings.settings().options().voiceSettlementSeconds()));
                 }
             }
         }
     }
 
-    private void observeGuild(Guild guild, Instant now) {
-        guild.getVoiceChannels().forEach(channel -> observe(guild, channel, now));
-        guild.getStageChannels().forEach(channel -> observe(guild, channel, now));
+    // Settings saves and voice observations share the leveling monitor so intervals cannot cross revisions.
+    private Consumer<Instant> prepareSettingsRefresh(long guildId, LevelSettings proposed) {
+        JDA jda = connected;
+        Guild guild = jda == null ? null : jda.getGuildById(guildId);
+        if (!proposed.enabled() || guild == null) return now -> nextSettlement.remove(guildId);
+
+        Map<Long, Map<Long, Set<Long>>> eligibleByChannel = new HashMap<>();
+        guild.getVoiceChannels().forEach(channel -> eligibleByChannel.put(channel.getIdLong(), eligible(guild, channel, proposed)));
+        guild.getStageChannels().forEach(channel -> eligibleByChannel.put(channel.getIdLong(), eligible(guild, channel, proposed)));
+        return now -> {
+            var saved = leveling.active(guildId);
+            eligibleByChannel.forEach((channelId, members) -> voice.observe(guildId, channelId, saved, members, now));
+            nextSettlement.put(guildId, now.plusSeconds(proposed.options().voiceSettlementSeconds()));
+        };
     }
 
-    private void observe(Guild guild, AudioChannel channel, Instant now) {
-        long guildId = guild.getIdLong();
-        long channelId = channel.getIdLong();
-        var settings = leveling.active(guildId);
-        Map<Long, Set<Long>> eligible = settings == null ? Map.of() : eligible(guild, channel, settings.settings());
-        voice.observe(guildId, channelId, settings, eligible, now);
+    private void observeGuild(Guild guild, SettingsVersion settings, Instant now) {
+        guild.getVoiceChannels().forEach(channel -> observe(guild, channel, settings, now));
+        guild.getStageChannels().forEach(channel -> observe(guild, channel, settings, now));
+    }
+
+    private void observe(Guild guild, AudioChannel channel, SettingsVersion settings, Instant now) {
+        voice.observe(guild.getIdLong(), channel.getIdLong(), settings, eligible(guild, channel, settings.settings()), now);
     }
 
     private static Map<Long, Set<Long>> eligible(Guild guild, AudioChannel channel, LevelSettings settings) {
@@ -194,8 +217,11 @@ public final class DiscordLevelingEvents implements AutoCloseable {
 
     @Override
     public void close() {
-        scheduler.shutdownNow();
-        unavailable(null);
+        synchronized (leveling) {
+            scheduler.shutdownNow();
+            leveling.onVoiceSettingsChanged(null);
+            unavailable(null);
+        }
         delivery.close();
         leveling.close();
     }

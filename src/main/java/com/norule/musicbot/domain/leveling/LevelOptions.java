@@ -14,10 +14,11 @@ public record LevelOptions(int voiceSettlementSeconds, Set<Long> leaderboardExcl
     public static final LevelOptions DEFAULT = new LevelOptions(60, Set.of(), 5.0, List.of(), new RankStyle(0x172629, 0x65daba, ""));
 
     public LevelOptions {
+        LevelSettings.VoiceNumber.SETTLEMENT_SECONDS.validate(voiceSettlementSeconds);
         leaderboardExcludedMembers = Set.copyOf(leaderboardExcludedMembers);
         multipliers = List.copyOf(multipliers);
         Objects.requireNonNull(rankStyle);
-        if (voiceSettlementSeconds < 15 || voiceSettlementSeconds > 120 || leaderboardExcludedMembers.size() > 250
+        if (leaderboardExcludedMembers.size() > 250
                 || leaderboardExcludedMembers.stream().anyMatch(id -> id < 1) || !Double.isFinite(multiplierCap)
                 || multiplierCap < 1 || multiplierCap > 10 || multipliers.size() > 100) {
             throw new IllegalArgumentException("Invalid advanced leveling options");

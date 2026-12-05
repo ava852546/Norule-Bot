@@ -300,14 +300,20 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     @Override
-    public SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings value, Instant now) {
-        return write(connection -> {
+    public SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings value, Instant now,
+                                        List<VoiceCheckpoint> finalVoiceCheckpoints) {
+        var levelUps = new ArrayList<NoticeResult>();
+        SettingsVersion saved = write(connection -> {
+            levelUps.clear();
             SettingsVersion previous = settings(connection, guildId);
             if (previous.revision() != revision) {
                 throw new java.util.ConcurrentModificationException("Level settings changed");
             }
             if (previous.settings().equals(value)) {
                 return previous;
+            }
+            for (VoiceCheckpoint checkpoint : finalVoiceCheckpoints) {
+                checkpointVoice(connection, checkpoint, previous, levelUps);
             }
             LevelFormula formula = value.formula();
             var text = value.text();
@@ -330,6 +336,10 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     voice.xpPerMinute(), voice.minimumHumans(), voice.dailyCap(), voice.allowSelfMute(),
                     voice.allowSelfDeafen(), voice.allowServerDeafen(), voice.allowStage(), voice.allowPrivateRooms(),
                     joinIds(value.excludedChannels()), joinIds(value.excludedRoles()));
+            if (previous.settings().preservesVoiceProgress(value)) {
+                execute(connection, "UPDATE level_voice_sessions SET revision = ? WHERE guild_id = ? AND revision = ?",
+                        revision + 1, guildId, revision);
+            }
             Notification notice = value.notification();
             execute(connection, """
                     INSERT INTO level_delivery_settings (guild_id, reward_mode, destination, channel_id, embed,
@@ -363,6 +373,8 @@ public final class LevelingSqliteRepository implements LevelRepository {
             audit(connection, guildId, actorId, "settings", now, Long.toString(revision + 1));
             return new SettingsVersion(value, revision + 1);
         });
+        levelUps.forEach(LevelingSqliteRepository::logLevelUp);
+        return saved;
     }
 
     @Override
@@ -458,17 +470,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                     current = settings(connection, progress.guildId());
                     guildSettings.put(progress.guildId(), current);
                 }
-                if (!current.settings().enabled() || current.revision() != progress.revision()) continue;
-                int updated = execute(connection, """
-                        INSERT INTO level_voice_sessions VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(guild_id, user_id) DO UPDATE SET day=excluded.day, revision=excluded.revision,
-                            observed_at=excluded.observed_at, millis=excluded.millis, weighted_xp=excluded.weighted_xp
-                        WHERE revision != excluded.revision OR observed_at < excluded.observed_at
-                        """, progress.guildId(), progress.userId(), progress.day().toString(), progress.revision(),
-                        progress.at().toEpochMilli(), progress.millis(), progress.weightedXp());
-                if (updated != 0 && checkpoint.award() != null) {
-                    award(connection, checkpoint.award(), current.settings(), levelUps);
-                }
+                checkpointVoice(connection, checkpoint, current, levelUps);
             }
             execute(connection, """
                     DELETE FROM level_voice_sessions WHERE rowid IN (SELECT rowid FROM level_voice_sessions
@@ -477,6 +479,22 @@ public final class LevelingSqliteRepository implements LevelRepository {
             return null;
         });
         levelUps.forEach(LevelingSqliteRepository::logLevelUp);
+    }
+
+    private static void checkpointVoice(Connection connection, VoiceCheckpoint checkpoint, SettingsVersion settings,
+                                        List<NoticeResult> levelUps) throws SQLException {
+        VoiceProgress progress = checkpoint.progress();
+        if (!settings.settings().enabled() || settings.revision() != progress.revision()) return;
+        int updated = execute(connection, """
+                INSERT INTO level_voice_sessions VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET day=excluded.day, revision=excluded.revision,
+                    observed_at=excluded.observed_at, millis=excluded.millis, weighted_xp=excluded.weighted_xp
+                WHERE revision != excluded.revision OR observed_at < excluded.observed_at
+                """, progress.guildId(), progress.userId(), progress.day().toString(), progress.revision(),
+                progress.at().toEpochMilli(), progress.millis(), progress.weightedXp());
+        if (updated != 0 && checkpoint.award() != null) {
+            award(connection, checkpoint.award(), settings.settings(), levelUps);
+        }
     }
 
     private static boolean award(Connection connection, Award award, LevelSettings rules, List<NoticeResult> levelUps)

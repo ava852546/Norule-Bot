@@ -8,6 +8,10 @@ interface ApiErrorPayload {
   rateLimitScope?: string
   id?: string
   csrfToken?: string
+  field?: string
+  reason?: string
+  min?: number
+  max?: number
 }
 
 export interface DashboardRequestOptions extends RequestInit {
@@ -15,7 +19,8 @@ export interface DashboardRequestOptions extends RequestInit {
 }
 
 export class DashboardApiError extends Error {
-  constructor(message: string, readonly code?: string, readonly status?: number, readonly retryAfterSeconds?: number) {
+  constructor(message: string, readonly code?: string, readonly status?: number, readonly retryAfterSeconds?: number,
+    readonly validation?: Pick<ApiErrorPayload, 'field' | 'reason' | 'min' | 'max'>) {
     super(message)
   }
 }
@@ -202,8 +207,9 @@ async function request<T>(url: string, options: RequestInit, asFile: boolean, ve
     if (response.status === 401 || payload?.errorCode === 'INVALID_CSRF_TOKEN') clearSession(true)
     const seconds = response.status === 429 ? retryAfter(response.headers.get('Retry-After'), payload?.retryAfterSeconds) : undefined
     if (seconds !== undefined) rememberCooldown(url, method, payload?.rateLimitScope, seconds)
+    const validation = payload?.field ? { field: payload.field, reason: payload.reason, min: payload.min, max: payload.max } : undefined
     throw new DashboardApiError(payload?.error || payload?.message || `${response.status} ${response.statusText}`.trim(),
-      seconds === undefined ? payload?.errorCode : 'RATE_LIMITED', response.status, seconds)
+      seconds === undefined ? payload?.errorCode : 'RATE_LIMITED', response.status, seconds, validation)
   }
 
   if (path === '/api/me') {

@@ -3,6 +3,7 @@ package com.norule.musicbot.discord.bot.gateway.command.leveling;
 import com.norule.musicbot.domain.leveling.LevelFormula;
 import com.norule.musicbot.domain.leveling.LevelOptions;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.leveling.LevelSettings.VoiceNumber;
 import net.dv8tion.jda.api.components.label.Label;
 import net.dv8tion.jda.api.components.selections.StringSelectMenu;
 import net.dv8tion.jda.api.components.textinput.TextInput;
@@ -37,8 +38,9 @@ enum LevelSettingsForm {
                     number("cooldown", text.cooldownSeconds()), number("minimum_length", text.minimumLength()),
                     number("text_cap", text.dailyCap()));
             case FILTER -> List.of(number("duplicate_window", text.duplicateSeconds()), toggle("symbols", text.allowNonAlphanumeric()));
-            case VOICE -> List.of(number("voice_rate", voice.xpPerMinute()), number("settlement", settings.options().voiceSettlementSeconds()),
-                    number("minimum_humans", voice.minimumHumans()), number("voice_cap", voice.dailyCap()));
+            case VOICE -> List.of(voiceNumber(VoiceNumber.XP_PER_MINUTE, voice.xpPerMinute()),
+                    voiceNumber(VoiceNumber.MINIMUM_HUMANS, voice.minimumHumans()), voiceNumber(VoiceNumber.DAILY_CAP, voice.dailyCap()),
+                    voiceNumber(VoiceNumber.SETTLEMENT_SECONDS, settings.options().voiceSettlementSeconds()));
             case ELIGIBILITY -> List.of(toggle("self_mute", voice.allowSelfMute()), toggle("self_deafen", voice.allowSelfDeafen()),
                     toggle("server_deafen", voice.allowServerDeafen()), toggle("stage", voice.allowStage()),
                     toggle("private_rooms", voice.allowPrivateRooms()));
@@ -95,9 +97,10 @@ enum LevelSettingsForm {
             case FILTER -> text = new LevelSettings.Text(text.minimumXp(), text.maximumXp(), text.cooldownSeconds(),
                     text.minimumLength(), text.dailyCap(), value.integer("duplicate_window"), value.on("symbols"));
             case VOICE -> {
-                voice = new LevelSettings.Voice(value.integer("voice_rate"), value.integer("minimum_humans"), value.integer("voice_cap"),
+                voice = new LevelSettings.Voice(value.voiceInteger(VoiceNumber.XP_PER_MINUTE), value.voiceInteger(VoiceNumber.MINIMUM_HUMANS),
+                        value.voiceInteger(VoiceNumber.DAILY_CAP),
                         voice.allowSelfMute(), voice.allowSelfDeafen(), voice.allowServerDeafen(), voice.allowStage(), voice.allowPrivateRooms());
-                options = new LevelOptions(value.integer("settlement"), options.leaderboardExcludedMembers(),
+                options = new LevelOptions(value.voiceInteger(VoiceNumber.SETTLEMENT_SECONDS), options.leaderboardExcludedMembers(),
                         options.multiplierCap(), options.multipliers(), options.rankStyle());
             }
             case ELIGIBILITY -> voice = new LevelSettings.Voice(voice.xpPerMinute(), voice.minimumHumans(), voice.dailyCap(),
@@ -168,12 +171,29 @@ enum LevelSettingsForm {
         return input(key, current.toString(), 12);
     }
 
+    private static Field voiceNumber(VoiceNumber field, int current) {
+        return new Field(voiceKey(field), Integer.toString(current), 32, true, List.of(), field);
+    }
+
+    static String voiceKey(VoiceNumber field) {
+        return switch (field) {
+            case XP_PER_MINUTE -> "voice_rate";
+            case MINIMUM_HUMANS -> "minimum_humans";
+            case DAILY_CAP -> "voice_cap";
+            case SETTLEMENT_SECONDS -> "settlement";
+        };
+    }
+
+    static String voiceRange(String template, VoiceNumber field) {
+        return template.replace("{min}", Integer.toString(field.min())).replace("{max}", Integer.toString(field.max()));
+    }
+
     private static Field input(String key, String current, int limit) {
-        return new Field(key, current, limit, true, List.of());
+        return new Field(key, current, limit, true, List.of(), null);
     }
 
     private static Field optional(String key, String current, int limit) {
-        return new Field(key, current, limit, false, List.of());
+        return new Field(key, current, limit, false, List.of(), null);
     }
 
     private static Field toggle(String key, boolean current) {
@@ -182,7 +202,7 @@ enum LevelSettingsForm {
 
     private static <E extends Enum<E>> Field choice(String key, E current) {
         return new Field(key, current.name(), 0, true,
-                Arrays.stream(current.getDeclaringClass().getEnumConstants()).map(Enum::name).toList());
+                Arrays.stream(current.getDeclaringClass().getEnumConstants()).map(Enum::name).toList(), null);
     }
 
     private static String idOrEmpty(long id) {
@@ -193,7 +213,7 @@ enum LevelSettingsForm {
     private enum Format { EMBED, PLAIN }
     private enum Operation { ADD, REMOVE }
 
-    record Field(String key, String current, int limit, boolean required, List<String> choices) {
+    record Field(String key, String current, int limit, boolean required, List<String> choices, VoiceNumber voiceNumber) {
         Label component(UnaryOperator<String> t) {
             String label = LevelSettingsView.limit(t.apply(key), 45);
             if (!choices.isEmpty()) {
@@ -204,7 +224,16 @@ enum LevelSettingsForm {
             var builder = TextInput.create(key, limit > 100 ? TextInputStyle.PARAGRAPH : TextInputStyle.SHORT)
                     .setMaxLength(limit).setRequired(required);
             if (!current.isEmpty()) builder.setValue(current);
-            return Label.of(label, builder.build());
+            Label input = Label.of(label, builder.build());
+            if (voiceNumber == null) return input;
+            String hint = switch (voiceNumber) {
+                case MINIMUM_HUMANS -> "voice_range_solo";
+                case SETTLEMENT_SECONDS -> "voice_range_seconds";
+                default -> "voice_range";
+            };
+            String description = t.apply(hint);
+            if (!description.contains("{min}")) description = "{min}–{max}";
+            return input.withDescription(LevelSettingsView.limit(voiceRange(description, voiceNumber), 100));
         }
 
         String display(UnaryOperator<String> t) {
@@ -228,6 +257,13 @@ enum LevelSettingsForm {
 
         String trimmed(String key) { return get(key).strip(); }
         int integer(String key) { return Integer.parseInt(trimmed(key)); }
+        int voiceInteger(VoiceNumber field) {
+            try {
+                return field.validate(integer(voiceKey(field)));
+            } catch (NumberFormatException invalid) {
+                throw field.invalidInteger();
+            }
+        }
         double decimal(String key) { return Double.parseDouble(trimmed(key)); }
 
         long id(String key) {

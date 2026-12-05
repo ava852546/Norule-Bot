@@ -358,6 +358,14 @@ final class LevelSettingsPanel {
                     } else {
                         feedback(hook, context.lang(), "stale");
                     }
+                } catch (LevelSettings.VoiceNumber.Invalid invalid) {
+                    var field = invalid.field();
+                    String template = text(context.lang(), invalid.invalidInteger() ? "voice_invalid_integer"
+                            : field == LevelSettings.VoiceNumber.SETTLEMENT_SECONDS ? "voice_invalid_seconds" : "voice_invalid_range");
+                    String message = LevelSettingsForm.voiceRange(template, field)
+                            .replace("{field}", text(context.lang(), LevelSettingsForm.voiceKey(field)));
+                    hook.sendMessage(message + "\n" + text(context.lang(), "voice_edit_again"))
+                            .setEphemeral(true).setAllowedMentions(List.of()).queue();
                 } catch (DiscordLevelNotification.DeliveryFailure failure) {
                     feedback(hook, context.lang(), "notice_reason_" + failure.reason().name().toLowerCase(Locale.ROOT));
                 } catch (IllegalArgumentException | DateTimeException invalid) {

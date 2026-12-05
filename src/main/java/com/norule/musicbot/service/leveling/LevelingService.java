@@ -24,11 +24,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 public final class LevelingService implements AutoCloseable {
@@ -46,7 +50,9 @@ public final class LevelingService implements AutoCloseable {
     private final AtomicBoolean accepting = new AtomicBoolean(true);
     private final AtomicLong overflow = new AtomicLong();
     private final LinkedHashMap<Participant, TextCooldown> textCooldowns = new LinkedHashMap<>(16, 0.75f, true);
+    private final VoiceXpService voiceTracker;
     private final Thread writer;
+    private BiFunction<Long, LevelSettings, Consumer<Instant>> prepareVoiceRefresh;
 
     public LevelingService(LevelRepository repository, Clock clock) {
         this.repository = repository;
@@ -58,6 +64,7 @@ public final class LevelingService implements AutoCloseable {
                 enabled.put(guildId, settings);
             }
         }
+        voiceTracker = new VoiceXpService(this);
         writer = Thread.ofPlatform().name("leveling-sqlite-writer").daemon().start(this::writeLoop);
     }
 
@@ -73,10 +80,59 @@ public final class LevelingService implements AutoCloseable {
         return repository.settings(guildId);
     }
 
+    public VoiceXpService voiceTracker() {
+        return voiceTracker;
+    }
+
+    public synchronized void onVoiceSettingsChanged(BiFunction<Long, LevelSettings, Consumer<Instant>> prepareRefresh) {
+        prepareVoiceRefresh = prepareRefresh;
+    }
+
     public synchronized SettingsVersion saveSettings(long guildId, long actorId, long revision, LevelSettings proposed) {
-        SettingsVersion result = repository.saveSettings(guildId, actorId, revision, proposed, clock.instant());
+        Instant now = clock.instant();
+        SettingsVersion previous = active(guildId);
+        Consumer<Instant> refreshVoice = null;
+        if (prepareVoiceRefresh != null && (previous == null
+                || previous.revision() == revision && !previous.settings().equals(proposed))) {
+            try {
+                refreshVoice = prepareVoiceRefresh.apply(guildId, proposed);
+            } catch (RuntimeException failure) {
+                LOGGER.warn("Could not read voice eligibility for leveling settings in guild {}", guildId, failure);
+            }
+        }
+        SettingsVersion result;
+        if (previous != null && previous.revision() == revision && !previous.settings().equals(proposed)) {
+            result = voiceTracker.changeSettings(guildId, previous, now, checkpoints -> saveAfterQueuedWrites(
+                    guildId, actorId, revision, proposed, now, checkpoints));
+        } else {
+            result = repository.saveSettings(guildId, actorId, revision, proposed, now);
+        }
         cache(guildId, result);
+        if (result.revision() != revision && refreshVoice != null) {
+            refreshVoice.accept(now);
+        }
         return result;
+    }
+
+    private SettingsVersion saveAfterQueuedWrites(long guildId, long actorId, long revision, LevelSettings proposed,
+                                                  Instant at, List<LevelRepository.VoiceCheckpoint> checkpoints) {
+        // Earlier checkpoints must commit under the old revision before the cutover transaction.
+        var completion = new CompletableFuture<SettingsVersion>();
+        var work = new SettingsWrite(guildId, actorId, revision, proposed, at, checkpoints, completion);
+        try {
+            if (!accepting.get() || !writes.offer(work, 2, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Leveling writer is unavailable");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted before queuing leveling settings", interrupted);
+        }
+        try {
+            return completion.join();
+        } catch (CompletionException failure) {
+            if (failure.getCause() instanceof RuntimeException cause) throw cause;
+            throw failure;
+        }
     }
 
     private void cache(long guildId, SettingsVersion result) {
@@ -309,6 +365,13 @@ public final class LevelingService implements AutoCloseable {
                             membership.present(), membership.at()));
                 } else if (work instanceof RoleRemovalWrite role) {
                     persist(() -> repository.roleGrant(role.guildId(), role.userId(), role.roleId(), false));
+                } else if (work instanceof SettingsWrite settings) {
+                    try {
+                        settings.completion().complete(repository.saveSettings(settings.guildId(), settings.actorId(),
+                                settings.revision(), settings.proposed(), settings.at(), settings.checkpoints()));
+                    } catch (RuntimeException failure) {
+                        settings.completion().completeExceptionally(failure);
+                    }
                 }
                 long dropped = overflow.getAndSet(0);
                 if (dropped > 0) {
@@ -361,8 +424,10 @@ public final class LevelingService implements AutoCloseable {
 
     @Override
     public void close() {
-        synchronized (writes) {
-            accepting.set(false);
+        synchronized (this) {
+            synchronized (writes) {
+                accepting.set(false);
+            }
         }
         try {
             if (!writer.join(java.time.Duration.ofSeconds(7))) {
@@ -377,11 +442,14 @@ public final class LevelingService implements AutoCloseable {
 
     public enum Period { ALL, DAY, WEEK, MONTH }
 
-    private sealed interface Write permits AwardWrite, VoiceWrite, MembershipWrite, RoleRemovalWrite {}
+    private sealed interface Write permits AwardWrite, VoiceWrite, MembershipWrite, RoleRemovalWrite, SettingsWrite {}
     private record AwardWrite(Award award) implements Write {}
     private record VoiceWrite(LevelRepository.VoiceCheckpoint checkpoint) implements Write {}
     private record MembershipWrite(long guildId, long userId, boolean present, Instant at) implements Write {}
     private record RoleRemovalWrite(long guildId, long userId, long roleId) implements Write {}
+    private record SettingsWrite(long guildId, long actorId, long revision, LevelSettings proposed, Instant at,
+                                 List<LevelRepository.VoiceCheckpoint> checkpoints,
+                                 CompletableFuture<SettingsVersion> completion) implements Write {}
     private record Participant(long guildId, long userId) {}
     private record TextCooldown(long revision, Instant until) {}
 }
