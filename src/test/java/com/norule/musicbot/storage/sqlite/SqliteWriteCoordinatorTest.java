@@ -1,8 +1,13 @@
 package com.norule.musicbot.storage.sqlite;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -49,6 +54,46 @@ class SqliteWriteCoordinatorTest {
                 assertTrue(result.next());
                 assertEquals("wal", result.getString(1));
             }
+        }
+    }
+
+    @Test
+    void debugDisabledStillLogsUnexpectedConstraintFailureAndCommitsOrdinaryWrites() throws Exception {
+        var logger = (Logger) LoggerFactory.getLogger(SqliteWriteCoordinator.class);
+        Level previous = logger.getLevel();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        logger.setLevel(Level.INFO);
+        var coordinator = new SqliteWriteCoordinator(directory.resolve("logs.sqlite"));
+        try {
+            coordinator.submit("leveling", "prepare", Priority.HIGH, connection -> {
+                try (var statement = connection.createStatement()) {
+                    statement.executeUpdate("CREATE TABLE sample (value INTEGER NOT NULL)");
+                    return statement.executeUpdate("INSERT INTO sample VALUES (1)");
+                }
+            }).get(5, TimeUnit.SECONDS);
+            var failed = coordinator.submit("leveling", "invalid", Priority.HIGH, connection -> {
+                try (var statement = connection.createStatement()) {
+                    return statement.executeUpdate("INSERT INTO sample VALUES (NULL)");
+                }
+            });
+            assertThrows(ExecutionException.class, () -> failed.get(5, TimeUnit.SECONDS));
+            coordinator.stopAdmission();
+            coordinator.drain(System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+            assertFalse(logs.list.stream().anyMatch(event -> event.getFormattedMessage().contains("event=DB_WRITE_METRICS")));
+            assertTrue(logs.list.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                    && event.getFormattedMessage().contains("event=DB_WRITE_FAILED")));
+            logger.setLevel(Level.DEBUG);
+            coordinator.drain(System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+            assertTrue(logs.list.stream().anyMatch(event -> event.getLevel() == Level.DEBUG
+                    && event.getFormattedMessage().contains("DB_WRITE_COMMITTED=1")));
+        } finally {
+            coordinator.stopAdmission();
+            coordinator.drain(System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+            logger.detachAppender(logs);
+            logs.stop();
+            logger.setLevel(previous);
         }
     }
 

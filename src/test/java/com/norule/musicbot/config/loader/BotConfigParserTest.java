@@ -19,6 +19,15 @@ class BotConfigParserTest {
     Path tempDir;
 
     @Test
+    void debugSettingRejectsInvalidInputWithoutEchoingTheValue() throws IOException {
+        assertTrue(parse("debug: true", Map.of()).isDebug());
+        assertFalse(parse("debug: false", Map.of()).isDebug());
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> parse("debug: private-value", Map.of()));
+        assertFalse(failure.getMessage().contains("private-value"));
+    }
+
+    @Test
     void configApiKeyIsLoaded() throws IOException {
         BotConfig config = parse("""
                 dictionary:

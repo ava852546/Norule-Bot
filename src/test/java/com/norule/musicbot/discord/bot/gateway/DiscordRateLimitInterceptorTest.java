@@ -37,6 +37,7 @@ class DiscordRateLimitInterceptorTest {
                         default -> throw new AssertionError(method);
                     });
             var action = DiscordRateLimitInterceptor.panelEdit(channel, 456L, false, () -> "requestId=test");
+            DiscordRateLimitInterceptor.identifyPanelEdit(action, "test");
             action.setEmbeds(new net.dv8tion.jda.api.EmbedBuilder().setDescription("latest queue").build());
             var finalizeData = action.getClass().getDeclaredMethod("finalizeData");
             finalizeData.setAccessible(true);
@@ -47,6 +48,23 @@ class DiscordRateLimitInterceptorTest {
             var payload = net.dv8tion.jda.api.utils.data.DataObject.fromJson(bytes.readUtf8());
             assertEquals("latest queue", payload.getArray("embeds").getObject(0).getString("description"));
             assertFalse(payload.hasKey("requestId"));
+            try (var clock = new DiscordBackgroundRestQueueTest.VirtualScheduler();
+                 var queue = new DiscordBackgroundRestQueue(clock, clock::nanos)) {
+                var observed = new java.util.ArrayList<DiscordRateLimitInterceptor.RateLimit>();
+                var interceptor = new DiscordRateLimitInterceptor(queue, feedback -> observed.add(feedback));
+                var response = response(429, "shared", "{\"retry_after\":2}");
+                var request = response.request().newBuilder().method("PATCH", body).build();
+                interceptor.intercept(chain(response.newBuilder().request(request)
+                        .header("X-RateLimit-Bucket", "test-bucket").build()));
+                var feedback = observed.getFirst();
+                assertTrue(feedback.confirmed());
+                assertEquals("test", feedback.requestId());
+                assertEquals("MUSIC_PANEL_REFRESH", feedback.feature());
+                assertEquals("123", feedback.majorResourceId());
+                assertEquals("456", feedback.messageId());
+                assertEquals("test-bucket", feedback.bucketHash());
+                assertEquals(2_000, feedback.retryAfterMs());
+            }
         }
     }
 

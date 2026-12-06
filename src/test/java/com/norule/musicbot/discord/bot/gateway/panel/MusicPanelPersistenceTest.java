@@ -35,6 +35,32 @@ class MusicPanelPersistenceTest {
     }
 
     @Test
+    void confirmedDeletionOnlyRemovesMatchingBindingEvenDuringFallback() {
+        var repository = new MusicPanelSqliteRepository(new SqliteDatabase(directory.resolve("bot.db")));
+        var binding = new com.norule.musicbot.service.music.MusicPanelBindingService(repository);
+        var store = new MusicPanelStateStore();
+        store.initializePersistence(binding);
+        var modern = new MusicPanelStateStore.PanelRef(10, 100);
+        store.activatePanelRef(1, modern, 0);
+        store.retainModernPanel(1, 10L);
+        var fallback = new MusicPanelStateStore.PanelRef(20, 200);
+        assertTrue(store.activateIfCurrent(1, store.revision(1), fallback, 0, true));
+        assertNull(store.forgetDeleted(1, 10, 999L));
+        assertEquals(1, repository.findAll().size());
+        assertNull(store.forgetDeleted(1, 10, null));
+        assertTrue(repository.findAll().isEmpty());
+        assertNull(store.retainedModernPanel(1, 10));
+        assertSame(fallback, store.getPanelRef(1));
+        store.activatePanelRef(1, fallback, 0);
+        assertNull(store.forgetDeleted(1, 10, null));
+        var restarted = new MusicPanelStateStore();
+        restarted.initializePersistence(binding);
+        assertTrue(restarted.isActivePanel(1, 20, 200));
+        assertEquals(200, restarted.forgetDeleted(1, 20, 200L).messageId);
+        assertTrue(repository.findAll().isEmpty());
+    }
+
+    @Test
     void manualBindingDoesNotChangeFailedChannelProvisioningClaim() {
         SqliteDatabase database = new SqliteDatabase(directory.resolve("bot.db"));
         var claims = new MusicCommandChannelProvisioningSqliteRepository(database);

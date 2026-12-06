@@ -684,6 +684,56 @@ class MusicPanelLifecycleTest {
     }
 
     @Test
+    void confirmedChannelDeletionClearsStoredPanelAndKeepsModernPreference() {
+        seed(10, 100);
+        panels.channelDeleted(1, 30);
+        drain();
+        assertEquals(10L, settings.getMusic(1).getCommandChannelId());
+        assertEquals(100, bindings.findAll().getFirst().messageId());
+        discord.channels.remove(10L);
+        panels.channelDeleted(1, 10);
+        assertEquals(10L, settings.getMusic(1).getCommandChannelId()); // Gateway handoff is asynchronous.
+        drain();
+        assertTrue(bindings.findAll().isEmpty());
+        assertNull(store.getPanelRef(1));
+        assertNull(settings.reload(1).getMusic().getCommandChannelId());
+        assertEquals(MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
+        var mode = modes.inspect(discord.guild);
+        assertEquals("NOT_CONFIGURED", mode.reason());
+        assertTrue(mode.deletedSettingCleared());
+        assertTrue(discord.creates.isEmpty());
+        assertTrue(discord.deletes.isEmpty());
+    }
+
+    @Test
+    void confirmedChannelDeletionDoesNotOverwriteNewAdminSetting() {
+        seed(10, 100);
+        discord.channels.remove(10L);
+        panels.channelDeleted(1, 10);
+        settings.updateSettings(1, s -> s.withMusic(s.getMusic().withCommandChannelId(20L)));
+        drain();
+        assertEquals(20L, settings.reload(1).getMusic().getCommandChannelId());
+        assertEquals(20, bindings.findAll().getFirst().channelId());
+        assertEquals(List.of(20L), discord.creates);
+        assertTrue(modes.inspect(discord.guild).modern());
+    }
+
+    @Test
+    void duplicateMessageDeleteEventsRecreateOneModernPanelWithoutClearingSettings() {
+        seed(10, 100);
+        discord.messages.remove(100L);
+        panels.clearPanel(1, 10, 100);
+        panels.clearPanel(1, 10, 100);
+        scheduler.advance(0);
+        assertTrue(bindings.findAll().isEmpty());
+        scheduler.advance(MusicPanelRefreshCoordinator.DEBOUNCE_MILLIS);
+        assertEquals(10L, settings.getMusic(1).getCommandChannelId());
+        assertEquals(List.of(10L), discord.creates);
+        assertNotEquals(100, bindings.findAll().getFirst().messageId());
+        assertTrue(modes.inspect(discord.guild).modern());
+    }
+
+    @Test
     void deletedAThenSettingsBRecoversAndPersistsModernWithoutRestart() {
         seed(10, 100);
         discord.channels.remove(10L);

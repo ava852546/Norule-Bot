@@ -169,6 +169,31 @@ class MusicPanelModeTest {
     }
 
     @Test
+    void onlyConfirmedUnknownChannelTriggersConditionalSettingCleanup() throws Exception {
+        var settings = settings();
+        settings.updateSettings(1, s -> s.withMusic(s.getMusic().withCommandChannelId(10L)));
+        var fixture = new Discord();
+        fixture.channelExists = false;
+        var pending = new CompletableFuture<net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel>();
+        var cleanups = new AtomicInteger();
+        var modes = new MusicPanelModeResolver(settings, ignored -> {}, (guild, channel) -> {
+            if (settings.clearDeletedMusicChannel(guild.getIdLong(), channel)) cleanups.incrementAndGet();
+        }, (guild, channel) -> pending, () -> 0);
+        assertEquals("CHANNEL_VERIFICATION_PENDING", modes.resolve(fixture.guild).reason());
+        assertEquals(10L, settings.getMusic(1).getCommandChannelId());
+        pending.completeExceptionally(ErrorResponseException.create(ErrorResponse.UNKNOWN_CHANNEL,
+                new Response(new IOException("offline test"), Set.of())));
+        assertEquals(1, cleanups.get());
+        assertNull(settings.reload(1).getMusic().getCommandChannelId());
+        assertEquals(MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
+        assertEquals("NOT_CONFIGURED", modes.resolve(fixture.guild).reason());
+        settings.updateSettings(1, s -> s.withMusic(s.getMusic().withCommandChannelId(20L)));
+        assertFalse(settings.clearDeletedMusicChannel(1, 10L));
+        assertEquals(20L, settings.getMusic(1).getCommandChannelId());
+        modes.close();
+    }
+
+    @Test
     void obsoleteChannelVerificationCannotScheduleRecoveryAfterSettingsChange() throws Exception {
         var settings = settings();
         settings.updateSettings(1, s -> s.withMusic(s.getMusic().withCommandChannelId(10L)));
