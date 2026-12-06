@@ -375,6 +375,35 @@ class LevelingServiceTest {
     }
 
     @Test
+    void consecutiveLevelUpsKeepTheNewJobAndAttributeLateGrantsToTheOriginalNotice() {
+        var notification = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                LevelSettings.NoticeWhen.REWARD, 1, 0x2b9d8f, "", false, "");
+        var settings = LevelSettings.DEFAULT.withEnabled(true).withNotification(notification);
+        var version = repository.saveSettings(GUILD, ADMIN, 0, settings, NOW);
+        repository.updateReward(GUILD, ADMIN, new LevelRepository.Reward(1, 8), true, NOW);
+        repository.updateReward(GUILD, ADMIN, new LevelRepository.Reward(2, 9), true, NOW);
+        var rule = repository.rewardRules(GUILD).getFirst();
+        assertTrue(repository.updateRewardState(GUILD, version.revision(), rule, LevelRepository.RewardState.ACTIVE, null, NOW));
+        repository.award(List.of(award(1, "first-level", version.revision())));
+        var firstJob = repository.pendingJobs(NOW, 10).getFirst();
+        assertTrue(repository.beginRoleGrant(firstJob, version.revision(), rule));
+
+        Instant later = NOW.plusSeconds(65);
+        repository.award(List.of(new Award(GUILD, 1, 7, Source.TEXT, "second-level", later,
+                LocalDate.ofInstant(later, ZoneOffset.UTC), 150, 3_000, 60, 0, null, version.revision())));
+        assertFalse(repository.jobCurrent(firstJob));
+        assertEquals("notice:first-level", repository.recordRewardGrant(firstJob, 8, version.revision()));
+        var ready = repository.pendingJobs(later, 10);
+        var next = ready.stream().filter(job -> job.kind() == LevelRepository.JobKind.ROLES).findFirst().orElseThrow();
+        assertEquals(2, next.level());
+        assertTrue(repository.jobCurrent(next));
+        var firstNotice = ready.stream().filter(job -> job.kind() == LevelRepository.JobKind.NOTIFICATION).findFirst().orElseThrow();
+        assertEquals("notice:first-level", firstNotice.key());
+        assertEquals(Set.of(8L), repository.notificationRewards(firstNotice));
+        assertEquals(300, repository.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
     void voiceLevelUpCombinesCrossedLevelsAndUsesVoiceSourceChannel() {
         var d = LevelSettings.DEFAULT;
         var voiceRules = new LevelSettings.Voice(420, 2, 3_000, true, false, false, false, true);
