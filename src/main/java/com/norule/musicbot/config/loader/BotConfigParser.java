@@ -37,13 +37,16 @@ final class BotConfigParser {
             } catch (RuntimeException invalid) {
                 throw new IllegalStateException("Invalid config.yml; check YAML syntax (content omitted).");
             }
+            if (rootObject != null && !(rootObject instanceof Map<?, ?>)) {
+                throw new IllegalStateException("Invalid config.yml; expected a mapping.");
+            }
             Map<String, Object> root = asMap(rootObject);
 
             String token = DiscordTokenSource.read(path, environment);
 
             BotConfig.Discord discord = BotConfig.Discord.fromMap(asMap(root.get("discord")), null);
             String prefix = getString(root, "prefix", "!");
-            boolean debug = getBoolean(root, "debug", false);
+            boolean debug = debugSetting(root.get("debug"));
             Long commandGuildId = toLong(root.get("commandGuildId"));
             BotConfig.DataPaths dataPaths = BotConfig.DataPaths.fromConfig(root);
             String guildSettingsDir = dataPaths.getGuildSettingsDir();
@@ -124,15 +127,14 @@ final class BotConfigParser {
         return String.valueOf(value).trim();
     }
 
-    private static boolean getBoolean(Map<String, Object> map, String key, boolean defaultValue) {
-        Object value = map.get(key);
-        if (value == null) {
-            return defaultValue;
+    private static boolean debugSetting(Object value) {
+        if (value == null) return false;
+        if (value instanceof Boolean enabled) return enabled;
+        if (value instanceof String text) {
+            if ("true".equalsIgnoreCase(text)) return true;
+            if ("false".equalsIgnoreCase(text)) return false;
         }
-        if (value instanceof Boolean bool) {
-            return bool;
-        }
-        return Boolean.parseBoolean(String.valueOf(value));
+        throw new IllegalStateException("Invalid config.yml; debug must be true or false.");
     }
 
     private static int getInt(Map<String, Object> map, String key, int defaultValue) {

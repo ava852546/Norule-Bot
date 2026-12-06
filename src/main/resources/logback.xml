@@ -17,6 +17,13 @@
     <!-- HttpAudioTrack DEBUG includes the complete Companion proxy URL and its signed query. -->
     <logger name="com.sedmelluq.discord.lavaplayer.source.http.HttpAudioTrack" level="INFO" />
 
+    <!-- Existing source and dictionary DEBUG may contain raw queries or upstream transport diagnostics. -->
+    <logger name="com.norule.musicbot.gateway.youtube" level="INFO" />
+    <logger name="com.norule.musicbot.gateway.spotify" level="INFO" />
+    <logger name="com.norule.musicbot.gateway.bilibili" level="INFO" />
+    <logger name="com.norule.musicbot.domain.music.MusicPlayerService" level="INFO" />
+    <logger name="com.norule.musicbot.discord.bot.gateway.wordchain" level="INFO" />
+
     <!-- Configure root logger to output to console -->
     <root level="INFO">
         <appender-ref ref="STDOUT" />

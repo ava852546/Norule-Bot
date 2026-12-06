@@ -5,7 +5,7 @@
 # 文字指令前綴
 prefix: "!"
 
-# 啟用除錯日誌
+# 啟用 NoRule Bot 除錯日誌，Console 與日誌檔案同步。可用 reload 套用。
 debug: false
 
 # 執行階段依賴下載設定

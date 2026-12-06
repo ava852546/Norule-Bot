@@ -173,7 +173,7 @@ public final class ConfigInitializer {
     private Map<String, Object> readYamlMap(Path file) {
         try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             Object obj = new Yaml().load(reader);
-            return asMap(obj);
+            return obj == null || obj instanceof Map<?, ?> ? asMap(obj) : null;
         } catch (Exception ignored) {
             return null;
         }

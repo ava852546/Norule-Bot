@@ -185,6 +185,7 @@ public final class RuntimeBootstrap {
         ConfigLoader configLoader = new ConfigLoader();
         BotConfig config = configLoader.load(configPath);
         installConsoleFileLogging(baseDir, config.getLogDir());
+        applyDebugLogging(config.isDebug());
         RUNTIME_CONFIG.set(config);
         RuntimeConfigSnapshot runtimeSnapshot = RuntimeConfigSnapshot.from(config, baseDir);
         RUNTIME_SNAPSHOT.set(runtimeSnapshot);
@@ -534,7 +535,7 @@ public final class RuntimeBootstrap {
                     jda.getPresence().setActivity(activity);
                     index = (index + 1) % templates.size();
                 } catch (Exception ignored) {
-                    logDebug("[NoRule] Presence rotation update skipped due to transient error.");
+                    LOGGER.debug("[NoRule] Presence rotation update skipped due to transient error.");
                 }
             }
         }, rotationSeconds, rotationSeconds, TimeUnit.SECONDS);
@@ -760,8 +761,8 @@ public final class RuntimeBootstrap {
                     || !previousYoutube.getClients().equals(reloadedYoutube.getClients())) {
                 logInfo("[NoRule] YouTube clients changed; restart the Bot to apply. The shared source manager remains unchanged.");
             }
-            RUNTIME_CONFIG.set(reloaded);
             RuntimeConfigSnapshot snapshot = RuntimeConfigSnapshot.from(reloaded, baseDir);
+            RUNTIME_CONFIG.set(reloaded);
             RUNTIME_SNAPSHOT.set(snapshot);
             context.guildConfigAdapter().replaceGlobalMusic(reloaded.getMusic());
             context.guildSettingsService().reloadAll(reloaded);
@@ -799,9 +800,10 @@ public final class RuntimeBootstrap {
                     context.musicCommandListener()
             );
             syncShortUrlGateway();
+            applyDebugLogging(reloaded.isDebug());
             logInfo("[NoRule] Config reloaded successfully.");
         } catch (Exception e) {
-            logWarn("[NoRule] Config reload failed: " + e.getMessage(), e);
+            LOGGER.warn("[NoRule] Config reload failed: {}. Check config.yml and runtime settings.", e.getClass().getSimpleName());
         }
     }
 
@@ -1041,9 +1043,6 @@ public final class RuntimeBootstrap {
             }
         } catch (Exception e) {
             logWarn("[NoRule] Message stats disabled: " + e.getMessage(), e);
-            if (config.isDebug()) {
-                logDebug("[NoRule] Message stats bootstrap error stacktrace", e);
-            }
             return leveling == null ? null : new MessageStatsListener(null, null, leveling);
         }
     }
@@ -1403,12 +1402,10 @@ public final class RuntimeBootstrap {
         LOGGER.warn(message, throwable);
     }
 
-    private static void logDebug(String message) {
-        LOGGER.debug(message);
-    }
-
-    private static void logDebug(String message, Throwable throwable) {
-        LOGGER.debug(message, throwable);
+    static void applyDebugLogging(boolean enabled) {
+        if (LoggerFactory.getLogger("com.norule.musicbot") instanceof ch.qos.logback.classic.Logger application) {
+            application.setLevel(enabled ? ch.qos.logback.classic.Level.DEBUG : ch.qos.logback.classic.Level.INFO);
+        }
     }
 
     private static final class TeeOutputStream extends OutputStream {
