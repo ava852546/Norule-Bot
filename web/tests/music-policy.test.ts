@@ -16,8 +16,8 @@ describe('fixed auto-leave policy', () => {
   })
 
   it('has no auto-leave toggle option or mutation in Discord settings menus', () => {
-    for (const name of ['SettingsMusicMenuHandler', 'SettingsModuleMenuHandler']) {
-      const source = readFileSync(new URL(`../../src/main/java/com/norule/musicbot/discord/bot/gateway/command/settings/menu/${name}.java`, import.meta.url), 'utf8')
+    for (const name of ['SettingsPanel', 'SettingsPage', 'SettingsForm', 'SettingsView', 'SettingsChanges']) {
+      const source = readFileSync(new URL(`../../src/main/java/com/norule/musicbot/discord/bot/gateway/command/settings/${name}.java`, import.meta.url), 'utf8')
       expect(source).not.toMatch(/isAutoLeaveEnabled|withAutoLeaveEnabled|A_AUTO_LEAVE_TOGGLE/)
       expect(source).not.toMatch(/SelectOption\.of\([^\n]*(auto-leave-toggle|music-auto-leave)/)
     }

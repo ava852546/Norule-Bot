@@ -9,6 +9,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -83,6 +84,49 @@ class SqliteWriteCoordinatorTest {
             assertTrue(rows.next());
             assertEquals(1, rows.getInt(1));
             assertFalse(rows.next());
+        }
+    }
+
+    @Test
+    void lowPriorityFloodLeavesCapacityForCriticalWrites() throws Exception {
+        var db = new SqliteDatabase(directory.resolve("pressure.db"));
+        db.initializeSchema("CREATE TABLE settings (revision INTEGER)");
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pending = new ArrayList<CompletableFuture<?>>();
+        pending.add(db.submit("blocked", "wait", Priority.NORMAL, connection -> {
+            started.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) {
+                    throw new SQLException("Test timed out waiting to release the writer");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new SQLException(interrupted);
+            }
+            return null;
+        }));
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            for (int index = 1; index < 1_000; index++) {
+                pending.add(db.submit("diagnostics", "save", Priority.LOW, connection -> null));
+            }
+            var overflow = db.submit("diagnostics", "save", Priority.LOW, connection -> fail("Unexpectedly admitted"));
+            assertInstanceOf(SQLException.class, assertThrows(ExecutionException.class,
+                    () -> overflow.get(1, TimeUnit.SECONDS)).getCause());
+            pending.add(db.submit("settings", "save", Priority.CRITICAL, connection -> {
+                try (var insert = connection.createStatement()) {
+                    return insert.executeUpdate("INSERT INTO settings VALUES (1)");
+                }
+            }));
+        } finally {
+            release.countDown();
+        }
+        CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
+        try (var connection = db.open(); var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT revision FROM settings")) {
+            assertTrue(rows.next());
+            assertEquals(1, rows.getInt(1));
         }
     }
 }
