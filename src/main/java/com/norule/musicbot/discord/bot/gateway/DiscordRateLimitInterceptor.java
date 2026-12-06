@@ -17,6 +17,9 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
+import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 
 /** Observes every HTTP attempt, including 429s consumed internally by JDA's rate limiter. */
 public final class DiscordRateLimitInterceptor implements Interceptor {
@@ -25,7 +28,9 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     private static final Map<String, Source> SOURCES = new LinkedHashMap<>();
     private static final ArrayDeque<TrackedAction> ACTIONS = new ArrayDeque<>();
     private final DiscordBackgroundRestQueue background;
-    private final java.util.function.BiConsumer<String, String> rateLimitObserver;
+    private static final Pattern MESSAGE_PATH = Pattern.compile("/channels/([0-9]+)/messages/([0-9]+)");
+    private final Consumer<RateLimit> rateLimitObserver;
+    private final BiConsumer<String, String> routeObserver;
     private static final AtomicLong ATTEMPTS = new AtomicLong();
     private final AtomicLong rateLimitedAttempts = new AtomicLong();
     private final Map<String, Long> nextWarnings = new LinkedHashMap<>();
@@ -73,9 +78,29 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     }
 
     public DiscordRateLimitInterceptor(DiscordBackgroundRestQueue background,
-                                       java.util.function.BiConsumer<String, String> rateLimitObserver) {
+                                       BiConsumer<String, String> routeObserver) {
+        this(background, ignored -> {}, routeObserver);
+    }
+
+    public DiscordRateLimitInterceptor(DiscordBackgroundRestQueue background, Consumer<RateLimit> rateLimitObserver) {
+        this(background, rateLimitObserver, (method, path) -> {});
+    }
+
+    private DiscordRateLimitInterceptor(DiscordBackgroundRestQueue background, Consumer<RateLimit> rateLimitObserver,
+                                        BiConsumer<String, String> routeObserver) {
         this.background = background;
         this.rateLimitObserver = rateLimitObserver;
+        this.routeObserver = routeObserver;
+    }
+
+    /** Request identity comes only from an explicitly instrumented body. */
+    public record RateLimit(String method, String route, String majorResourceId, String bucketHash,
+                            String channelId, String messageId, long retryAfterMs, long resetAfterMs,
+                            String scope, boolean global, long httpAttemptId, String requestId,
+                            String feature, boolean confirmed, long observedAtNanos) {}
+
+    public static void identifyPanelEdit(RestAction<?> action, String requestId) {
+        if (action instanceof TrackedPanelEdit edit) edit.source.requestId = requestId;
     }
 
     public static <T extends RestAction<?>> T track(T action, String feature, boolean background, boolean startup,
@@ -152,21 +177,31 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
                     TimeUnit.NANOSECONDS.toMillis(startedAt - source.createdAt), httpMillis, response.code());
         }
         if (response.code() == 429) {
+            long observedAt = System.nanoTime();
             rateLimitedAttempts.incrementAndGet();
-            long retryMs = retryAfterMillis(response);
+            DataObject payload = body(response);
+            long retryMs = retryAfterMillis(response, payload);
+            String scope = response.header("X-RateLimit-Scope", "unknown");
             // Admission only: JDA owns global/shared/user bucket handling and all HTTP retries.
             boolean global = "true".equalsIgnoreCase(response.header("X-RateLimit-Global"))
-                    || "global".equalsIgnoreCase(response.header("X-RateLimit-Scope"))
-                    || body(response).getBoolean("global", false);
+                    || "global".equalsIgnoreCase(scope)
+                    || payload.getBoolean("global", false);
             // Route/resource limits must not freeze unrelated guilds. JDA still retries that bucket.
             if (global) background.pause(retryMs);
-            log(response, path, source, attempt, attemptId, retryMs, confirmed);
             try {
-                rateLimitObserver.accept(request.method(), path);
+                var ids = MESSAGE_PATH.matcher(path);
+                String channelId = ids.matches() ? ids.group(1) : null;
+                String messageId = channelId == null ? null : ids.group(2);
+                rateLimitObserver.accept(new RateLimit(request.method(), routeTemplate(path), channelId,
+                        response.header("X-RateLimit-Bucket"), channelId, messageId, retryMs,
+                        secondsToMillis(response.header("X-RateLimit-Reset-After")), scope, global, attemptId,
+                        confirmed ? source.requestId : null, confirmed ? source.feature : "UNKNOWN", confirmed, observedAt));
+                routeObserver.accept(request.method(), path);
             } catch (RuntimeException unavailable) {
                 // Diagnostic observers must never alter JDA response handling or retry behavior.
                 LOGGER.debug("Rate-limit diagnostic observer unavailable");
             }
+            log(response, path, source, attempt, attemptId, retryMs, confirmed);
         } else {
             synchronized (SOURCES) {
                 if (source != null) {
@@ -258,11 +293,15 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     }
 
     static long retryAfterMillis(Response response) {
+        return retryAfterMillis(response, body(response));
+    }
+
+    private static long retryAfterMillis(Response response, DataObject payload) {
         long retry = -1;
         for (String header : new String[]{"Retry-After", "X-RateLimit-Reset-After"}) {
             retry = Math.max(retry, secondsToMillis(response.header(header)));
         }
-        return Math.max(retry, secondsToMillis(String.valueOf(body(response).getDouble("retry_after", -1))));
+        return Math.max(retry, secondsToMillis(String.valueOf(payload.getDouble("retry_after", -1))));
     }
 
     private static long secondsToMillis(String seconds) {
@@ -292,6 +331,7 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
         private int attempts;
         private int routeAttempts;
         private final Supplier<String> diagnostics;
+        private volatile String requestId;
         Source(String feature, boolean background, boolean startup, long createdAt, Supplier<String> diagnostics) {
             this.feature = feature;
             this.background = background;
