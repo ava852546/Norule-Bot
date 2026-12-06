@@ -123,6 +123,7 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
         if (leveling != null && event.isFromGuild()) {
             leveling.dispatchChannelDeletion(event.getGuild().getIdLong(), event.getChannel().getIdLong(),
                     event.getChannelType().isAudio());
+            leveling.rewardPermissionsChanged(event.getGuild(), false);
         }
     }
 

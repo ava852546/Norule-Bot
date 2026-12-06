@@ -321,6 +321,7 @@ final class GuildLevelingWebService {
         }
         if ("PATCH".equals(method) && !detail.isEmpty()) {
             long id = Long.parseLong(detail);
+            rolePermissions.manager(actor);
             DataObject data = body(exchange, MAX_BODY);
             if (!data.hasKey("enabled")) throw new IllegalArgumentException("Missing reward state");
             boolean enabled = data.getBoolean("enabled");

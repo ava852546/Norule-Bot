@@ -37,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -229,14 +230,7 @@ final class DiscordLevelRewards {
             role = permissions.target(guild, null, id);
             permissions.recipient(guild, member, role);
         } catch (RoleAssignmentFailure rejected) {
-            if (!intent) leveling.discardRoleIntent(job.guildId(), job.userId(), id);
-            RoleAssignmentReason reason = rejected.reason();
-            if (reason == RoleAssignmentReason.MEMBER_HIERARCHY) {
-                return new Result(job, revision, id, true, Status.CONFIGURATION_BLOCKED, reason, null, RewardWait.MEMBER);
-            }
-            Health changed = healthFailure(guild, id, reason, current);
-            if (current.getAsBoolean()) update(job.guildId(), revision, checked, changed);
-            return unavailable(job, revision, id, changed.state(), changed.reason());
+            return rejected(guild, job, revision, checked, id, intent, rejected.reason(), current);
         }
         try {
             change(guild, member, role, true, current);
@@ -257,12 +251,7 @@ final class DiscordLevelRewards {
             role = permissions.target(guild, null, id);
             permissions.recipient(guild, member, role);
         } catch (RoleAssignmentFailure rejected) {
-            if (rejected.reason() == RoleAssignmentReason.MISSING && confirmedMissing(guild, id, current)) {
-                leveling.completeRoleChange(job.guildId(), job.userId(), id, false);
-                return result(job, revision, id, false, Status.ALREADY_REMOVED, null);
-            }
-            RewardWait waitFor = rejected.reason() == RoleAssignmentReason.MEMBER_HIERARCHY ? RewardWait.MEMBER : RewardWait.ACCESS;
-            return new Result(job, revision, id, false, Status.CONFIGURATION_BLOCKED, rejected.reason(), null, waitFor);
+            return rejected(guild, job, revision, null, id, false, rejected.reason(), current);
         }
         try {
             change(guild, member, role, false, current);
@@ -273,11 +262,46 @@ final class DiscordLevelRewards {
         return result(job, revision, id, false, Status.REMOVED, null);
     }
 
-    private static void change(Guild guild, Member member, Role role, boolean add, BooleanSupplier current) {
+    private void change(Guild guild, Member member, Role role, boolean add, BooleanSupplier current) {
         var action = add ? guild.addRoleToMember(member, role) : guild.removeRoleFromMember(member, role);
         String path = "/guilds/" + guild.getIdLong() + "/members/" + member.getIdLong() + "/roles/" + role.getIdLong();
-        DiscordRateLimitInterceptor.track(action, "LEVEL_REWARD_ROLE_CHANGE", true, false, add ? "PUT" : "DELETE", path)
-                .reason("NoRule leveling reward").setCheck(current).timeout(5, TimeUnit.SECONDS).complete();
+        var rejected = new AtomicReference<RoleAssignmentFailure>();
+        try {
+            DiscordRateLimitInterceptor.track(action, "LEVEL_REWARD_ROLE_CHANGE", true, false, add ? "PUT" : "DELETE", path)
+                    .reason("NoRule leveling reward").setCheck(() -> {
+                        if (!current.getAsBoolean()) return false;
+                        try {
+                            Role latest = permissions.target(guild, null, role.getIdLong());
+                            permissions.recipient(guild, member, latest);
+                            return true;
+                        } catch (RoleAssignmentFailure invalid) {
+                            rejected.set(invalid);
+                            return false;
+                        }
+                    }).timeout(5, TimeUnit.SECONDS).complete();
+        } catch (RuntimeException failure) {
+            var validation = rejected.get();
+            throw validation == null ? failure : validation;
+        }
+    }
+
+    private Result rejected(Guild guild, Job job, long revision, RewardRule rule, long id,
+                            boolean existingIntent, RoleAssignmentReason reason, BooleanSupplier current) {
+        boolean add = rule != null;
+        if (add && !existingIntent) leveling.discardRoleIntent(job.guildId(), job.userId(), id);
+        if (reason == RoleAssignmentReason.MEMBER_HIERARCHY) {
+            return new Result(job, revision, id, add, Status.CONFIGURATION_BLOCKED, reason, null, RewardWait.MEMBER);
+        }
+        Health health = healthFailure(guild, id, reason, current);
+        if (add) {
+            if (current.getAsBoolean()) update(job.guildId(), revision, rule, health);
+            return unavailable(job, revision, id, health.state(), health.reason());
+        }
+        if (health.reason() == RoleAssignmentReason.MISSING) {
+            leveling.completeRoleChange(job.guildId(), job.userId(), id, false);
+            return result(job, revision, id, false, Status.ALREADY_REMOVED, null);
+        }
+        return new Result(job, revision, id, false, Status.CONFIGURATION_BLOCKED, reason, null, RewardWait.ACCESS);
     }
 
     private Result failed(Guild guild, Member member, Job job, long revision, RewardRule rule, Role role, boolean add,
@@ -286,6 +310,9 @@ final class DiscordLevelRewards {
         ApiFailure api = apiFailure(failure);
         if (!current.getAsBoolean() || Thread.currentThread().isInterrupted()) {
             return result(job, revision, id, add, Status.CANCELLED, null);
+        }
+        if (failure instanceof RoleAssignmentFailure invalid) {
+            return rejected(guild, job, revision, rule, id, existingIntent, invalid.reason(), current);
         }
         if (api == ApiFailure.CANCELLED) api = ApiFailure.TIMEOUT;
         if (add && !api.retryable() && !existingIntent) leveling.discardRoleIntent(job.guildId(), job.userId(), id);

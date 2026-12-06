@@ -527,13 +527,76 @@ class DiscordLevelNotificationTest {
     }
 
     private static Role rewardRole(long id) {
+        return rewardRole(id, () -> false);
+    }
+
+    private static Role rewardRole(long id, BooleanSupplier protectedRole) {
         return mock(Role.class, (self, method, args) -> switch (method.getName()) {
             case "getIdLong" -> id;
             case "getName" -> "Level one reward";
             case "isPublicRole", "isManaged" -> false;
-            case "getPermissionsRaw" -> 0L;
+            case "getPermissionsRaw" -> protectedRole.getAsBoolean()
+                    ? net.dv8tion.jda.api.Permission.ADMINISTRATOR.getRawValue() : 0L;
             default -> throw new AssertionError(method);
         });
+    }
+
+    @Test
+    void queuedRoleWriteIsCancelledIfTheRoleGainsProtectedPermissions(@TempDir Path temp) {
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        var discord = new FakeDiscord();
+        var protectedRole = new java.util.concurrent.atomic.AtomicBoolean();
+        discord.roles.put(1L, rewardRole(98, protectedRole::get));
+        discord.beforeGrant = ignored -> protectedRole.set(true);
+        Guild guild = discord.guild(1, 80, TextChannel.class, true);
+        repository.saveSettings(1, 500, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
+        repository.updateReward(1, 500, new LevelRepository.Reward(1, 98), true, NOW);
+        repository.adjust(1, 500, 1, LevelRepository.Adjustment.SET, 150, "seed", NOW);
+        try (var leveling = new LevelingService(repository, CLOCK)) {
+            var job = repository.pendingJobs(NOW, 10).getFirst();
+            var delivery = new DiscordLevelRewards(leveling, CLOCK, ignored -> Set.of(98L));
+            delivery.sync(guild, discord.members.get(1L), leveling.active(1), job, 1, NOW, () -> repository.jobCurrent(job));
+        }
+        assertTrue(discord.grantedRoles.isEmpty());
+        assertTrue(repository.pendingRoleGrants(1, 1).isEmpty());
+        assertTrue(repository.pendingJobs(NOW.plusSeconds(300), 10).isEmpty());
+        assertEquals(RoleAssignmentReason.PROTECTED_ROLE, repository.rewardRules(1).getFirst().reason());
+    }
+
+    @Test
+    void transientRewardDeliveryExhaustsItsRetryBudgetAndReleasesRewardNotices(@TempDir Path temp) {
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        var discord = new FakeDiscord();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        discord.roles.put(1L, rewardRole(98));
+        discord.beforeGrant = ignored -> {
+            attempts.incrementAndGet();
+            throw new java.util.concurrent.CompletionException(new IOException("simulated connection failure"));
+        };
+        Guild guild = discord.guild(1, 80, TextChannel.class, true);
+        var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                LevelSettings.NoticeWhen.REWARD, 1, 0x2B9D8F, "", false, "");
+        repository.updateReward(1, 500, new LevelRepository.Reward(1, 98), true, NOW);
+        enqueue(repository, 1, guild, notice, 80);
+        Instant horizon = NOW.plusSeconds(300);
+        try (var leveling = new LevelingService(repository, CLOCK)) {
+            var rewards = new DiscordLevelRewards(leveling, CLOCK, ignored -> Set.of(98L));
+            for (int attempt = 0; attempt < 5; attempt++) {
+                var job = repository.pendingJobs(horizon, 10).getFirst();
+                assertEquals(LevelRepository.JobKind.ROLES, job.kind());
+                assertEquals(attempt, job.attempts());
+                if (attempt > 0) {
+                    assertEquals(NOW.plusSeconds(5L << (attempt - 1)), job.dueAt());
+                    assertEquals(NoticeReason.REWARD_PENDING, repository.recentNotices(1).getFirst().reason());
+                }
+                rewards.sync(guild, discord.members.get(1L), leveling.active(1), job, 1, NOW, () -> repository.jobCurrent(job));
+            }
+        }
+        assertEquals(5, attempts.get());
+        assertEquals(1, repository.outboxCounts().waiting());
+        var jobs = repository.pendingJobs(horizon, 10);
+        assertEquals(List.of(LevelRepository.JobKind.NOTIFICATION), jobs.stream().map(LevelRepository.Job::kind).toList());
+        assertEquals(NoticeReason.REWARD_FAILED, repository.notificationRewardReason(jobs.getFirst()));
     }
 
     @Test
@@ -646,14 +709,19 @@ class DiscordLevelNotificationTest {
                     Role role = roles.get(guildId);
                     yield role != null && role.getIdLong() == Long.parseLong(args[0].toString()) ? role : null;
                 }
-                case "addRoleToMember" -> mock(AuditableRestAction.class, (action, called, parameters) -> {
-                    if ("complete".equals(called.getName())) {
-                        beforeGrant.accept(guildId);
-                        assertNull(grantedRoles.putIfAbsent(guildId, ((Role) args[1]).getIdLong()));
-                        return null;
-                    }
-                    return action;
-                });
+                case "addRoleToMember" -> {
+                    var check = new AtomicReference<BooleanSupplier>(() -> true);
+                    yield mock(AuditableRestAction.class, (action, called, parameters) -> {
+                        if ("setCheck".equals(called.getName())) check.set((BooleanSupplier) parameters[0]);
+                        if ("complete".equals(called.getName())) {
+                            beforeGrant.accept(guildId);
+                            if (!check.get().getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                            assertNull(grantedRoles.putIfAbsent(guildId, ((Role) args[1]).getIdLong()));
+                            return null;
+                        }
+                        return action;
+                    });
+                }
                 case "retrieveMemberById" -> mock(CacheRestAction.class, (action, called, parameters) ->
                         "complete".equals(called.getName()) ? member : action);
                 default -> throw new AssertionError(method);
