@@ -14,6 +14,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -50,6 +51,20 @@ public final class WordChainService {
             WordChainState updated = current.disabled().resetProgress();
             persist(guildId, updated);
             return CompletableFuture.completedFuture(toStatus(updated));
+        });
+    }
+
+    public CompletableFuture<Boolean> setEnabledIfChannelUnchanged(long guildId, boolean enabled, Long expectedChannelId) {
+        return enqueue(guildId, () -> {
+            WordChainState current = state(guildId);
+            if (!Objects.equals(current.getChannelId(), expectedChannelId) || (enabled && expectedChannelId == null)) {
+                return CompletableFuture.completedFuture(false);
+            }
+            if (current.isEnabled() != enabled) {
+                WordChainState updated = enabled ? current.withChannelAndEnable(expectedChannelId) : current.disabled();
+                persist(guildId, updated.resetProgress());
+            }
+            return CompletableFuture.completedFuture(true);
         });
     }
 

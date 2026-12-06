@@ -17,6 +17,11 @@ import com.norule.musicbot.shorturl.SqliteShortUrlRepository;
 import com.norule.musicbot.storage.sqlite.MusicCommandChannelProvisioningSqliteRepository;
 import com.norule.musicbot.storage.sqlite.MusicPanelSqliteRepository;
 import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import com.norule.musicbot.web.TestHttpExchange;
+import com.norule.musicbot.web.infra.WebControlServer;
+import com.norule.musicbot.web.infra.WebSettings;
+import com.norule.musicbot.web.service.GuildSettingsWebService;
+import com.norule.musicbot.web.session.WebSessionManager;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
@@ -24,6 +29,7 @@ import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.components.tree.MessageComponentTree;
 import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.SelfMember;
@@ -35,6 +41,7 @@ import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.managers.AudioManager;
 import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.requests.Response;
+import net.dv8tion.jda.api.utils.data.DataObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +53,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -1283,43 +1291,128 @@ class MusicPanelLifecycleTest {
         assertTrue(discord.deletes.isEmpty());
     }
 
+    enum SettingsSaveOutcome { SAVED, ACK_FAILED, PERMISSION_REVOKED, SETTINGS_CHANGED }
+
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void musicSettingsPersistOnlyAfterSuccessfulAckAndKeepMenuOnOriginal(boolean ackSucceeds) {
+    @EnumSource(SettingsSaveOutcome.class)
+    void musicSettingsCheckAckPermissionAndVersionBeforeSaving(SettingsSaveOutcome outcome) {
         var interaction = new PlaybackInteraction("");
-        var handler = owner.settingsCommandHandler();
-        handler.handleSettings(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
-                discord.jda, 1, interaction.slash()), "en");
+        interaction.openSettings();
         String panelId = interaction.menuId.split(":", 4)[2];
-        interaction.selectionValue = "MUSIC";
-        handler.handleStringSelectInteraction(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
-                discord.jda, 2, interaction.selection()), "en");
-        drain();
-        interaction.currentSelectionId = nextInteractionId();
-        String buttonId = interaction.rows.get(1).getComponents().getFirst().asButton().getCustomId();
-        handler.handleButtonInteraction(new net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent(
-                discord.jda, 3, interaction.settingsButton(buttonId)), "en");
-        drain();
-        interaction.currentSelectionId = nextInteractionId();
-        interaction.selectionValue = "LEGACY";
+        interaction.chooseSetting("MUSIC");
+        interaction.clickSetting("open:PANEL_MODE");
         int edits = interaction.hookEdits;
         interaction.delayAcks = true;
-        handler.handleStringSelectInteraction(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
-                discord.jda, 4, interaction.selection()), "en");
+        interaction.chooseSetting("LEGACY");
         assertEquals(MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
         assertEquals(edits, interaction.hookEdits);
-        if (ackSucceeds) interaction.ackCompleted.accept(interaction.hook);
-        else interaction.ackFailed.accept(new IllegalStateException("simulated ACK failure"));
+        switch (outcome) {
+            case ACK_FAILED -> interaction.ackFailed.accept(new IllegalStateException("simulated ACK failure"));
+            case PERMISSION_REVOKED -> {
+                interaction.ackCompleted.accept(interaction.hook);
+                interaction.manager = false;
+            }
+            case SETTINGS_CHANGED -> {
+                settings.updateSettings(1, current -> current.withWelcome(current.getWelcome().withEnabled(true)));
+                interaction.ackCompleted.accept(interaction.hook);
+            }
+            case SAVED -> interaction.ackCompleted.accept(interaction.hook);
+        }
         drain();
-        assertEquals(ackSucceeds ? MusicPanelMode.LEGACY : MusicPanelMode.MODERN, settings.getMusic(1).getPanelMode());
-        assertEquals(edits + (ackSucceeds ? 1 : 0), interaction.hookEdits);
+        assertEquals(outcome == SettingsSaveOutcome.SAVED ? MusicPanelMode.LEGACY : MusicPanelMode.MODERN,
+                settings.getMusic(1).getPanelMode());
         assertEquals(panelId, interaction.menuId.split(":", 4)[2]);
-        if (ackSucceeds) {
+        if (outcome == SettingsSaveOutcome.SAVED || outcome == SettingsSaveOutcome.SETTINGS_CHANGED) {
+            assertEquals(edits + 1, interaction.hookEdits);
             assertTrue(interaction.rows.getFirst().getComponents().getFirst().asStringSelectMenu().getOptions().stream()
                     .anyMatch(option -> option.isDefault() && "MUSIC".equals(option.getValue())));
+        } else {
+            assertEquals(edits, interaction.hookEdits);
         }
-        assertEquals(0, interaction.panelErrors);
+        if (outcome == SettingsSaveOutcome.SETTINGS_CHANGED) {
+            assertTrue(settings.getWelcome(1).isEnabled());
+            assertEquals(owner.i18nService().t("en", "settings.panel.changed"), interaction.settingsEmbed.getDescription());
+        }
+        if (outcome == SettingsSaveOutcome.PERMISSION_REVOKED) {
+            assertEquals(1, interaction.panelErrors);
+            assertTrue(interaction.settingsFeedback.contains("Manage Server"));
+        } else {
+            assertEquals(0, interaction.panelErrors);
+        }
         assertTrue(discord.creates.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void settingsPanelIncludesInteractionReferenceOnRenderOrDeliveryFailure(boolean failBeforeDelivery) {
+        var interaction = new PlaybackInteraction("");
+        interaction.settingsEditFailure = new IllegalStateException("simulated settings panel failure");
+        interaction.failSettingsEditBeforeDelivery = failBeforeDelivery;
+        interaction.openSettings();
+
+        assertEquals(owner.i18nService().t("en", "settings.panel.failed", Map.of("id", Long.toString(interaction.slashId))),
+                interaction.settingsFeedback);
+        assertEquals(1, interaction.panelErrors);
+    }
+
+    @Test
+    void settingsResetRequiresConfirmationOnTheOriginalPanel() {
+        var interaction = new PlaybackInteraction("");
+        settings.updateSettings(1, current -> current.withMusic(current.getMusic().withPanelMode(MusicPanelMode.LEGACY)));
+        interaction.openSettings();
+        String panelId = interaction.menuId.split(":", 4)[2];
+
+        interaction.clickSetting("open:RESET");
+        interaction.chooseSetting("music");
+        interaction.clickSetting("cancel");
+        assertEquals(MusicPanelMode.LEGACY, settings.getMusic(1).getPanelMode());
+        interaction.clickSetting("open:RESET");
+        interaction.chooseSetting("music");
+        assertEquals(MusicPanelMode.LEGACY, settings.getMusic(1).getPanelMode());
+        interaction.clickSetting("confirm");
+        assertEquals(owner.runtimeConfigSnapshot().getDefaultMusic().getPanelMode(), settings.getMusic(1).getPanelMode());
+        assertEquals(panelId, interaction.menuId.split(":", 4)[2]);
+    }
+
+    @Test
+    void settingsLanguageSynchronizesWithTheDashboardApiAndSurvivesReload() throws IOException {
+        var interaction = new PlaybackInteraction("");
+        discord.dashboardMember = interaction.member;
+        var web = new WebControlServer(discord.jda, music, settings, owner.moderationService(), null, owner.shortUrlService(),
+                () -> new WebSettings(false, 60000, "https://example.com", 60, "", "", ""),
+                null, directory::toString, owner.i18nService());
+        try {
+            web.sessionManager().sessions().put("test-session", new WebSessionManager.WebSession(
+                    "42", "manager", "", "", "csrf", System.currentTimeMillis() + 60_000));
+            var api = new GuildSettingsWebService(web);
+            assertEquals("en", dashboardSettings(api, "GET", "/general", null).getString("language"));
+            interaction.openSettings();
+            String panelId = interaction.menuId.split(":", 4)[2];
+            interaction.chooseSetting("LANGUAGES");
+            interaction.clickSetting("open:LANGUAGE");
+            interaction.chooseSetting("zh-TW");
+            assertEquals("zh-TW", dashboardSettings(api, "GET", "/general", null).getString("language"));
+            assertEquals(owner.i18nService().t("zh-TW", "settings.panel.title") + " · "
+                    + owner.i18nService().t("zh-TW", "settings.info_language"), interaction.settingsEmbed.getTitle());
+
+            assertEquals("zh-CN", dashboardSettings(api, "POST", "", "{\"language\":\"zh-CN\"}").getString("language"));
+            assertEquals("zh-CN", settings.reload(1).getLanguage());
+            interaction.clickSetting("refresh");
+            assertEquals(panelId, interaction.menuId.split(":", 4)[2]);
+            assertEquals(owner.i18nService().t("zh-CN", "settings.panel.title") + " · "
+                    + owner.i18nService().t("zh-CN", "settings.info_language"), interaction.settingsEmbed.getTitle());
+        } finally {
+            web.shutdown();
+        }
+    }
+
+    private static DataObject dashboardSettings(GuildSettingsWebService api, String method, String path, String body) throws IOException {
+        var exchange = new TestHttpExchange(method, "/api/guild/1/settings" + path,
+                body == null ? null : body.getBytes(StandardCharsets.UTF_8))
+                .header("Cookie", "norule_session=test-session").header("X-CSRF-Token", "csrf");
+        api.handleApiGuildRoute(exchange);
+        assertEquals(200, exchange.responseCode(), exchange.responseBodyUtf8());
+        return DataObject.fromJson(exchange.responseBodyUtf8());
     }
 
     @ParameterizedTest
@@ -1416,8 +1509,10 @@ class MusicPanelLifecycleTest {
                         m.getName().equals("getIdLong") ? 900L : null);
         final AudioManager audio = proxy(AudioManager.class, (o, m, a) ->
                 m.getName().equals("getConnectedChannel") && connected ? voice : null);
+        Member dashboardMember;
         final Guild guild = proxy(Guild.class, (o, m, a) -> switch (m.getName()) {
             case "getIdLong" -> 1L;
+            case "getMemberById" -> dashboardMember;
             case "getSelfMember" -> self;
             case "getTextChannelById" -> channels.get(((Number) a[0]).longValue());
             case "getVoiceChannelById" -> voices.get(((Number) a[0]).longValue());
@@ -1428,7 +1523,11 @@ class MusicPanelLifecycleTest {
             case "getName" -> "Test guild";
             default -> null;
         });
-        final JDA jda = proxy(JDA.class, (o, m, a) -> m.getName().equals("getGuildById") ? guild : null);
+        final JDA jda = proxy(JDA.class, (o, m, a) -> switch (m.getName()) {
+            case "getGuildById" -> guild;
+            case "getStatus" -> JDA.Status.CONNECTED;
+            default -> null;
+        });
 
         Discord() { for (long id : List.of(10L, 20L, 30L)) channels.put(id, channel(id)); }
 
@@ -1546,6 +1645,11 @@ class MusicPanelLifecycleTest {
         Consumer<Throwable> ackFailed;
         int hookEdits;
         int panelErrors;
+        boolean manager = true;
+        boolean failSettingsEditBeforeDelivery;
+        RuntimeException settingsEditFailure;
+        String settingsFeedback;
+        MessageEmbed settingsEmbed;
         final User user = proxy(User.class, (o, m, a) -> m.getName().equals("getIdLong") ? 42L : "Requester");
         final net.dv8tion.jda.api.entities.GuildVoiceState voiceState = proxy(
                 net.dv8tion.jda.api.entities.GuildVoiceState.class, (o, m, a) -> discord.voice);
@@ -1553,7 +1657,7 @@ class MusicPanelLifecycleTest {
                 (o, m, a) -> switch (m.getName()) {
                     case "getVoiceState" -> voiceState;
                     case "getIdLong" -> 42L;
-                    case "hasPermission" -> true;
+                    case "hasPermission" -> manager;
                     default -> "Requester";
                 });
         final net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion channel = proxy(
@@ -1567,12 +1671,45 @@ class MusicPanelLifecycleTest {
                 net.dv8tion.jda.api.interactions.InteractionHook.class, (o, m, a) -> {
                     if (m.getName().equals("isExpired")) return false;
                     if (m.getName().equals("getExpirationTimestamp")) return System.currentTimeMillis() + 900_000;
-                    if (m.getName().equals("sendMessage")) panelErrors++;
+                    if (m.getName().equals("sendMessage")) {
+                        panelErrors++;
+                        if (a[0] instanceof String message) settingsFeedback = message;
+                    }
                     if (m.getName().startsWith("editOriginal")) hookEdits++;
+                    if (m.getName().equals("editOriginalEmbeds") && a[0] instanceof MessageEmbed[] embeds && embeds.length > 0) {
+                        if (settingsEditFailure != null && failSettingsEditBeforeDelivery) throw settingsEditFailure;
+                        settingsEmbed = embeds[0];
+                        return action(m.getReturnType(), settingsMessage(), settingsEditFailure);
+                    }
                     return action(m.getReturnType(), settingsMessage());
                 });
 
         PlaybackInteraction(String query) { this.query = query; }
+
+        void openSettings() {
+            owner.settingsCommandHandler().handleSettings(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
+                    discord.jda, 1, slash()), "en");
+        }
+
+        void chooseSetting(String value) {
+            currentSelectionId = nextInteractionId();
+            selectionValue = value;
+            owner.settingsCommandHandler().handleStringSelectInteraction(
+                    new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(discord.jda, 2, selection()),
+                    owner.lang(1));
+            drain();
+        }
+
+        void clickSetting(String action) {
+            currentSelectionId = nextInteractionId();
+            String id = rows.stream().flatMap(row -> row.getComponents().stream())
+                    .filter(Button.class::isInstance).map(Button.class::cast).map(Button::getCustomId)
+                    .filter(buttonId -> buttonId != null && buttonId.endsWith(":" + action)).findFirst().orElseThrow();
+            owner.settingsCommandHandler().handleButtonInteraction(
+                    new net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent(discord.jda, 3, settingsButton(id)),
+                    owner.lang(1));
+            drain();
+        }
 
         net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction slash() {
             return proxy(net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction.class, this::interaction);
@@ -1615,8 +1752,12 @@ class MusicPanelLifecycleTest {
             };
         }
 
-        @SuppressWarnings("unchecked")
         Object action(Class<?> type, Object result) {
+            return action(type, result, null);
+        }
+
+        @SuppressWarnings("unchecked")
+        Object action(Class<?> type, Object result, RuntimeException failure) {
             return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (o, m, a) -> {
                 if (m.getName().equals("setComponents") && a[0] instanceof List<?>) {
                     rows = (List<ActionRow>) a[0];
@@ -1631,6 +1772,10 @@ class MusicPanelLifecycleTest {
                 }
                 if (m.getName().equals("setEphemeral")) assertEquals(true, a[0]);
                 if (m.getName().equals("queue")) {
+                    if (failure != null) {
+                        ((Consumer<Throwable>) a[1]).accept(failure);
+                        return null;
+                    }
                     if (result == hook && delayAcks) {
                         ackCompleted = (Consumer<Object>) a[0];
                         ackFailed = (Consumer<Throwable>) a[1];

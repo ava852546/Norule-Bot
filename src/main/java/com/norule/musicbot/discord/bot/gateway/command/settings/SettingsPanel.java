@@ -3,6 +3,7 @@ package com.norule.musicbot.discord.bot.gateway.command.settings;
 import com.norule.musicbot.ModerationService;
 import com.norule.musicbot.config.GuildSettingsService;
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
 import com.norule.musicbot.discord.bot.service.wordchain.WordChainStateRepository.WordChainWriteException;
 import com.norule.musicbot.domain.wordchain.WordChainStatusSnapshot;
 import net.dv8tion.jda.api.Permission;
@@ -88,7 +89,7 @@ final class SettingsPanel {
         }
         event.deferReply(true).deadline(ackDeadline(event)).queue(hook -> {
             try {
-                show(session, session.screen, event.getGuild(), hook, null, true);
+                show(session, session.screen, event, lang, hook, null, true);
             } catch (RuntimeException failure) {
                 sessions.remove(session.token, session);
                 feedback(hook, unexpected(event, lang, failure));
@@ -323,7 +324,7 @@ final class SettingsPanel {
 
     private <T extends IMessageEditCallback & IReplyCallback> void transition(T event, SettingsSession session, String lang,
                                                                               Supplier<SettingsSession.Screen> next) {
-        acknowledge(event, session, lang, hook -> show(session, next.get(), event.getGuild(), hook, null, false));
+        acknowledge(event, session, lang, hook -> show(session, next.get(), event, lang, hook, null, false));
     }
 
     private <T extends IMessageEditCallback & IReplyCallback> void save(T event, SettingsSession session, String lang,
@@ -340,7 +341,7 @@ final class SettingsPanel {
             work.whenComplete((notice, failure) -> {
                 try {
                     String message = failure == null ? notice : failureMessage(event, lang, failure);
-                    show(session, next, event.getGuild(), hook, message, false);
+                    show(session, next, event, lang, hook, message, false);
                 } catch (RuntimeException renderFailure) {
                     release(session);
                     feedback(hook, unexpected(event, lang, renderFailure));
@@ -370,7 +371,7 @@ final class SettingsPanel {
         }, failure -> release(session));
     }
 
-    private void show(SettingsSession session, SettingsSession.Screen next, Guild guild, InteractionHook hook,
+    private void show(SettingsSession session, SettingsSession.Screen next, IReplyCallback event, String requestLanguage, InteractionHook hook,
                       String notice, boolean opening) {
         CompletableFuture<WordChainStatusSnapshot> status = next.page() == SettingsPage.WORD_CHAIN
                 ? changes.wordStatus(session.guildId).copy().orTimeout(5, TimeUnit.SECONDS)
@@ -380,7 +381,7 @@ final class SettingsPanel {
                 if (failure != null) LOGGER.warn("Could not read word chain settings for guild {}", session.guildId);
                 var settings = owner.settingsService().getSettings(session.guildId);
                 String lang = settings.getLanguage();
-                var rendered = view.render(session, next, guild, settings, word, lang, notice);
+                var rendered = view.render(session, next, event.getGuild(), settings, word, lang, notice);
                 hook.editOriginalEmbeds(rendered.embed()).setComponents(rendered.rows())
                         .setAllowedMentions(java.util.List.of()).deadline(System.currentTimeMillis() + 10_000)
                         .queue(message -> {
@@ -394,13 +395,14 @@ final class SettingsPanel {
                         }, error -> {
                             if (opening) sessions.remove(session.token, session);
                             release(session);
-                            LOGGER.warn("Could not update settings panel for guild {} ({})", session.guildId, error.getClass().getSimpleName());
+                            LOGGER.warn("Could not update settings panel: guildId={} id={} reason={}", session.guildId,
+                                    event.getId(), DeferredInteractionResponse.failureReason(error, false));
+                            feedback(hook, errorReference(event, lang));
                         });
             } catch (RuntimeException error) {
                 if (opening) sessions.remove(session.token, session);
                 release(session);
-                feedback(hook, view.text(owner.lang(session.guildId), "general.interaction_failed"));
-                LOGGER.error("Could not render settings panel for guild {}", session.guildId, error);
+                feedback(hook, unexpected(event, requestLanguage, error));
             }
         });
     }
@@ -443,11 +445,18 @@ final class SettingsPanel {
 
     private String unexpected(IReplyCallback event, String lang, Throwable failure) {
         LOGGER.error("Settings interaction failed: id={}", event.getId(), failure);
+        return errorReference(event, lang);
+    }
+
+    private String errorReference(IReplyCallback event, String lang) {
         return view.translate(lang, PANEL + "failed", Map.of("id", event.getId()));
     }
 
     private static void feedback(InteractionHook hook, String message) {
-        hook.sendMessage(message).setEphemeral(true).queue(ignored -> {}, ignored -> {});
+        if (hook.isExpired()) return;
+        hook.sendMessage(message).setEphemeral(true).setAllowedMentions(java.util.List.of())
+                .deadline(Math.min(hook.getExpirationTimestamp(), System.currentTimeMillis() + 10_000))
+                .queue(ignored -> {}, ignored -> {});
     }
 
     private static void release(SettingsSession session) {

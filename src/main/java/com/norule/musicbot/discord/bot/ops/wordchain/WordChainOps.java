@@ -57,6 +57,10 @@ public final class WordChainOps {
         return wordChainService.disable(guildId);
     }
 
+    public CompletableFuture<Boolean> setEnabledIfChannelUnchanged(long guildId, boolean enabled, Long expectedChannelId) {
+        return wordChainService.setEnabledIfChannelUnchanged(guildId, enabled, expectedChannelId);
+    }
+
     public CompletableFuture<WordChainStatusSnapshot> reset(long guildId) {
         return wordChainService.reset(guildId);
     }

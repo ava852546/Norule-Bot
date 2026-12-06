@@ -6,6 +6,7 @@ import com.norule.musicbot.domain.wordchain.DictionaryLookupResult;
 import com.norule.musicbot.domain.wordchain.WordChainLeaderboardEntry;
 import com.norule.musicbot.domain.wordchain.WordChainPlayerStatsSnapshot;
 import com.norule.musicbot.domain.wordchain.WordChainProcessResult;
+import com.norule.musicbot.domain.wordchain.WordChainState;
 import com.norule.musicbot.domain.wordchain.WordChainStatusSnapshot;
 import com.norule.musicbot.domain.wordchain.WordChainValidationResult;
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,6 +31,48 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class WordChainServiceTest {
+
+    @Test
+    void queuedTogglesCannotOverwriteAChangedChannelOrItsProgress(@TempDir Path dir) throws Exception {
+        var lookup = new CompletableFuture<DictionaryLookupResult>();
+        var repository = new WordChainStateRepository(dir);
+        var service = new WordChainService(repository, new DictionaryApiService(word -> lookup));
+        var observed = service.setChannel(1L, 10L).join();
+
+        var oldMessage = service.processMessage(1L, 10L, "apple");
+        var changeChannel = service.setChannel(1L, 20L);
+        var newMessage = service.processMessage(1L, 20L, "lemon");
+        var enable = service.setEnabledIfChannelUnchanged(1L, true, observed.channelId());
+        var disable = service.setEnabledIfChannelUnchanged(1L, false, observed.channelId());
+        lookup.complete(DictionaryLookupResult.FOUND);
+
+        assertEquals(WordChainValidationResult.OK, oldMessage.get(2, TimeUnit.SECONDS).result());
+        assertEquals(20L, changeChannel.get(2, TimeUnit.SECONDS).channelId());
+        assertEquals(WordChainValidationResult.OK, newMessage.get(2, TimeUnit.SECONDS).result());
+        assertFalse(enable.get(2, TimeUnit.SECONDS));
+        assertFalse(disable.get(2, TimeUnit.SECONDS));
+        assertTrue(service.setEnabledIfChannelUnchanged(1L, true, 20L).join());
+        var persisted = repository.load(1L);
+        assertTrue(persisted.isEnabled());
+        assertEquals(20L, persisted.getChannelId());
+        assertEquals("lemon", persisted.getLastWord());
+        assertEquals(1, persisted.getChainCount());
+    }
+
+    @Test
+    void togglesWithAnUnchangedChannelKeepTheExistingEnableAndDisableSemantics(@TempDir Path dir) {
+        var repository = new WordChainStateRepository(dir);
+        repository.save(1L, new WordChainState(false, 10L, "", 0, Set.of(), Map.of()));
+        var service = new WordChainService(repository, new DictionaryApiService(new FakeGateway()));
+
+        assertTrue(service.setEnabledIfChannelUnchanged(1L, true, 10L).join());
+        assertTrue(repository.load(1L).isEnabled());
+        assertEquals(10L, repository.load(1L).getChannelId());
+        assertTrue(service.setEnabledIfChannelUnchanged(1L, false, 10L).join());
+        assertFalse(repository.load(1L).isEnabled());
+        assertNull(repository.load(1L).getChannelId());
+        assertFalse(service.setEnabledIfChannelUnchanged(1L, true, null).join());
+    }
 
     @Test
     void failedSettingsWritePreservesStateAndReleasesTheGuildQueue(@TempDir Path dir) throws Exception {

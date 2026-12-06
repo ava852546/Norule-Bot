@@ -71,11 +71,14 @@ final class SettingsChanges {
         if (form == SettingsForm.WORD_ENABLED) {
             return wordStatus(id).thenCompose(word -> {
                 if (word == null) throw reject(lang, "settings.panel.unavailable");
-                if (word.enabled() == enabled) return saved(lang);
-                if (!enabled) return owner.wordChainOps().disable(id).thenCompose(ignored -> saved(lang));
-                if (word.channelId() == null) throw reject(lang, "settings.word_chain_channel_required");
-                validateTextChannel(guild, word.channelId(), lang, false);
-                return owner.wordChainOps().setChannel(id, word.channelId()).thenCompose(ignored -> saved(lang));
+                if (enabled && !word.enabled()) {
+                    if (word.channelId() == null) throw reject(lang, "settings.word_chain_channel_required");
+                    validateTextChannel(guild, word.channelId(), lang, false);
+                }
+                return owner.wordChainOps().setEnabledIfChannelUnchanged(id, enabled, word.channelId()).thenCompose(applied -> {
+                    if (!applied) throw reject(lang, "settings.panel.changed");
+                    return saved(lang);
+                });
             });
         }
         update(id, version, lang, s -> {
