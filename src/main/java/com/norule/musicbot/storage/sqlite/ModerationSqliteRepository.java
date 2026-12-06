@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -166,8 +168,7 @@ public final class ModerationSqliteRepository {
             return;
         }
         long now = System.currentTimeMillis();
-        try (Connection connection = database.open()) {
-            connection.setAutoCommit(false);
+        database.write("moderation", "replaceGuildOrThrow", Priority.HIGH, connection -> {
             try (PreparedStatement upsert = connection.prepareStatement("""
                     INSERT INTO moderation_guild_state (
                         guild_id, duplicate_enabled, chain_enabled, chain_channel_id, chain_next, chain_last_user_id, chain_highest, updated_at
@@ -232,12 +233,9 @@ public final class ModerationSqliteRepository {
                 }
                 insertContributor.executeBatch();
 
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
             }
-        }
+            return null;
+        });
     }
 
     public void appendAction(long guildId,
@@ -250,20 +248,24 @@ public final class ModerationSqliteRepository {
         if (guildId <= 0L || userId <= 0L || actionType == null || actionType.isBlank()) {
             return;
         }
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement("""
-                     INSERT INTO moderation_actions (
-                         guild_id, user_id, moderator_user_id, action_type, reason, result, created_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                     """)) {
-            statement.setLong(1, guildId);
-            statement.setLong(2, userId);
-            statement.setString(3, moderatorUserId == null ? "" : String.valueOf(moderatorUserId));
-            statement.setString(4, actionType.trim().toUpperCase());
-            statement.setString(5, reason == null ? "" : reason);
-            statement.setString(6, result == null ? "" : result);
-            statement.setLong(7, Math.max(0L, createdAtMillis));
-            statement.executeUpdate();
+        try {
+            database.write("moderation", "appendAction", Priority.HIGH, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement("""
+                      INSERT INTO moderation_actions (
+                          guild_id, user_id, moderator_user_id, action_type, reason, result, created_at
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                      """)) {
+                    statement.setLong(1, guildId);
+                    statement.setLong(2, userId);
+                    statement.setString(3, moderatorUserId == null ? "" : String.valueOf(moderatorUserId));
+                    statement.setString(4, actionType.trim().toUpperCase());
+                    statement.setString(5, reason == null ? "" : reason);
+                    statement.setString(6, result == null ? "" : result);
+                    statement.setLong(7, Math.max(0L, createdAtMillis));
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (Exception ignored) {
         }
     }

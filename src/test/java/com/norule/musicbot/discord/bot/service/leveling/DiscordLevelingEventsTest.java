@@ -99,12 +99,15 @@ class DiscordLevelingEventsTest {
         var database = new SqliteDatabase(temp.resolve("voice.db"));
         var repository = new LevelingSqliteRepository(database);
         repository.saveSettings(GUILD, ADMIN, 0, settings(1, 100_000, 1, Set.of()), clock.instant());
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.executeUpdate("""
-                    CREATE TRIGGER reject_voice_settings BEFORE UPDATE ON level_settings
-                    BEGIN SELECT RAISE(ABORT, 'simulated settings write failure'); END
-                    """);
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                        CREATE TRIGGER reject_voice_settings BEFORE UPDATE ON level_settings
+                        BEGIN SELECT RAISE(ABORT, 'simulated settings write failure'); END
+                        """);
+            }
+            return null;
+        });
         var leveling = new LevelingService(repository, clock);
         try (var events = new DiscordLevelingEvents(leveling, clock, () -> null, ignored -> "en")) {
             events.ready(discord.jda);
@@ -117,9 +120,12 @@ class DiscordLevelingEventsTest {
                 assertEquals(0, repository.rank(GUILD, 1).profile().voiceXp());
             }
 
-            try (var connection = database.open(); var statement = connection.createStatement()) {
-                statement.executeUpdate("DROP TRIGGER reject_voice_settings");
-            }
+            database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+                try (var statement = connection.createStatement()) {
+                    statement.executeUpdate("DROP TRIGGER reject_voice_settings");
+                }
+                return null;
+            });
             clock.atSecond(75);
             update(leveling, settings(2, 100_000, 1, Set.of()));
             assertEquals(2, repository.settings(GUILD).revision());

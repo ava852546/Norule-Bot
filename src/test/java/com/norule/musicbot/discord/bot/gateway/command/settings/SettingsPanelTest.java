@@ -111,10 +111,13 @@ class SettingsPanelTest {
         var settingsDir = directory.resolve("guilds");
         var settings = new GuildSettingsService(settingsDir, config(), repository);
         var saved = settings.updateSettings(41L, s -> s.withLanguage("zh-CN"));
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("CREATE TRIGGER reject_settings_update BEFORE UPDATE ON guild_settings_snapshot "
-                    + "BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END");
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("CREATE TRIGGER reject_settings_update BEFORE UPDATE ON guild_settings_snapshot "
+                        + "BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END");
+            }
+            return null;
+        });
         assertThrows(GuildSettingsService.SettingsWriteException.class,
                 () -> settings.updateSettings(41L, s -> s.withLanguage("en")));
         assertSame(saved, settings.getSettings(41L));

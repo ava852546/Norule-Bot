@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -121,65 +123,62 @@ public final class TicketSqliteRepository {
     }
 
     public void replaceGuild(long guildId, Collection<StoredTicket> tickets) {
-        try (Connection connection = database.open()) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement clearTickets = connection.prepareStatement("DELETE FROM ticket_records WHERE guild_id = ?");
-                 PreparedStatement clearParticipants = connection.prepareStatement("DELETE FROM ticket_participants WHERE guild_id = ?");
-                 PreparedStatement insertTicket = connection.prepareStatement("""
-                         INSERT INTO ticket_records (
-                             guild_id, channel_id, owner_id, type_label, summary, opened_at, last_interaction_at,
-                             closed, closed_at, close_reason, closed_by_user_id, transcript_path
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                         """);
-                 PreparedStatement insertParticipant = connection.prepareStatement("""
-                         INSERT INTO ticket_participants (guild_id, channel_id, user_id)
-                         VALUES (?, ?, ?)
-                         """)) {
-                clearTickets.setLong(1, guildId);
-                clearTickets.executeUpdate();
-                clearParticipants.setLong(1, guildId);
-                clearParticipants.executeUpdate();
+        try {
+            database.write("ticket", "replaceGuild", Priority.CRITICAL, connection -> {
+                try (PreparedStatement clearTickets = connection.prepareStatement("DELETE FROM ticket_records WHERE guild_id = ?");
+                     PreparedStatement clearParticipants = connection.prepareStatement("DELETE FROM ticket_participants WHERE guild_id = ?");
+                     PreparedStatement insertTicket = connection.prepareStatement("""
+                             INSERT INTO ticket_records (
+                                 guild_id, channel_id, owner_id, type_label, summary, opened_at, last_interaction_at,
+                                 closed, closed_at, close_reason, closed_by_user_id, transcript_path
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             """);
+                     PreparedStatement insertParticipant = connection.prepareStatement("""
+                             INSERT INTO ticket_participants (guild_id, channel_id, user_id)
+                             VALUES (?, ?, ?)
+                             """)) {
+                    clearTickets.setLong(1, guildId);
+                    clearTickets.executeUpdate();
+                    clearParticipants.setLong(1, guildId);
+                    clearParticipants.executeUpdate();
 
-                if (tickets != null) {
-                    for (StoredTicket ticket : tickets) {
-                        if (ticket == null || ticket.channelId() <= 0L || ticket.ownerId() <= 0L) {
-                            continue;
-                        }
-                        insertTicket.setLong(1, guildId);
-                        insertTicket.setLong(2, ticket.channelId());
-                        insertTicket.setLong(3, ticket.ownerId());
-                        insertTicket.setString(4, safeText(ticket.typeLabel()));
-                        insertTicket.setString(5, safeText(ticket.summary()));
-                        insertTicket.setLong(6, Math.max(0L, ticket.openedAt()));
-                        insertTicket.setLong(7, Math.max(0L, ticket.lastInteractionAt()));
-                        insertTicket.setInt(8, ticket.closed() ? 1 : 0);
-                        insertTicket.setLong(9, Math.max(0L, ticket.closedAt()));
-                        insertTicket.setString(10, safeText(ticket.closeReason()));
-                        insertTicket.setString(11, ticket.closedByUserId() == null ? "" : String.valueOf(ticket.closedByUserId()));
-                        insertTicket.setString(12, safeText(ticket.transcriptPath()));
-                        insertTicket.addBatch();
+                    if (tickets != null) {
+                        for (StoredTicket ticket : tickets) {
+                            if (ticket == null || ticket.channelId() <= 0L || ticket.ownerId() <= 0L) {
+                                continue;
+                            }
+                            insertTicket.setLong(1, guildId);
+                            insertTicket.setLong(2, ticket.channelId());
+                            insertTicket.setLong(3, ticket.ownerId());
+                            insertTicket.setString(4, safeText(ticket.typeLabel()));
+                            insertTicket.setString(5, safeText(ticket.summary()));
+                            insertTicket.setLong(6, Math.max(0L, ticket.openedAt()));
+                            insertTicket.setLong(7, Math.max(0L, ticket.lastInteractionAt()));
+                            insertTicket.setInt(8, ticket.closed() ? 1 : 0);
+                            insertTicket.setLong(9, Math.max(0L, ticket.closedAt()));
+                            insertTicket.setString(10, safeText(ticket.closeReason()));
+                            insertTicket.setString(11, ticket.closedByUserId() == null ? "" : String.valueOf(ticket.closedByUserId()));
+                            insertTicket.setString(12, safeText(ticket.transcriptPath()));
+                            insertTicket.addBatch();
 
-                        if (ticket.participants() != null) {
-                            for (Long userId : ticket.participants()) {
-                                if (userId == null || userId <= 0L) {
-                                    continue;
+                            if (ticket.participants() != null) {
+                                for (Long userId : ticket.participants()) {
+                                    if (userId == null || userId <= 0L) {
+                                        continue;
+                                    }
+                                    insertParticipant.setLong(1, guildId);
+                                    insertParticipant.setLong(2, ticket.channelId());
+                                    insertParticipant.setLong(3, userId);
+                                    insertParticipant.addBatch();
                                 }
-                                insertParticipant.setLong(1, guildId);
-                                insertParticipant.setLong(2, ticket.channelId());
-                                insertParticipant.setLong(3, userId);
-                                insertParticipant.addBatch();
                             }
                         }
                     }
+                    insertTicket.executeBatch();
+                    insertParticipant.executeBatch();
                 }
-                insertTicket.executeBatch();
-                insertParticipant.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-            } finally {
-                connection.setAutoCommit(true);
-            }
+                return null;
+            });
         } catch (Exception ignored) {
         }
     }

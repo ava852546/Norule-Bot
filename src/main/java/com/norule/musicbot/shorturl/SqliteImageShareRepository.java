@@ -1,14 +1,16 @@
 package com.norule.musicbot.shorturl;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import com.norule.musicbot.domain.shorturl.ImageShare;
 import com.norule.musicbot.domain.shorturl.MediaBlob;
 import com.norule.musicbot.domain.shorturl.MediaOwnerType;
 import com.norule.musicbot.domain.shorturl.MediaStorageState;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -65,29 +67,16 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     private static final String INCREMENT_VIEW_METRICS = "UPDATE short_url_images SET view_count = view_count + 1, last_accessed_at = ? WHERE code = ?";
     private static final String SELECT_VIEW_COUNT = "SELECT view_count FROM short_url_images WHERE code = ?";
 
-    private final String jdbcUrl;
+    private final SqliteDatabase database;
 
     public SqliteImageShareRepository(Path dbFilePath) {
-        try {
-            Class.forName("org.sqlite.JDBC");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("SQLite JDBC driver not found (org.sqlite.JDBC)", e);
-        }
-        try {
-            Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to prepare image-share sqlite directory", e);
-        }
-        this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize() + "?foreign_keys=on";
+        this.database = new SqliteDatabase(dbFilePath);
         initializeSchema();
     }
 
     @Override
     public boolean isCodeInUseIgnoreCase(String code) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(
                      "SELECT 1 FROM short_url_images WHERE LOWER(code) = LOWER(?)")) {
             statement.setString(1, code);
@@ -101,7 +90,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public ImageShare findByCode(String code) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SELECT_BY_CODE)) {
             statement.setString(1, code);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -118,7 +107,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
             return List.of();
         }
         List<ImageShare> matches = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SELECT_ACTIVE_BY_CONTENT_HASH)) {
             statement.setString(1, contentHash);
             statement.setLong(2, nowMillis);
@@ -139,7 +128,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "SELECT " + SELECT_FIELDS + " FROM short_url_images"
                 + " WHERE owner_type = ? AND owner_id = ? AND blob_id = ?"
                 + " AND expires_at > ? AND storage_state = 'ACTIVE' ORDER BY created_at DESC LIMIT 1";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, (ownerType == null ? MediaOwnerType.ANONYMOUS_DEVICE : ownerType).name());
             statement.setString(2, ownerId == null ? "" : ownerId);
@@ -171,7 +160,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "SELECT " + SELECT_FIELDS
                 + " FROM short_url_images WHERE owner_type = 'DISCORD_USER' AND owner_id = ?"
                 + statusClause + " ORDER BY created_at DESC LIMIT ? OFFSET ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             int index = 1;
             statement.setString(index++, ownerUserId);
@@ -203,7 +192,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
                 : " AND (expires_at <= ? OR storage_state <> 'ACTIVE')";
         String sql = "SELECT COUNT(*) FROM short_url_images"
                 + " WHERE owner_type = 'DISCORD_USER' AND owner_id = ?" + statusClause;
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, ownerUserId);
             if (active != null) {
@@ -219,10 +208,14 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public void save(ImageShare imageShare) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(INSERT)) {
-            bindInsert(statement, imageShare);
-            statement.executeUpdate();
+        try {
+            database.write("media", "save", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(INSERT)) {
+                    bindInsert(statement, imageShare);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save image share", e);
         }
@@ -230,10 +223,13 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public boolean saveIfAbsent(ImageShare imageShare) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(INSERT)) {
-            bindInsert(statement, imageShare);
-            return statement.executeUpdate() == 1;
+        try {
+            return database.write("media", "saveIfAbsent", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(INSERT)) {
+                    bindInsert(statement, imageShare);
+                    return statement.executeUpdate() == 1;
+                }
+            });
         } catch (SQLException e) {
             if (e.getErrorCode() == 19 || "23000".equals(e.getSQLState())) {
                 return false;
@@ -244,10 +240,14 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public void update(ImageShare imageShare) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(UPDATE)) {
-            bindUpdate(statement, imageShare);
-            statement.executeUpdate();
+        try {
+            database.write("media", "update", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(UPDATE)) {
+                    bindUpdate(statement, imageShare);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update image share", e);
         }
@@ -257,12 +257,15 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     public boolean deleteOwned(String code, String ownerId, long createdAt) {
         String sql = "DELETE FROM short_url_images WHERE code = ? AND owner_type = 'DISCORD_USER'"
                 + " AND owner_id = ? AND created_at = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, code);
-            statement.setString(2, ownerId);
-            statement.setLong(3, createdAt);
-            return statement.executeUpdate() == 1;
+        try {
+            return database.write("media", "deleteOwned", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, code);
+                    statement.setString(2, ownerId);
+                    statement.setLong(3, createdAt);
+                    return statement.executeUpdate() == 1;
+                }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to permanently delete owned media share", e);
         }
@@ -270,10 +273,14 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public void deleteByCode(String code) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(DELETE_BY_CODE)) {
-            statement.setString(1, code);
-            statement.executeUpdate();
+        try {
+            database.write("media", "deleteByCode", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(DELETE_BY_CODE)) {
+                    statement.setString(1, code);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to delete image share", e);
         }
@@ -285,7 +292,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "SELECT " + SELECT_FIELDS + " FROM short_url_images"
                 + " WHERE blob_id IS NULL OR blob_id = 0"
                 + " ORDER BY CASE WHEN storage_state = 'ACTIVE' THEN 0 ELSE 1 END, created_at DESC LIMIT ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setInt(1, Math.max(1, limit));
             try (ResultSet rows = statement.executeQuery()) {
@@ -306,7 +313,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "SELECT " + qualifiedFields + " FROM short_url_images s"
                 + " JOIN media_blobs b ON b.id = s.blob_id"
                 + " WHERE s.storage_name <> b.storage_name LIMIT ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setInt(1, Math.max(1, limit));
             try (ResultSet rows = statement.executeQuery()) {
@@ -327,12 +334,16 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     public void attachBlob(String code, long blobId, String sha256) {
         String sql = "UPDATE short_url_images SET blob_id = ?, content_hash = ? WHERE code = ?"
                 + " AND (blob_id IS NULL OR blob_id = 0)";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, blobId);
-            statement.setString(2, sha256 == null ? "" : sha256);
-            statement.setString(3, code);
-            statement.executeUpdate();
+        try {
+            database.write("media", "attachBlob", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setLong(1, blobId);
+                    statement.setString(2, sha256 == null ? "" : sha256);
+                    statement.setString(3, code);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to attach media blob to image share", e);
         }
@@ -343,18 +354,22 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "UPDATE short_url_images SET blob_id = ?, content_hash = ?, storage_name = ?,"
                 + " content_type = ?, size_bytes = ?, storage_state = ?, archive_storage_name = ?,"
                 + " archived_at = ?, active_reuse_key = NULL WHERE blob_id = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, replacement.id());
-            statement.setString(2, replacement.sha256());
-            statement.setString(3, replacement.storageName());
-            statement.setString(4, replacement.contentType());
-            statement.setLong(5, replacement.sizeBytes());
-            statement.setString(6, replacement.storageState().name());
-            statement.setString(7, replacement.archiveStorageName());
-            statement.setLong(8, replacement.archivedAt());
-            statement.setLong(9, oldBlobId);
-            statement.executeUpdate();
+        try {
+            database.write("media", "replaceBlobReferences", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setLong(1, replacement.id());
+                    statement.setString(2, replacement.sha256());
+                    statement.setString(3, replacement.storageName());
+                    statement.setString(4, replacement.contentType());
+                    statement.setLong(5, replacement.sizeBytes());
+                    statement.setString(6, replacement.storageState().name());
+                    statement.setString(7, replacement.archiveStorageName());
+                    statement.setLong(8, replacement.archivedAt());
+                    statement.setLong(9, oldBlobId);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to migrate blob references", e);
         }
@@ -365,17 +380,21 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String sql = "UPDATE short_url_images SET storage_name = ?, content_type = ?, size_bytes = ?,"
                 + " storage_state = ?, archive_storage_name = ?, archived_at = ?"
                 + " WHERE code = ? AND blob_id = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, blob.storageName());
-            statement.setString(2, blob.contentType());
-            statement.setLong(3, blob.sizeBytes());
-            statement.setString(4, blob.storageState().name());
-            statement.setString(5, blob.archiveStorageName());
-            statement.setLong(6, blob.archivedAt());
-            statement.setString(7, code);
-            statement.setLong(8, blob.id());
-            statement.executeUpdate();
+        try {
+            database.write("media", "alignStorageWithBlob", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, blob.storageName());
+                    statement.setString(2, blob.contentType());
+                    statement.setLong(3, blob.sizeBytes());
+                    statement.setString(4, blob.storageState().name());
+                    statement.setString(5, blob.archiveStorageName());
+                    statement.setLong(6, blob.archivedAt());
+                    statement.setString(7, code);
+                    statement.setLong(8, blob.id());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to align migrated media storage metadata", e);
         }
@@ -385,7 +404,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     public boolean hasActiveShareForBlob(long blobId, long nowMillis) {
         String sql = "SELECT 1 FROM short_url_images WHERE blob_id = ?"
                 + " AND expires_at > ? AND storage_state = 'ACTIVE' LIMIT 1";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, blobId);
             statement.setLong(2, nowMillis);
@@ -399,7 +418,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public long countByBlobId(long blobId) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(
                      "SELECT COUNT(*) FROM short_url_images WHERE blob_id = ?")) {
             statement.setLong(1, blobId);
@@ -413,12 +432,16 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
 
     @Override
     public void releaseExpiredReuseKeys(long nowMillis) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(
-                     "UPDATE short_url_images SET active_reuse_key = NULL"
-                             + " WHERE expires_at <= ? OR storage_state <> 'ACTIVE'")) {
-            statement.setLong(1, nowMillis);
-            statement.executeUpdate();
+        try {
+            database.write("media", "releaseExpiredReuseKeys", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(
+                      "UPDATE short_url_images SET active_reuse_key = NULL"
+                              + " WHERE expires_at <= ? OR storage_state <> 'ACTIVE'")) {
+                    statement.setLong(1, nowMillis);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to release expired media share reuse keys", e);
         }
@@ -429,13 +452,17 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
                                           String archiveStorageName, long archivedAt) {
         String sql = "UPDATE short_url_images SET storage_state = ?, archive_storage_name = ?,"
                 + " archived_at = ? WHERE blob_id = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, state.name());
-            statement.setString(2, archiveStorageName == null ? "" : archiveStorageName);
-            statement.setLong(3, archivedAt);
-            statement.setLong(4, blobId);
-            statement.executeUpdate();
+        try {
+            database.write("media", "updateStorageStateForBlob", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, state.name());
+                    statement.setString(2, archiveStorageName == null ? "" : archiveStorageName);
+                    statement.setLong(3, archivedAt);
+                    statement.setLong(4, blobId);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to mirror media blob storage state", e);
         }
@@ -444,7 +471,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     @Override
     public List<ImageShare> findExpired(long nowMillis) {
         List<ImageShare> expired = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SELECT_EXPIRED)) {
             statement.setLong(1, nowMillis);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -466,7 +493,7 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
         String placeholders = String.join(",", java.util.Collections.nCopies(states.size(), "?"));
         String sql = "SELECT " + SELECT_FIELDS + " FROM short_url_images WHERE storage_state IN (" + placeholders + ")";
         List<ImageShare> matches = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             int index = 1;
             for (MediaStorageState state : states) {
@@ -494,48 +521,54 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
     }
 
     private long incrementViewCountInternal(String code, long lastAccessedAt, boolean updateLastAccessedAt) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
-            try (PreparedStatement update = connection.prepareStatement(
-                    updateLastAccessedAt ? INCREMENT_VIEW_METRICS : INCREMENT_VIEW_COUNT)) {
-                if (updateLastAccessedAt) {
-                    update.setLong(1, lastAccessedAt);
-                    update.setString(2, code);
-                } else {
-                    update.setString(1, code);
+        try {
+            return database.write("media", "incrementViewCountInternal", Priority.NORMAL, connection -> {
+                try (PreparedStatement update = connection.prepareStatement(
+                        updateLastAccessedAt ? INCREMENT_VIEW_METRICS : INCREMENT_VIEW_COUNT)) {
+                    if (updateLastAccessedAt) {
+                        update.setLong(1, lastAccessedAt);
+                        update.setString(2, code);
+                    } else {
+                        update.setString(1, code);
+                    }
+                    if (update.executeUpdate() == 0) {
+                        return 0L;
+                    }
                 }
-                if (update.executeUpdate() == 0) {
-                    return 0L;
+                try (PreparedStatement select = connection.prepareStatement(SELECT_VIEW_COUNT)) {
+                    select.setString(1, code);
+                    try (ResultSet resultSet = select.executeQuery()) {
+                        return resultSet.next() ? resultSet.getLong("view_count") : 0L;
+                    }
                 }
-            }
-            try (PreparedStatement select = connection.prepareStatement(SELECT_VIEW_COUNT)) {
-                select.setString(1, code);
-                try (ResultSet resultSet = select.executeQuery()) {
-                    return resultSet.next() ? resultSet.getLong("view_count") : 0L;
-                }
-            }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to increment image share view count", e);
         }
     }
 
     private void initializeSchema() {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             Statement statement = connection.createStatement()) {
-            statement.execute(SqliteMediaBlobRepository.CREATE_TABLE_SQL);
-            statement.execute(CREATE_TABLE);
-            ensureContentHashColumn(connection, statement);
-            ensureViewCountColumn(connection, statement);
-            ensureLifecycleColumns(connection, statement);
-            ensureColumn(connection, statement, "last_accessed_at", "INTEGER NOT NULL DEFAULT 0");
-            ensureColumn(connection, statement, "blob_id", "INTEGER");
-            ensureColumn(connection, statement, "active_reuse_key", "TEXT");
-            ensureBlobForeignKey(connection, statement);
-            statement.execute(CREATE_INDEX);
-            statement.execute(CREATE_CONTENT_HASH_INDEX);
-            statement.execute(CREATE_OWNER_INDEX);
-            statement.execute(CREATE_BLOB_INDEX);
-            statement.execute(CREATE_QUOTA_ACTIVE_INDEX);
-            statement.execute(CREATE_ACTIVE_REUSE_INDEX);
+        try {
+            database.write("media", "initializeSchema", Priority.CRITICAL, connection -> {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(SqliteMediaBlobRepository.CREATE_TABLE_SQL);
+                    statement.execute(CREATE_TABLE);
+                    ensureContentHashColumn(connection, statement);
+                    ensureViewCountColumn(connection, statement);
+                    ensureLifecycleColumns(connection, statement);
+                    ensureColumn(connection, statement, "last_accessed_at", "INTEGER NOT NULL DEFAULT 0");
+                    ensureColumn(connection, statement, "blob_id", "INTEGER");
+                    ensureColumn(connection, statement, "active_reuse_key", "TEXT");
+                    ensureBlobForeignKey(connection, statement);
+                    statement.execute(CREATE_INDEX);
+                    statement.execute(CREATE_CONTENT_HASH_INDEX);
+                    statement.execute(CREATE_OWNER_INDEX);
+                    statement.execute(CREATE_BLOB_INDEX);
+                    statement.execute(CREATE_QUOTA_ACTIVE_INDEX);
+                    statement.execute(CREATE_ACTIVE_REUSE_INDEX);
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize image-share sqlite schema", e);
         }
@@ -691,37 +724,28 @@ public final class SqliteImageShareRepository implements ImageShareRepository {
             }
         }
 
-        boolean autoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
-        try {
-            statement.executeUpdate("""
-                    UPDATE short_url_images
-                    SET blob_id = NULL, active_reuse_key = NULL
-                    WHERE blob_id IS NOT NULL
-                      AND NOT EXISTS (SELECT 1 FROM media_blobs b WHERE b.id = short_url_images.blob_id)
-                    """);
-            statement.execute("ALTER TABLE short_url_images RENAME TO short_url_images_without_blob_fk");
-            statement.execute(CREATE_TABLE);
-            statement.executeUpdate("""
-                    INSERT INTO short_url_images (
-                        code, storage_name, content_type, size_bytes, created_at, expires_at,
-                        password_hash, content_hash, view_count, storage_state, archive_storage_name,
-                        archived_at, owner_type, owner_id, quota_group_id, created_device_id_hash,
-                        created_ip_hash, last_accessed_at, blob_id, active_reuse_key
-                    )
-                    SELECT code, storage_name, content_type, size_bytes, created_at, expires_at,
-                        password_hash, content_hash, view_count, storage_state, archive_storage_name,
-                        archived_at, owner_type, owner_id, quota_group_id, created_device_id_hash,
-                        created_ip_hash, last_accessed_at, blob_id, active_reuse_key
-                    FROM short_url_images_without_blob_fk
-                    """);
-            statement.execute("DROP TABLE short_url_images_without_blob_fk");
-            connection.commit();
-        } catch (SQLException e) {
-            connection.rollback();
-            throw e;
-        } finally {
-            connection.setAutoCommit(autoCommit);
-        }
+        statement.executeUpdate("""
+                UPDATE short_url_images
+                SET blob_id = NULL, active_reuse_key = NULL
+                WHERE blob_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM media_blobs b WHERE b.id = short_url_images.blob_id)
+                """);
+        statement.execute("ALTER TABLE short_url_images RENAME TO short_url_images_without_blob_fk");
+        statement.execute(CREATE_TABLE);
+        statement.executeUpdate("""
+                INSERT INTO short_url_images (
+                    code, storage_name, content_type, size_bytes, created_at, expires_at,
+                    password_hash, content_hash, view_count, storage_state, archive_storage_name,
+                    archived_at, owner_type, owner_id, quota_group_id, created_device_id_hash,
+                    created_ip_hash, last_accessed_at, blob_id, active_reuse_key
+                )
+                SELECT code, storage_name, content_type, size_bytes, created_at, expires_at,
+                    password_hash, content_hash, view_count, storage_state, archive_storage_name,
+                    archived_at, owner_type, owner_id, quota_group_id, created_device_id_hash,
+                    created_ip_hash, last_accessed_at, blob_id, active_reuse_key
+                FROM short_url_images_without_blob_fk
+                """);
+        statement.execute("DROP TABLE short_url_images_without_blob_fk");
+
     }
 }

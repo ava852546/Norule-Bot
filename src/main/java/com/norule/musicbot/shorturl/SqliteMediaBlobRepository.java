@@ -1,12 +1,14 @@
 package com.norule.musicbot.shorturl;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import com.norule.musicbot.domain.shorturl.MediaBlob;
 import com.norule.musicbot.domain.shorturl.MediaStorageState;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -36,25 +38,11 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
             + "content_type, extension, created_at, storage_state, archive_storage_name, archived_at) "
             + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-    private final String jdbcUrl;
+    private final SqliteDatabase database;
 
     public SqliteMediaBlobRepository(Path dbFilePath) {
-        try {
-            Class.forName("org.sqlite.JDBC");
-            Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to prepare media-blob sqlite repository", e);
-        }
-        this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize() + "?foreign_keys=on";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             Statement statement = connection.createStatement()) {
-            statement.execute(CREATE_TABLE_SQL);
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to initialize media-blob sqlite schema", e);
-        }
+        this.database = new SqliteDatabase(dbFilePath);
+        database.initializeSchema(CREATE_TABLE_SQL);
     }
 
     @Override
@@ -73,14 +61,21 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
         if (existing != null) {
             return existing;
         }
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(INSERT, Statement.RETURN_GENERATED_KEYS)) {
-            bindInsert(statement, blob);
-            statement.executeUpdate();
-            try (ResultSet keys = statement.getGeneratedKeys()) {
-                if (keys.next()) {
-                    return blob.withId(keys.getLong(1));
+        try {
+            MediaBlob inserted = database.write("media", "saveIfAbsent", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(INSERT, Statement.RETURN_GENERATED_KEYS)) {
+                    bindInsert(statement, blob);
+                    statement.executeUpdate();
+                    try (ResultSet keys = statement.getGeneratedKeys()) {
+                        if (keys.next()) {
+                            return blob.withId(keys.getLong(1));
+                        }
+                    }
                 }
+                return null;
+            });
+            if (inserted != null) {
+                return inserted;
             }
         } catch (SQLException e) {
             if (e.getErrorCode() != 19 && !"23000".equals(e.getSQLState())) {
@@ -99,18 +94,22 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
         String sql = "UPDATE media_blobs SET storage_name = ?, size_bytes = ?, content_type = ?, "
                 + "extension = ?, created_at = ?, storage_state = ?, archive_storage_name = ?, archived_at = ? "
                 + "WHERE id = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, blob.storageName());
-            statement.setLong(2, blob.sizeBytes());
-            statement.setString(3, blob.contentType());
-            statement.setString(4, blob.extension());
-            statement.setLong(5, blob.createdAt());
-            statement.setString(6, blob.storageState().name());
-            statement.setString(7, blob.archiveStorageName());
-            statement.setLong(8, blob.archivedAt());
-            statement.setLong(9, blob.id());
-            statement.executeUpdate();
+        try {
+            database.write("media", "update", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, blob.storageName());
+                    statement.setLong(2, blob.sizeBytes());
+                    statement.setString(3, blob.contentType());
+                    statement.setString(4, blob.extension());
+                    statement.setLong(5, blob.createdAt());
+                    statement.setString(6, blob.storageState().name());
+                    statement.setString(7, blob.archiveStorageName());
+                    statement.setLong(8, blob.archivedAt());
+                    statement.setLong(9, blob.id());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update media blob", e);
         }
@@ -118,21 +117,19 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
 
     @Override
     public void deleteById(long blobId) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement detach = connection.prepareStatement(
-                    "UPDATE short_url_images SET blob_id = NULL, active_reuse_key = NULL, "
-                            + "storage_state = 'ARCHIVE_DELETED' WHERE blob_id = ?");
-                 PreparedStatement delete = connection.prepareStatement("DELETE FROM media_blobs WHERE id = ?")) {
-                detach.setLong(1, blobId);
-                detach.executeUpdate();
-                delete.setLong(1, blobId);
-                delete.executeUpdate();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            }
+        try {
+            database.write("media", "deleteById", Priority.NORMAL, connection -> {
+                try (PreparedStatement detach = connection.prepareStatement(
+                        "UPDATE short_url_images SET blob_id = NULL, active_reuse_key = NULL, "
+                                + "storage_state = 'ARCHIVE_DELETED' WHERE blob_id = ?");
+                     PreparedStatement delete = connection.prepareStatement("DELETE FROM media_blobs WHERE id = ?")) {
+                    detach.setLong(1, blobId);
+                    detach.executeUpdate();
+                    delete.setLong(1, blobId);
+                    delete.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to purge media blob metadata", e);
         }
@@ -145,7 +142,7 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
         }
         String placeholders = String.join(",", java.util.Collections.nCopies(states.size(), "?"));
         List<MediaBlob> blobs = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(
                      "SELECT " + FIELDS + " FROM media_blobs WHERE storage_state IN (" + placeholders + ")")) {
             int index = 1;
@@ -168,7 +165,7 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
         String sql = "SELECT " + FIELDS + " FROM media_blobs b WHERE NOT EXISTS "
                 + "(SELECT 1 FROM short_url_images s WHERE s.blob_id = b.id) AND b.created_at <= ?";
         List<MediaBlob> blobs = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, createdBeforeMillis);
             try (ResultSet rows = statement.executeQuery()) {
@@ -183,7 +180,7 @@ public final class SqliteMediaBlobRepository implements MediaBlobRepository {
     }
 
     private MediaBlob find(String sql, Object value) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             if (value instanceof Number number) {
                 statement.setLong(1, number.longValue());

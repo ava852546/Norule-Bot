@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import com.norule.musicbot.domain.music.MusicDiagnostics.Event;
 import java.sql.*;
 import java.time.Instant;
@@ -37,18 +39,23 @@ public final class MusicDiagnosticsSqliteRepository {
     }
 
     public void save(Event event) {
-        try (var connection = database.open(); var statement = connection.prepareStatement("""
-                INSERT INTO music_diagnostics_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, kind) DO UPDATE SET at_millis=excluded.at_millis,
-                    channel_id=excluded.channel_id, requester_id=excluded.requester_id,
-                    source=excluded.source, title=excluded.title, public_url=excluded.public_url, outcome=excluded.outcome
-                WHERE excluded.at_millis >= music_diagnostics_history.at_millis
-                """)) {
-            statement.setLong(1, event.guildId()); statement.setString(2, event.kind());
-            statement.setLong(3, event.at().toEpochMilli()); statement.setObject(4, event.channelId());
-            statement.setObject(5, event.requesterId()); statement.setString(6, event.source());
-            statement.setString(7, event.title()); statement.setString(8, event.publicUrl());
-            statement.setString(9, event.outcome()); statement.executeUpdate();
+        try {
+            database.write("music-diagnostics", "save", Priority.LOW, connection -> {
+                try (var statement = connection.prepareStatement("""
+                 INSERT INTO music_diagnostics_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(guild_id, kind) DO UPDATE SET at_millis=excluded.at_millis,
+                     channel_id=excluded.channel_id, requester_id=excluded.requester_id,
+                     source=excluded.source, title=excluded.title, public_url=excluded.public_url, outcome=excluded.outcome
+                 WHERE excluded.at_millis >= music_diagnostics_history.at_millis
+                 """)) {
+                    statement.setLong(1, event.guildId()); statement.setString(2, event.kind());
+                    statement.setLong(3, event.at().toEpochMilli()); statement.setObject(4, event.channelId());
+                    statement.setObject(5, event.requesterId()); statement.setString(6, event.source());
+                    statement.setString(7, event.title()); statement.setString(8, event.publicUrl());
+                    statement.setString(9, event.outcome()); statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException error) {
             throw new IllegalStateException("Cannot save music diagnostics history", error);
         }

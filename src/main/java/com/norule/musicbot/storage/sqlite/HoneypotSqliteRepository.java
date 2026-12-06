@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -67,33 +69,30 @@ public final class HoneypotSqliteRepository {
     }
 
     public void replaceChannels(Map<Long, Long> channels) {
-        try (Connection connection = database.open()) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement clear = connection.prepareStatement("DELETE FROM honeypot_channels");
-                 PreparedStatement insert = connection.prepareStatement("""
-                         INSERT INTO honeypot_channels (guild_id, channel_id, updated_at)
-                         VALUES (?, ?, ?)
-                         """)) {
-                clear.executeUpdate();
-                long now = System.currentTimeMillis();
-                if (channels != null) {
-                    for (Map.Entry<Long, Long> entry : channels.entrySet()) {
-                        if (entry.getKey() == null || entry.getKey() <= 0L || entry.getValue() == null || entry.getValue() <= 0L) {
-                            continue;
+        try {
+            database.write("honeypot", "replaceChannels", Priority.HIGH, connection -> {
+                try (PreparedStatement clear = connection.prepareStatement("DELETE FROM honeypot_channels");
+                     PreparedStatement insert = connection.prepareStatement("""
+                             INSERT INTO honeypot_channels (guild_id, channel_id, updated_at)
+                             VALUES (?, ?, ?)
+                             """)) {
+                    clear.executeUpdate();
+                    long now = System.currentTimeMillis();
+                    if (channels != null) {
+                        for (Map.Entry<Long, Long> entry : channels.entrySet()) {
+                            if (entry.getKey() == null || entry.getKey() <= 0L || entry.getValue() == null || entry.getValue() <= 0L) {
+                                continue;
+                            }
+                            insert.setLong(1, entry.getKey());
+                            insert.setLong(2, entry.getValue());
+                            insert.setLong(3, now);
+                            insert.addBatch();
                         }
-                        insert.setLong(1, entry.getKey());
-                        insert.setLong(2, entry.getValue());
-                        insert.setLong(3, now);
-                        insert.addBatch();
                     }
+                    insert.executeBatch();
                 }
-                insert.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-            } finally {
-                connection.setAutoCommit(true);
-            }
+                return null;
+            });
         } catch (Exception ignored) {
         }
     }
@@ -110,43 +109,40 @@ public final class HoneypotSqliteRepository {
         if (guildId <= 0L || userId <= 0L || channelId <= 0L) {
             return;
         }
-        try (Connection connection = database.open()) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement event = connection.prepareStatement("""
-                    INSERT INTO honeypot_events (
-                        guild_id, user_id, channel_id, message_id, action_result, deleted_message_count, kicked, note, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """);
-                 PreparedStatement upsertSuspect = connection.prepareStatement("""
-                         INSERT INTO honeypot_suspects (guild_id, user_id, trigger_count, last_result, last_triggered_at)
-                         VALUES (?, ?, 1, ?, ?)
-                         ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                             trigger_count = honeypot_suspects.trigger_count + 1,
-                             last_result = excluded.last_result,
-                             last_triggered_at = excluded.last_triggered_at
-                         """)) {
-                event.setLong(1, guildId);
-                event.setLong(2, userId);
-                event.setLong(3, channelId);
-                event.setString(4, messageId == null ? "" : messageId);
-                event.setString(5, actionResult == null ? "" : actionResult);
-                event.setInt(6, Math.max(0, deletedMessageCount));
-                event.setInt(7, kicked ? 1 : 0);
-                event.setString(8, note == null ? "" : note);
-                event.setLong(9, Math.max(0L, createdAtMillis));
-                event.executeUpdate();
+        try {
+            database.write("honeypot", "appendTriggerEvent", Priority.HIGH, connection -> {
+                try (PreparedStatement event = connection.prepareStatement("""
+                        INSERT INTO honeypot_events (
+                            guild_id, user_id, channel_id, message_id, action_result, deleted_message_count, kicked, note, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """);
+                     PreparedStatement upsertSuspect = connection.prepareStatement("""
+                             INSERT INTO honeypot_suspects (guild_id, user_id, trigger_count, last_result, last_triggered_at)
+                             VALUES (?, ?, 1, ?, ?)
+                             ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                                 trigger_count = honeypot_suspects.trigger_count + 1,
+                                 last_result = excluded.last_result,
+                                 last_triggered_at = excluded.last_triggered_at
+                             """)) {
+                    event.setLong(1, guildId);
+                    event.setLong(2, userId);
+                    event.setLong(3, channelId);
+                    event.setString(4, messageId == null ? "" : messageId);
+                    event.setString(5, actionResult == null ? "" : actionResult);
+                    event.setInt(6, Math.max(0, deletedMessageCount));
+                    event.setInt(7, kicked ? 1 : 0);
+                    event.setString(8, note == null ? "" : note);
+                    event.setLong(9, Math.max(0L, createdAtMillis));
+                    event.executeUpdate();
 
-                upsertSuspect.setLong(1, guildId);
-                upsertSuspect.setLong(2, userId);
-                upsertSuspect.setString(3, actionResult == null ? "" : actionResult);
-                upsertSuspect.setLong(4, Math.max(0L, createdAtMillis));
-                upsertSuspect.executeUpdate();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-            } finally {
-                connection.setAutoCommit(true);
-            }
+                    upsertSuspect.setLong(1, guildId);
+                    upsertSuspect.setLong(2, userId);
+                    upsertSuspect.setString(3, actionResult == null ? "" : actionResult);
+                    upsertSuspect.setLong(4, Math.max(0L, createdAtMillis));
+                    upsertSuspect.executeUpdate();
+                }
+                return null;
+            });
         } catch (Exception ignored) {
         }
     }

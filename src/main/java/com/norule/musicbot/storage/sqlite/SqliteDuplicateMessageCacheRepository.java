@@ -1,11 +1,11 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import com.norule.musicbot.discord.bot.service.cache.*;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -42,31 +42,22 @@ public final class SqliteDuplicateMessageCacheRepository implements DuplicateMes
             """;
     private static final String SQL_PRUNE = "DELETE FROM duplicate_message_cache WHERE timestamp_millis < ?";
 
-    private final String jdbcUrl;
+    private final SqliteDatabase database;
 
     public SqliteDuplicateMessageCacheRepository(Path dbFilePath) {
-        try {
-            Class.forName("org.sqlite.JDBC");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("SQLite JDBC driver not found (org.sqlite.JDBC)", e);
-        }
-        try {
-            Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to prepare sqlite directory", e);
-        }
-        this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize();
+        this.database = new SqliteDatabase(dbFilePath);
         initializeSchema();
     }
 
     private void initializeSchema() {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             Statement statement = connection.createStatement()) {
-            statement.execute(SQL_CREATE);
-            statement.execute(SQL_CREATE_IDX);
+        try {
+            database.write("duplicate-message", "initializeSchema", Priority.CRITICAL, connection -> {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(SQL_CREATE);
+                    statement.execute(SQL_CREATE_IDX);
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize sqlite duplicate-message cache schema", e);
         }
@@ -74,7 +65,7 @@ public final class SqliteDuplicateMessageCacheRepository implements DuplicateMes
 
     @Override
     public DuplicateMessageCacheEntry find(long guildId, long channelId, long userId, String contentHash) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SQL_FIND)) {
             statement.setLong(1, guildId);
             statement.setLong(2, channelId);
@@ -100,15 +91,19 @@ public final class SqliteDuplicateMessageCacheRepository implements DuplicateMes
 
     @Override
     public void upsert(DuplicateMessageCacheEntry entry) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(SQL_UPSERT)) {
-            statement.setLong(1, entry.getGuildId());
-            statement.setLong(2, entry.getChannelId());
-            statement.setLong(3, entry.getUserId());
-            statement.setString(4, entry.getContentHash());
-            statement.setInt(5, entry.getCount());
-            statement.setLong(6, entry.getTimestampMillis());
-            statement.executeUpdate();
+        try {
+            database.write("duplicate-message", "upsert", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(SQL_UPSERT)) {
+                    statement.setLong(1, entry.getGuildId());
+                    statement.setLong(2, entry.getChannelId());
+                    statement.setLong(3, entry.getUserId());
+                    statement.setString(4, entry.getContentHash());
+                    statement.setInt(5, entry.getCount());
+                    statement.setLong(6, entry.getTimestampMillis());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to upsert duplicate-message cache entry", e);
         }
@@ -116,10 +111,14 @@ public final class SqliteDuplicateMessageCacheRepository implements DuplicateMes
 
     @Override
     public void pruneExpired(long cutoffMillis) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(SQL_PRUNE)) {
-            statement.setLong(1, cutoffMillis);
-            statement.executeUpdate();
+        try {
+            database.write("duplicate-message", "pruneExpired", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(SQL_PRUNE)) {
+                    statement.setLong(1, cutoffMillis);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to prune duplicate-message cache entries", e);
         }

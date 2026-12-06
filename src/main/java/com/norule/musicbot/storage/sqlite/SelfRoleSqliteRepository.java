@@ -27,7 +27,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
         database.initializeSchema("""
                 CREATE TABLE IF NOT EXISTS self_role_schema (version INTEGER PRIMARY KEY)
                 """);
-        transaction(connection -> {
+        transaction("initializeSchema", connection -> {
             if (!query(connection, "SELECT version FROM self_role_schema WHERE version=1", rs -> rs.getInt(1)).isEmpty()) return null;
             try (var ddl = connection.createStatement()) {
                 ddl.execute("""
@@ -105,7 +105,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public List<Panel> panels(String guild) {
-        try (Connection c = open()) {
+        try (Connection c = database.open()) {
             var panels = query(c, "SELECT payload FROM self_role_panels WHERE guild=? ORDER BY id",
                     rs -> decode(rs.getString(1), Panel.class), guild);
             var items = new java.util.HashMap<String, List<Item>>();
@@ -122,7 +122,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public Settings settings(String guild) {
-        try (Connection c = open()) {
+        try (Connection c = database.open()) {
             var stored = query(c, "SELECT payload FROM self_role_settings WHERE guild=?",
                     rs -> decode(rs.getString(1), Settings.class), guild);
             if (stored.isEmpty()) return Settings.defaults();
@@ -145,7 +145,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void savePanel(String guild, Panel panel, PanelLifecycle lifecycle) {
-        transaction(c -> {
+        transaction("savePanel", c -> {
             execute(c, """
                     INSERT INTO self_role_panels(guild,id,version,payload) VALUES(?,?,?,?)
                     ON CONFLICT(guild,id) DO UPDATE SET version=excluded.version,payload=excluded.payload
@@ -174,7 +174,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void savePanelLifecycle(String guild, String panel, PanelLifecycle lifecycle) {
-        transaction(c -> {
+        transaction("savePanelLifecycle", c -> {
             saveLifecycle(c, guild, panel, lifecycle);
             return null;
         });
@@ -202,12 +202,12 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void deletePanel(String guild, String panel) {
-        transaction(c -> execute(c, "DELETE FROM self_role_panels WHERE guild=? AND id=?", guild, panel));
+        transaction("deletePanel", c -> execute(c, "DELETE FROM self_role_panels WHERE guild=? AND id=?", guild, panel));
     }
 
     @Override
     public void saveSettings(String guild, Settings settings) {
-        transaction(c -> {
+        transaction("saveSettings", c -> {
             execute(c, """
                     INSERT INTO self_role_settings(guild,retention,payload) VALUES(?,?,?)
                     ON CONFLICT(guild) DO UPDATE SET retention=excluded.retention,payload=excluded.payload
@@ -231,7 +231,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public boolean begin(Operation operation) {
-        return transaction(c -> execute(c, """
+        return transaction("begin", c -> execute(c, """
                 INSERT OR IGNORE INTO self_role_operations(guild,id,member,started_at,payload,check_after) VALUES(?,?,?,?,?,?)
                 """, operation.guildId(), operation.id(), operation.memberId(), operation.startedAt(), encode(operation),
                 operation.startedAt() + 60_000)) == 1;
@@ -245,7 +245,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void finish(Operation operation, Set<String> actual) {
-        transaction(c -> {
+        transaction("finish", c -> {
             int state = actual.containsAll(operation.change().add())
                     && operation.change().remove().stream().noneMatch(actual::contains) ? 1 : 2;
             if (execute(c, "UPDATE self_role_operations SET finished=? WHERE guild=? AND id=? AND finished=0",
@@ -286,7 +286,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void defer(Operation operation, long until) {
-        transaction(c -> execute(c, "UPDATE self_role_operations SET check_after=? WHERE guild=? AND id=? AND finished=0",
+        transaction("defer", c -> execute(c, "UPDATE self_role_operations SET check_after=? WHERE guild=? AND id=? AND finished=0",
                 until, operation.guildId(), operation.id()));
     }
 
@@ -310,7 +310,7 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
 
     @Override
     public void prune(long now) {
-        transaction(c -> {
+        transaction("prune", c -> {
             execute(c, """
                     DELETE FROM self_role_audit_logs AS log
                     WHERE log.at < ? - ? * COALESCE((SELECT retention FROM self_role_settings s WHERE s.guild=log.guild),90)
@@ -321,37 +321,17 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
         });
     }
 
-    private Connection open() throws SQLException {
-        Connection c = database.open();
-        try (var setup = c.createStatement()) {
-            setup.execute("PRAGMA foreign_keys=ON");
-            setup.execute("PRAGMA busy_timeout=1500");
-            return c;
-        } catch (SQLException failure) {
-            c.close();
-            throw failure;
-        }
-    }
-
     private <T> List<T> read(String sql, Row<T> row, Object... values) {
-        try (Connection c = open()) {
+        try (Connection c = database.open()) {
             return query(c, sql, row, values);
         } catch (SQLException failure) {
             throw new IllegalStateException("Self-role read failed", failure);
         }
     }
 
-    private <T> T transaction(Work<T> work) {
-        try (Connection c = open()) {
-            c.setAutoCommit(false);
-            try {
-                T value = work.run(c);
-                c.commit();
-                return value;
-            } catch (RuntimeException | SQLException failure) {
-                c.rollback();
-                throw failure;
-            }
+    private <T> T transaction(String operation, SqliteDatabase.Work<T> work) {
+        try {
+            return database.write("self-role", operation, SqliteDatabase.Priority.CRITICAL, work);
         } catch (SQLException failure) {
             throw new IllegalStateException("Self-role write failed", failure);
         }
@@ -398,6 +378,5 @@ public final class SelfRoleSqliteRepository implements SelfRoleRepository {
         }
     }
 
-    @FunctionalInterface private interface Work<T> { T run(Connection c) throws SQLException; }
     @FunctionalInterface private interface Row<T> { T get(ResultSet row) throws SQLException; }
 }

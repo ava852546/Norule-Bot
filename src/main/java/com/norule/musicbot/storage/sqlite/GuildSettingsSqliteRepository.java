@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -38,18 +40,22 @@ public final class GuildSettingsSqliteRepository {
 
     public void saveGuildPayload(long guildId, String payloadYaml) {
         if (guildId <= 0L || payloadYaml == null) throw new IllegalArgumentException("Invalid guild settings payload");
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement("""
-                     INSERT INTO guild_settings_snapshot (guild_id, payload_yaml, updated_at)
-                     VALUES (?, ?, ?)
-                     ON CONFLICT(guild_id) DO UPDATE SET
-                         payload_yaml = excluded.payload_yaml,
-                         updated_at = excluded.updated_at
-                     """)) {
-            statement.setLong(1, guildId);
-            statement.setString(2, payloadYaml);
-            statement.setLong(3, System.currentTimeMillis());
-            statement.executeUpdate();
+        try {
+            database.write("guild-settings", "saveGuildPayload", Priority.CRITICAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement("""
+                      INSERT INTO guild_settings_snapshot (guild_id, payload_yaml, updated_at)
+                      VALUES (?, ?, ?)
+                      ON CONFLICT(guild_id) DO UPDATE SET
+                          payload_yaml = excluded.payload_yaml,
+                          updated_at = excluded.updated_at
+                      """)) {
+                    statement.setLong(1, guildId);
+                    statement.setString(2, payloadYaml);
+                    statement.setLong(3, System.currentTimeMillis());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (java.sql.SQLException failure) {
             throw new IllegalStateException("Unable to persist guild settings", failure);
         }

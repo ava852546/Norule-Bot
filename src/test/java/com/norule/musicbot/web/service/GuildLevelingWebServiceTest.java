@@ -295,20 +295,23 @@ class GuildLevelingWebServiceTest {
         var database = new SqliteDatabase(temp.resolve("leveling.db"));
         var existingRepository = new LevelingSqliteRepository(database);
         long revision = existingRepository.saveSettings(1, 5, 0, LevelSettings.DEFAULT.withEnabled(true), Instant.EPOCH).revision();
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.executeUpdate("""
-                    INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level, created_at, updated_at)
-                    VALUES (1, 5, 20, 30, 60, 1, 0, 0)
-                    """);
-            statement.executeUpdate("""
-                    INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
-                    VALUES (1, 0, 'import:previous-operation', 'MANUAL', 0, 0)
-                    """);
-            statement.executeUpdate("""
-                    INSERT INTO level_audit_logs(guild_id, actor_id, action, occurred_at, detail)
-                    VALUES (1, 5, 'xp_import', 0, '1')
-                    """);
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                        INSERT INTO level_profiles(guild_id, user_id, text_xp, voice_xp, manual_xp, level, created_at, updated_at)
+                        VALUES (1, 5, 20, 30, 60, 1, 0, 0)
+                        """);
+                statement.executeUpdate("""
+                        INSERT INTO level_xp_transactions(guild_id, user_id, event_key, source, occurred_at, amount)
+                        VALUES (1, 0, 'import:previous-operation', 'MANUAL', 0, 0)
+                        """);
+                statement.executeUpdate("""
+                        INSERT INTO level_audit_logs(guild_id, actor_id, action, occurred_at, detail)
+                        VALUES (1, 5, 'xp_import', 0, '1')
+                        """);
+            }
+            return null;
+        });
 
         var owner = createOwner(temp);
         try (var leveling = new LevelingService(new LevelingSqliteRepository(database), Clock.systemUTC())) {

@@ -1,11 +1,13 @@
 package com.norule.musicbot.shorturl;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import com.norule.musicbot.ShortUrlService;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -60,23 +62,10 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
             """;
     private static final String DELETE_SETTING = "DELETE FROM short_url_settings WHERE setting_key = ?";
 
-    private final String jdbcUrl;
+    private final SqliteDatabase database;
 
     public SqliteShortUrlRepository(Path dbFilePath) {
-        try {
-            Class.forName("org.sqlite.JDBC");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("SQLite JDBC driver not found (org.sqlite.JDBC)", e);
-        }
-        try {
-            Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to prepare short-url sqlite directory", e);
-        }
-        this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize();
+        this.database = new SqliteDatabase(dbFilePath);
         initializeSchema();
     }
 
@@ -91,7 +80,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     }
 
     private ShortUrlService.ShortUrlEntry findByCode(String code, String sql) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, code);
             try (ResultSet rs = statement.executeQuery()) {
@@ -107,7 +96,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
 
     @Override
     public ShortUrlService.ShortUrlEntry findActiveByTarget(String target, long nowMillis) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SELECT_ACTIVE_BY_TARGET)) {
             statement.setString(1, target);
             statement.setLong(2, nowMillis);
@@ -137,7 +126,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
         String sql = "SELECT " + SELECT_FIELDS + " FROM short_urls WHERE owner_user_id = ?"
                 + (active == null ? "" : active ? " AND expires_at > ?" : " AND expires_at <= ?")
                 + " ORDER BY created_at DESC LIMIT ? OFFSET ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             int index = 1;
             statement.setString(index++, ownerUserId);
@@ -166,7 +155,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     public long countByOwnerUserId(String ownerUserId, Boolean active, long nowMillis) {
         String sql = "SELECT COUNT(*) FROM short_urls WHERE owner_user_id = ?"
                 + (active == null ? "" : active ? " AND expires_at > ?" : " AND expires_at <= ?");
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, ownerUserId);
             if (active != null) {
@@ -193,17 +182,20 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     }
 
     private boolean insert(ShortUrlService.ShortUrlEntry entry, boolean returnFalseOnDuplicate) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(INSERT)) {
-            statement.setString(1, entry.getCode());
-            statement.setString(2, entry.getTarget());
-            statement.setLong(3, entry.getCreatedAt());
-            statement.setLong(4, entry.getExpiresAt());
-            statement.setLong(5, entry.getViewCount());
-            statement.setString(6, entry.getOwnerUserId());
-            statement.setLong(7, entry.getLastAccessedAt());
-            statement.executeUpdate();
-            return true;
+        try {
+            return database.write("short-url", "insert", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(INSERT)) {
+                    statement.setString(1, entry.getCode());
+                    statement.setString(2, entry.getTarget());
+                    statement.setLong(3, entry.getCreatedAt());
+                    statement.setLong(4, entry.getExpiresAt());
+                    statement.setLong(5, entry.getViewCount());
+                    statement.setString(6, entry.getOwnerUserId());
+                    statement.setLong(7, entry.getLastAccessedAt());
+                    statement.executeUpdate();
+                    return true;
+                }
+            });
         } catch (SQLException e) {
             if (returnFalseOnDuplicate && isDuplicateCode(e)) {
                 return false;
@@ -221,10 +213,14 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
 
     @Override
     public void deleteByCode(String code) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(DELETE_BY_CODE)) {
-            statement.setString(1, code);
-            statement.executeUpdate();
+        try {
+            database.write("short-url", "deleteByCode", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(DELETE_BY_CODE)) {
+                    statement.setString(1, code);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to delete short url by code", e);
         }
@@ -233,13 +229,16 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     @Override
     public boolean updateOwnedTarget(String code, String ownerUserId, long createdAt, String target) {
         String sql = "UPDATE short_urls SET target = ? WHERE code = ? AND owner_user_id = ? AND created_at = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, target);
-            statement.setString(2, code);
-            statement.setString(3, ownerUserId);
-            statement.setLong(4, createdAt);
-            return statement.executeUpdate() == 1;
+        try {
+            return database.write("short-url", "updateOwnedTarget", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, target);
+                    statement.setString(2, code);
+                    statement.setString(3, ownerUserId);
+                    statement.setLong(4, createdAt);
+                    return statement.executeUpdate() == 1;
+                }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update owned short url", e);
         }
@@ -248,12 +247,15 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     @Override
     public boolean deleteOwned(String code, String ownerUserId, long createdAt) {
         String sql = "DELETE FROM short_urls WHERE code = ? AND owner_user_id = ? AND created_at = ?";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, code);
-            statement.setString(2, ownerUserId);
-            statement.setLong(3, createdAt);
-            return statement.executeUpdate() == 1;
+        try {
+            return database.write("short-url", "deleteOwned", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, code);
+                    statement.setString(2, ownerUserId);
+                    statement.setLong(3, createdAt);
+                    return statement.executeUpdate() == 1;
+                }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to delete owned short url", e);
         }
@@ -262,7 +264,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     @Override
     public List<ShortUrlService.ShortUrlEntry> findUnprocessedExpired(long through) {
         List<ShortUrlService.ShortUrlEntry> entries = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement("SELECT " + SELECT_FIELDS
                      + " FROM short_urls WHERE expired_processed_at IS NULL AND expires_at <= ?")) {
             statement.setLong(1, through);
@@ -280,14 +282,17 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
         String sql = "UPDATE short_urls SET expired_processed_at = ?"
                 + " WHERE code = ? AND created_at = ? AND expires_at = ?"
                 + " AND expires_at <= ? AND expired_processed_at IS NULL";
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, processedAt);
-            statement.setString(2, entry.code());
-            statement.setLong(3, entry.createdAt());
-            statement.setLong(4, entry.expiresAt());
-            statement.setLong(5, processedAt);
-            return statement.executeUpdate() == 1;
+        try {
+            return database.write("short-url", "markExpiredProcessed", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setLong(1, processedAt);
+                    statement.setString(2, entry.code());
+                    statement.setLong(3, entry.createdAt());
+                    statement.setLong(4, entry.expiresAt());
+                    statement.setLong(5, processedAt);
+                    return statement.executeUpdate() == 1;
+                }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to complete short URL expiration", e);
         }
@@ -295,10 +300,13 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
 
     @Override
     public int cleanupExpired(long nowMillis) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(CLEANUP)) {
-            statement.setLong(1, nowMillis);
-            return statement.executeUpdate();
+        try {
+            return database.write("short-url", "cleanupExpired", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(CLEANUP)) {
+                    statement.setLong(1, nowMillis);
+                    return statement.executeUpdate();
+                }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to cleanup expired short urls", e);
         }
@@ -315,25 +323,27 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     }
 
     private long incrementViewCountInternal(String code, long lastAccessedAt, boolean updateLastAccessedAt) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
-            try (PreparedStatement update = connection.prepareStatement(
-                    updateLastAccessedAt ? INCREMENT_VIEW_METRICS : INCREMENT_VIEW_COUNT)) {
-                if (updateLastAccessedAt) {
-                    update.setLong(1, lastAccessedAt);
-                    update.setString(2, code);
-                } else {
-                    update.setString(1, code);
+        try {
+            return database.write("short-url", "incrementViewCountInternal", Priority.NORMAL, connection -> {
+                try (PreparedStatement update = connection.prepareStatement(
+                        updateLastAccessedAt ? INCREMENT_VIEW_METRICS : INCREMENT_VIEW_COUNT)) {
+                    if (updateLastAccessedAt) {
+                        update.setLong(1, lastAccessedAt);
+                        update.setString(2, code);
+                    } else {
+                        update.setString(1, code);
+                    }
+                    if (update.executeUpdate() == 0) {
+                        return 0L;
+                    }
                 }
-                if (update.executeUpdate() == 0) {
-                    return 0L;
+                try (PreparedStatement select = connection.prepareStatement(SELECT_VIEW_COUNT)) {
+                    select.setString(1, code);
+                    try (ResultSet resultSet = select.executeQuery()) {
+                        return resultSet.next() ? resultSet.getLong("view_count") : 0L;
+                    }
                 }
-            }
-            try (PreparedStatement select = connection.prepareStatement(SELECT_VIEW_COUNT)) {
-                select.setString(1, code);
-                try (ResultSet resultSet = select.executeQuery()) {
-                    return resultSet.next() ? resultSet.getLong("view_count") : 0L;
-                }
-            }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to increment short url view count", e);
         }
@@ -341,7 +351,7 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
 
     @Override
     public Long findLogChannelId() {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SELECT_SETTING)) {
             statement.setString(1, LOG_CHANNEL_SETTING);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -361,31 +371,39 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     @Override
     public void saveLogChannelId(Long channelId) {
         boolean remove = channelId == null || channelId <= 0L;
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(remove ? DELETE_SETTING : UPSERT_SETTING)) {
-            statement.setString(1, LOG_CHANNEL_SETTING);
-            if (!remove) {
-                statement.setString(2, String.valueOf(channelId));
-            }
-            statement.executeUpdate();
+        try {
+            database.write("short-url", "saveLogChannelId", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(remove ? DELETE_SETTING : UPSERT_SETTING)) {
+                    statement.setString(1, LOG_CHANNEL_SETTING);
+                    if (!remove) {
+                        statement.setString(2, String.valueOf(channelId));
+                    }
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save short url log channel", e);
         }
     }
 
     private void initializeSchema() {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-            Statement statement = connection.createStatement()) {
-            statement.execute(CREATE_TABLE);
-            ensureViewCountColumn(connection, statement);
-            ensureColumn(connection, statement, "owner_user_id", "TEXT NOT NULL DEFAULT ''");
-            ensureColumn(connection, statement, "last_accessed_at", "INTEGER NOT NULL DEFAULT 0");
-            statement.execute(CREATE_CODE_NOCASE_INDEX);
-            statement.execute(CREATE_INDEX);
-            statement.execute(CREATE_OWNER_INDEX);
-            statement.execute(CREATE_SETTINGS_TABLE);
-            ensureColumn(connection, statement, "expired_processed_at", "INTEGER");
-            initializeExpirationBaseline(connection);
+        try {
+            database.write("short-url", "initializeSchema", Priority.CRITICAL, connection -> {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(CREATE_TABLE);
+                    ensureViewCountColumn(connection, statement);
+                    ensureColumn(connection, statement, "owner_user_id", "TEXT NOT NULL DEFAULT ''");
+                    ensureColumn(connection, statement, "last_accessed_at", "INTEGER NOT NULL DEFAULT 0");
+                    statement.execute(CREATE_CODE_NOCASE_INDEX);
+                    statement.execute(CREATE_INDEX);
+                    statement.execute(CREATE_OWNER_INDEX);
+                    statement.execute(CREATE_SETTINGS_TABLE);
+                    ensureColumn(connection, statement, "expired_processed_at", "INTEGER");
+                    initializeExpirationBaseline(connection);
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize short url sqlite schema", e);
         }
@@ -394,7 +412,6 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
     // The marker and historical baseline commit together, so interrupted initialization is retryable.
     // Inserting the unique marker also serializes concurrent initializers across instances.
     private static void initializeExpirationBaseline(Connection connection) throws SQLException {
-        connection.setAutoCommit(false);
         try (PreparedStatement marker = connection.prepareStatement(
                 "INSERT OR IGNORE INTO short_url_settings (setting_key, setting_value) VALUES (?, ?)")) {
             long cutoff = System.currentTimeMillis();
@@ -409,12 +426,6 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
                     baseline.executeUpdate();
                 }
             }
-            connection.commit();
-        } catch (SQLException e) {
-            connection.rollback();
-            throw e;
-        } finally {
-            connection.setAutoCommit(true);
         }
     }
 

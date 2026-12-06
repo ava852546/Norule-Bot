@@ -1,5 +1,7 @@
 package com.norule.musicbot.storage.sqlite;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
 import com.norule.musicbot.domain.music.MusicPanelBinding;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -40,27 +42,35 @@ public final class MusicPanelSqliteRepository {
     }
 
     public void save(MusicPanelBinding panel) {
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement("""
-                     INSERT INTO music_panels (guild_id, channel_id, message_id, panel_type)
-                     VALUES (?, ?, ?, 'MUSIC')
-                     ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id,
-                         message_id = excluded.message_id
-                     """)) {
-            statement.setLong(1, panel.guildId());
-            statement.setLong(2, panel.channelId());
-            statement.setLong(3, panel.messageId());
-            statement.executeUpdate();
+        try {
+            database.write("music-panel", "save", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement("""
+                      INSERT INTO music_panels (guild_id, channel_id, message_id, panel_type)
+                      VALUES (?, ?, ?, 'MUSIC')
+                      ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id,
+                          message_id = excluded.message_id
+                      """)) {
+                    statement.setLong(1, panel.guildId());
+                    statement.setLong(2, panel.channelId());
+                    statement.setLong(3, panel.messageId());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save music panel binding", e);
         }
     }
 
     public void delete(long guildId) {
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement("DELETE FROM music_panels WHERE guild_id = ?")) {
-            statement.setLong(1, guildId);
-            statement.executeUpdate();
+        try {
+            database.write("music-panel", "delete", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement("DELETE FROM music_panels WHERE guild_id = ?")) {
+                    statement.setLong(1, guildId);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to delete music panel binding", e);
         }

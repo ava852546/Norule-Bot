@@ -220,15 +220,21 @@ class LevelingServiceTest {
     @Test
     void ledgerAndProfileRollBackWhenDailyStatisticsFail() throws Exception {
         long revision = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW).revision();
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("CREATE TRIGGER leveling_test_abort BEFORE INSERT ON level_daily_stats BEGIN SELECT RAISE(ABORT, 'failed daily'); END");
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("CREATE TRIGGER leveling_test_abort BEFORE INSERT ON level_daily_stats BEGIN SELECT RAISE(ABORT, 'failed daily'); END");
+            }
+            return null;
+        });
         var award = award(1, "atomic-event", revision);
         assertThrows(IllegalStateException.class, () -> repository.award(List.of(award)));
         assertEquals(0, repository.rank(GUILD, 1).profile().totalXp());
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER leveling_test_abort");
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("DROP TRIGGER leveling_test_abort");
+            }
+            return null;
+        });
         repository.award(List.of(award));
         assertEquals(150, repository.rank(GUILD, 1).profile().totalXp());
     }
@@ -370,16 +376,19 @@ class LevelingServiceTest {
     void legacyMigrationPreservesStoredOffAndUsesNewDefaultWhenNoDeliverySettingsExist() throws Exception {
         repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
         repository.saveSettings(GUILD + 1, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("ALTER TABLE level_delivery_settings RENAME TO delivery_with_new_columns");
-            statement.execute("""
-                    CREATE TABLE level_delivery_settings AS SELECT guild_id, reward_mode, destination, channel_id, embed,
-                        notice_when, milestone, color, image, mention, template FROM delivery_with_new_columns
-                    """);
-            statement.execute("CREATE UNIQUE INDEX legacy_delivery_guild ON level_delivery_settings(guild_id)");
-            statement.execute("UPDATE level_delivery_settings SET destination = 'OFF', template = '{user} {level}' WHERE guild_id = 42");
-            statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("ALTER TABLE level_delivery_settings RENAME TO delivery_with_new_columns");
+                statement.execute("""
+                        CREATE TABLE level_delivery_settings AS SELECT guild_id, reward_mode, destination, channel_id, embed,
+                            notice_when, milestone, color, image, mention, template FROM delivery_with_new_columns
+                        """);
+                statement.execute("CREATE UNIQUE INDEX legacy_delivery_guild ON level_delivery_settings(guild_id)");
+                statement.execute("UPDATE level_delivery_settings SET destination = 'OFF', template = '{user} {level}' WHERE guild_id = 42");
+                statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
+            }
+            return null;
+        });
         var migrated = new LevelingSqliteRepository(database);
         var off = migrated.settings(GUILD).settings().notification();
         assertEquals(LevelSettings.Destination.OFF, off.destination());
@@ -407,27 +416,33 @@ class LevelingServiceTest {
                 defaults.excludedChannels(), defaults.excludedRoles(), defaults.rewardMode(), custom, defaults.options());
         repository.saveSettings(GUILD, ADMIN, 0, settings, NOW);
         repository.saveSettings(GUILD + 1, ADMIN, 0, defaults.withEnabled(true), NOW);
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("ALTER TABLE level_delivery_settings RENAME TO old_delivery");
-            statement.execute("CREATE TABLE level_delivery_settings AS SELECT * FROM old_delivery");
-            statement.execute("UPDATE level_delivery_settings SET destination = 'DIRECT' WHERE guild_id = 42");
-            statement.execute("""
-                    INSERT INTO level_notice_results (guild_id, event_id, user_id, channel_id, old_level, new_level, updated_at, status, reason)
-                    VALUES (42, 'legacy-private', 1, 0, 0, 1, 0, 'FAILED', 'DM_CLOSED')
-                    """);
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("ALTER TABLE level_delivery_settings RENAME TO old_delivery");
+                statement.execute("CREATE TABLE level_delivery_settings AS SELECT * FROM old_delivery");
+                statement.execute("UPDATE level_delivery_settings SET destination = 'DIRECT' WHERE guild_id = 42");
+                statement.execute("""
+                        INSERT INTO level_notice_results (guild_id, event_id, user_id, channel_id, old_level, new_level, updated_at, status, reason)
+                        VALUES (42, 'legacy-private', 1, 0, 0, 1, 0, 'FAILED', 'DM_CLOSED')
+                        """);
+            }
+            return null;
+        });
         var migrated = new LevelingSqliteRepository(database);
         assertEquals(new LevelRepository.SettingsVersion(settings, 1), migrated.settings(GUILD));
         var historicNotice = migrated.recentNotices(GUILD).getFirst();
         assertEquals(NoticeStatus.FAILED, historicNotice.status());
         assertEquals(NoticeReason.DISCORD_ERROR, historicNotice.reason());
-        try (var connection = database.open(); var statement = connection.createStatement()) {
-            statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
-            statement.execute("""
-                    INSERT INTO level_delivery_settings (guild_id, reward_mode, channel_id, notice_when, milestone, color, image, template)
-                    VALUES (43, 'STACK', 0, 'EVERY_LEVEL', 1, 0x2B9D8F, '', '')
-                    """);
-        }
+        database.write("test", "fixture", com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("DELETE FROM level_delivery_settings WHERE guild_id = 43");
+                statement.execute("""
+                        INSERT INTO level_delivery_settings (guild_id, reward_mode, channel_id, notice_when, milestone, color, image, template)
+                        VALUES (43, 'STACK', 0, 'EVERY_LEVEL', 1, 0x2B9D8F, '', '')
+                        """);
+            }
+            return null;
+        });
         var restarted = new LevelingSqliteRepository(database);
         assertEquals(settings, restarted.settings(GUILD).settings());
         assertEquals(LevelSettings.Notification.DEFAULT, restarted.settings(GUILD + 1).settings().notification());

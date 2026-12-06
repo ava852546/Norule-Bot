@@ -1,5 +1,7 @@
 package com.norule.musicbot.shorturl;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import com.norule.musicbot.domain.shorturl.MediaPasswordAttemptLock;
 
 import java.sql.Connection;
@@ -20,9 +22,19 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
     }
 
     private final ConnectionProvider connections;
+    private final SqliteDatabase sqlite;
 
     protected JdbcMediaSecurityRepository(ConnectionProvider connections, boolean mysql) {
+        this(connections, mysql, null);
+    }
+
+    protected JdbcMediaSecurityRepository(SqliteDatabase sqlite) {
+        this(sqlite::open, false, sqlite);
+    }
+
+    private JdbcMediaSecurityRepository(ConnectionProvider connections, boolean mysql, SqliteDatabase sqlite) {
         this.connections = connections;
+        this.sqlite = sqlite;
         initializeSchema(mysql);
     }
 
@@ -59,29 +71,32 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                      next_allowed_attempt_at, locked_until)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """;
-        try (Connection connection = connections.open()) {
-            try (PreparedStatement statement = connection.prepareStatement(update)) {
-                statement.setInt(1, lock.failedAttempts());
-                statement.setLong(2, lock.firstFailureAt());
-                statement.setLong(3, lock.lastFailureAt());
-                statement.setLong(4, lock.nextAllowedAttemptAt());
-                statement.setLong(5, lock.lockedUntil());
-                statement.setString(6, lock.shareCode());
-                statement.setString(7, lock.ipHash());
-                if (statement.executeUpdate() > 0) {
-                    return;
+        try {
+            write("savePasswordAttemptLock", false, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(update)) {
+                    statement.setInt(1, lock.failedAttempts());
+                    statement.setLong(2, lock.firstFailureAt());
+                    statement.setLong(3, lock.lastFailureAt());
+                    statement.setLong(4, lock.nextAllowedAttemptAt());
+                    statement.setLong(5, lock.lockedUntil());
+                    statement.setString(6, lock.shareCode());
+                    statement.setString(7, lock.ipHash());
+                    if (statement.executeUpdate() > 0) {
+                        return null;
+                    }
                 }
-            }
-            try (PreparedStatement statement = connection.prepareStatement(insert)) {
-                statement.setString(1, lock.shareCode());
-                statement.setString(2, lock.ipHash());
-                statement.setInt(3, lock.failedAttempts());
-                statement.setLong(4, lock.firstFailureAt());
-                statement.setLong(5, lock.lastFailureAt());
-                statement.setLong(6, lock.nextAllowedAttemptAt());
-                statement.setLong(7, lock.lockedUntil());
-                statement.executeUpdate();
-            }
+                try (PreparedStatement statement = connection.prepareStatement(insert)) {
+                    statement.setString(1, lock.shareCode());
+                    statement.setString(2, lock.ipHash());
+                    statement.setInt(3, lock.failedAttempts());
+                    statement.setLong(4, lock.firstFailureAt());
+                    statement.setLong(5, lock.lastFailureAt());
+                    statement.setLong(6, lock.nextAllowedAttemptAt());
+                    statement.setLong(7, lock.lockedUntil());
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save media password attempt lock", e);
         }
@@ -89,12 +104,16 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
 
     @Override
     public void deletePasswordAttemptLock(String shareCode, String ipHash) {
-        try (Connection connection = connections.open();
-             PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM media_password_attempt_locks WHERE share_code = ? AND ip_hash = ?")) {
-            statement.setString(1, shareCode);
-            statement.setString(2, ipHash);
-            statement.executeUpdate();
+        try {
+            write("deletePasswordAttemptLock", false, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(
+                      "DELETE FROM media_password_attempt_locks WHERE share_code = ? AND ip_hash = ?")) {
+                    statement.setString(1, shareCode);
+                    statement.setString(2, ipHash);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to clear media password attempt lock", e);
         }
@@ -103,13 +122,11 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
     @Override
     public synchronized String resolveOrCreateQuotaGroup(String identityType, String identityHash,
                                                          String linkedDiscordUserId, long nowMillis) {
-        try (Connection connection = connections.open()) {
-            connection.setAutoCommit(false);
-            try {
+        try {
+            return write("resolveOrCreateQuotaGroup", true, connection -> {
                 IdentityLink existing = findIdentity(connection, identityType, identityHash);
                 if (existing != null) {
                     touchIdentity(connection, identityType, identityHash, nowMillis);
-                    connection.commit();
                     return existing.quotaGroupId();
                 }
                 String quotaGroupId = "Q" + UUID.randomUUID().toString().replace("-", "");
@@ -122,12 +139,8 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                 }
                 insertIdentity(connection, identityType, identityHash, quotaGroupId,
                         linkedDiscordUserId, nowMillis);
-                connection.commit();
                 return quotaGroupId;
-            } catch (SQLException | RuntimeException e) {
-                rollback(connection, e);
-                throw e;
-            }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to resolve media quota identity", e);
         }
@@ -140,18 +153,15 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                                                                             long nowMillis,
                                                                             long recentActivityCutoffMillis,
                                                                             long accountSwitchCooldownMillis) {
-        try (Connection connection = connections.open()) {
-            connection.setAutoCommit(false);
-            try {
+        try {
+            return write("mergeAnonymousDeviceIntoDiscord", true, connection -> {
                 IdentityLink device = findIdentity(connection, "ANON_DEVICE", deviceHash);
                 if (device == null || device.lastSeenAt() < recentActivityCutoffMillis) {
-                    connection.rollback();
                     return new IdentityMergeResult(IdentityMergeStatus.NO_RECENT_DEVICE_ACTIVITY, "");
                 }
                 if (!device.discordUserId().isBlank() && !device.discordUserId().equals(discordUserId)
                         && nowMillis - device.linkedAt() < accountSwitchCooldownMillis) {
                     touchIdentity(connection, "ANON_DEVICE", deviceHash, nowMillis);
-                    connection.commit();
                     return new IdentityMergeResult(IdentityMergeStatus.ACCOUNT_SWITCH_BLOCKED,
                             device.quotaGroupId());
                 }
@@ -161,7 +171,6 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                         && discordUserId.equals(device.discordUserId())) {
                     touchIdentity(connection, "ANON_DEVICE", deviceHash, nowMillis);
                     touchIdentity(connection, "DISCORD", discordIdentityHash, nowMillis);
-                    connection.commit();
                     return new IdentityMergeResult(IdentityMergeStatus.ALREADY_MERGED,
                             device.quotaGroupId());
                 }
@@ -181,12 +190,8 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                 }
                 updateDeviceLink(connection, deviceHash, targetGroup, discordUserId, nowMillis);
                 touchQuotaGroup(connection, targetGroup, nowMillis);
-                connection.commit();
                 return new IdentityMergeResult(IdentityMergeStatus.MERGED, targetGroup);
-            } catch (SQLException | RuntimeException e) {
-                rollback(connection, e);
-                throw e;
-            }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to merge anonymous media identity", e);
         }
@@ -200,14 +205,18 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
                     (quota_group_id, ip_hash, created_at, size_bytes, success)
                 VALUES (?, ?, ?, ?, ?)
                 """;
-        try (Connection connection = connections.open();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, quotaGroupId);
-            statement.setString(2, ipHash);
-            statement.setLong(3, createdAt);
-            statement.setLong(4, Math.max(0L, sizeBytes));
-            statement.setBoolean(5, success);
-            statement.executeUpdate();
+        try {
+            write("recordUploadEvent", false, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, quotaGroupId);
+                    statement.setString(2, ipHash);
+                    statement.setLong(3, createdAt);
+                    statement.setLong(4, Math.max(0L, sizeBytes));
+                    statement.setBoolean(5, success);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to record media upload event", e);
         }
@@ -301,29 +310,54 @@ abstract class JdbcMediaSecurityRepository implements MediaSecurityRepository {
         String longType = mysql ? "BIGINT" : "INTEGER";
         String eventId = mysql ? "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY AUTOINCREMENT";
         String boolType = mysql ? "BOOLEAN" : "INTEGER";
-        try (Connection connection = connections.open(); Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE IF NOT EXISTS media_quota_groups (quota_group_id " + idType
-                    + " PRIMARY KEY, created_at " + longType + " NOT NULL, updated_at " + longType + " NOT NULL)");
-            statement.execute("CREATE TABLE IF NOT EXISTS media_identity_links (identity_type " + idType
-                    + " NOT NULL, identity_hash " + idType + " NOT NULL, quota_group_id " + idType
-                    + " NOT NULL, linked_discord_user_id " + idType + " NOT NULL DEFAULT '', linked_at "
-                    + longType + " NOT NULL, last_seen_at " + longType
-                    + " NOT NULL, PRIMARY KEY (identity_type, identity_hash))");
-            statement.execute("CREATE TABLE IF NOT EXISTS media_upload_events (event_id " + eventId
-                    + ", quota_group_id " + idType + " NOT NULL, ip_hash " + idType
-                    + " NOT NULL, created_at " + longType + " NOT NULL, size_bytes " + longType
-                    + " NOT NULL, success " + boolType + " NOT NULL)");
-            statement.execute("CREATE TABLE IF NOT EXISTS media_password_attempt_locks (share_code " + idType
-                    + " NOT NULL, ip_hash " + idType + " NOT NULL, failed_attempts INTEGER NOT NULL, first_failure_at "
-                    + longType + " NOT NULL, last_failure_at " + longType + " NOT NULL, next_allowed_attempt_at "
-                    + longType + " NOT NULL, locked_until " + longType
-                    + " NOT NULL, PRIMARY KEY (share_code, ip_hash))");
-            createIndex(statement, mysql, "idx_media_upload_events_group_time",
-                    "media_upload_events(quota_group_id, created_at)");
-            createIndex(statement, mysql, "idx_media_identity_links_group",
-                    "media_identity_links(quota_group_id)");
+        try {
+            write("initializeSchema", false, connection -> {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE IF NOT EXISTS media_quota_groups (quota_group_id " + idType
+                            + " PRIMARY KEY, created_at " + longType + " NOT NULL, updated_at " + longType + " NOT NULL)");
+                    statement.execute("CREATE TABLE IF NOT EXISTS media_identity_links (identity_type " + idType
+                            + " NOT NULL, identity_hash " + idType + " NOT NULL, quota_group_id " + idType
+                            + " NOT NULL, linked_discord_user_id " + idType + " NOT NULL DEFAULT '', linked_at "
+                            + longType + " NOT NULL, last_seen_at " + longType
+                            + " NOT NULL, PRIMARY KEY (identity_type, identity_hash))");
+                    statement.execute("CREATE TABLE IF NOT EXISTS media_upload_events (event_id " + eventId
+                            + ", quota_group_id " + idType + " NOT NULL, ip_hash " + idType
+                            + " NOT NULL, created_at " + longType + " NOT NULL, size_bytes " + longType
+                            + " NOT NULL, success " + boolType + " NOT NULL)");
+                    statement.execute("CREATE TABLE IF NOT EXISTS media_password_attempt_locks (share_code " + idType
+                            + " NOT NULL, ip_hash " + idType + " NOT NULL, failed_attempts INTEGER NOT NULL, first_failure_at "
+                            + longType + " NOT NULL, last_failure_at " + longType + " NOT NULL, next_allowed_attempt_at "
+                            + longType + " NOT NULL, locked_until " + longType
+                            + " NOT NULL, PRIMARY KEY (share_code, ip_hash))");
+                    createIndex(statement, mysql, "idx_media_upload_events_group_time",
+                            "media_upload_events(quota_group_id, created_at)");
+                    createIndex(statement, mysql, "idx_media_identity_links_group",
+                            "media_identity_links(quota_group_id)");
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize media security schema", e);
+        }
+    }
+
+    private <T> T write(String operation, boolean transactional, SqliteDatabase.Work<T> work) throws SQLException {
+        if (sqlite != null) {
+            return sqlite.write("media", operation, SqliteDatabase.Priority.NORMAL, work);
+        }
+        try (Connection connection = connections.open()) {
+            if (!transactional) {
+                return work.run(connection);
+            }
+            connection.setAutoCommit(false);
+            try {
+                T result = work.run(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                rollback(connection, failure);
+                throw failure;
+            }
         }
     }
 

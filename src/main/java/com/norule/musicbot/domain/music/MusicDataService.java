@@ -1,5 +1,9 @@
 package com.norule.musicbot.domain.music;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
@@ -9,7 +13,6 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -1350,7 +1353,7 @@ public class MusicDataService {
                 ) VALUES (?, ?, ?, ?)
                 """;
 
-        private final String jdbcUrl;
+        private final SqliteDatabase database;
 
         private record GuildPayload(
                 List<PlaybackEntry> history,
@@ -1361,32 +1364,23 @@ public class MusicDataService {
         }
 
         private SqliteMusicStore(Path dbFilePath) {
-            try {
-                Class.forName("org.sqlite.JDBC");
-            } catch (ClassNotFoundException e) {
-                throw new IllegalStateException("SQLite JDBC driver not found (org.sqlite.JDBC)", e);
-            }
-            try {
-                Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-                if (parent != null) {
-                    Files.createDirectories(parent);
-                }
-            } catch (Exception e) {
-                throw new IllegalStateException("Failed to prepare sqlite directory for music data", e);
-            }
-            this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize();
+            this.database = new SqliteDatabase(dbFilePath);
             initializeSchema();
         }
 
         private void initializeSchema() {
-            try (Connection connection = DriverManager.getConnection(jdbcUrl);
-                 Statement statement = connection.createStatement()) {
-                statement.execute(SQL_CREATE_PLAY_HISTORY);
-                statement.execute(SQL_CREATE_USER_PLAYLISTS);
-                statement.execute(SQL_CREATE_PLAY_HISTORY_GUILD_INDEX);
-                statement.execute(SQL_CREATE_USER_PLAYLISTS_GUILD_INDEX);
-                statement.execute(SQL_CREATE_REQUESTER_STATS);
-                statement.execute(SQL_CREATE_REQUESTER_STATS_GUILD_INDEX);
+            try {
+                database.write("music-data", "initializeSchema", Priority.CRITICAL, connection -> {
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute(SQL_CREATE_PLAY_HISTORY);
+                        statement.execute(SQL_CREATE_USER_PLAYLISTS);
+                        statement.execute(SQL_CREATE_PLAY_HISTORY_GUILD_INDEX);
+                        statement.execute(SQL_CREATE_USER_PLAYLISTS_GUILD_INDEX);
+                        statement.execute(SQL_CREATE_REQUESTER_STATS);
+                        statement.execute(SQL_CREATE_REQUESTER_STATS_GUILD_INDEX);
+                    }
+                    return null;
+                });
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed to initialize music sqlite schema", e);
             }
@@ -1398,7 +1392,7 @@ public class MusicDataService {
             Map<Long, Integer> requesterCounts = new LinkedHashMap<>();
             Map<Long, Long> requesterLastPlayedAt = new LinkedHashMap<>();
 
-            try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
+            try (Connection connection = database.open()) {
                 try (PreparedStatement historyStmt = connection.prepareStatement(SQL_SELECT_PLAY_HISTORY)) {
                     historyStmt.setLong(1, guildId);
                     try (ResultSet rs = historyStmt.executeQuery()) {
@@ -1473,93 +1467,87 @@ public class MusicDataService {
                                       Map<Long, Long> requesterLastPlayedAt) throws SQLException {
             Map<Long, Integer> safeRequesterCounts = requesterCounts == null ? Map.of() : requesterCounts;
             Map<Long, Long> safeRequesterLastPlayedAt = requesterLastPlayedAt == null ? Map.of() : requesterLastPlayedAt;
-            try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
-                connection.setAutoCommit(false);
-                try {
-                    try (PreparedStatement deleteHistory = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_BY_GUILD);
-                         PreparedStatement deletePlaylists = connection.prepareStatement(SQL_DELETE_USER_PLAYLISTS_BY_GUILD);
-                         PreparedStatement deleteRequester = connection.prepareStatement(SQL_DELETE_REQUESTER_STATS_BY_GUILD)) {
-                        deleteHistory.setLong(1, guildId);
-                        deleteHistory.executeUpdate();
-                        deletePlaylists.setLong(1, guildId);
-                        deletePlaylists.executeUpdate();
-                        deleteRequester.setLong(1, guildId);
-                        deleteRequester.executeUpdate();
-                    }
-
-                    try (PreparedStatement insertHistory = connection.prepareStatement(SQL_INSERT_PLAY_HISTORY)) {
-                        int index = 0;
-                        for (PlaybackEntry entry : history) {
-                            if (entry == null) {
-                                continue;
-                            }
-                            insertHistory.setLong(1, guildId);
-                            insertHistory.setInt(2, index++);
-                            insertHistory.setLong(3, entry.playedAtEpochMillis());
-                            insertHistory.setString(4, readText(entry.title()));
-                            insertHistory.setString(5, readText(entry.author()));
-                            insertHistory.setString(6, readText(entry.source()));
-                            insertHistory.setString(7, readText(entry.uri()));
-                            insertHistory.setString(8, readText(entry.artworkUrl()));
-                            insertHistory.setLong(9, Math.max(0L, entry.durationMillis()));
-                            insertHistory.setString(10, entry.requesterId() == null ? "" : String.valueOf(entry.requesterId()));
-                            insertHistory.setString(11, readText(entry.requesterName()));
-                            insertHistory.addBatch();
-                        }
-                        insertHistory.executeBatch();
-                    }
-
-                    try (PreparedStatement insertPlaylists = connection.prepareStatement(SQL_INSERT_USER_PLAYLISTS)) {
-                        for (Map.Entry<String, PlaylistData> entry : playlists.entrySet()) {
-                            String normalized = normalizePlaylistName(entry.getKey());
-                            PlaylistData playlist = entry.getValue();
-                            if (normalized.isBlank() || playlist == null || playlist.tracks == null || playlist.tracks.isEmpty()) {
-                                continue;
-                            }
-                            insertPlaylists.setLong(1, guildId);
-                            insertPlaylists.setString(2, normalized);
-                            insertPlaylists.setString(3, safePlaylistDisplayName(playlist.name));
-                            insertPlaylists.setLong(4, Math.max(0L, playlist.updatedAtEpochMillis));
-                            insertPlaylists.setString(5, playlist.ownerId == null ? "" : String.valueOf(playlist.ownerId));
-                            insertPlaylists.setString(6, safePlaylistOwnerName(playlist.ownerName));
-                            insertPlaylists.setString(7, buildTracksYaml(playlist.tracks));
-                            insertPlaylists.addBatch();
-                        }
-                        insertPlaylists.executeBatch();
-                    }
-
-                    try (PreparedStatement insertRequester = connection.prepareStatement(SQL_INSERT_REQUESTER_STATS)) {
-                        for (Map.Entry<Long, Integer> entry : safeRequesterCounts.entrySet()) {
-                            Long requesterId = entry.getKey();
-                            Integer playCount = entry.getValue();
-                            if (requesterId == null || requesterId <= 0L || playCount == null || playCount <= 0) {
-                                continue;
-                            }
-                            long lastPlayedAt = Math.max(0L, safeRequesterLastPlayedAt.getOrDefault(requesterId, 0L));
-                            insertRequester.setLong(1, guildId);
-                            insertRequester.setLong(2, requesterId);
-                            insertRequester.setInt(3, playCount);
-                            insertRequester.setLong(4, lastPlayedAt);
-                            insertRequester.addBatch();
-                        }
-                        insertRequester.executeBatch();
-                    }
-                    connection.commit();
-                } catch (Exception ex) {
-                    connection.rollback();
-                    throw ex;
-                } finally {
-                    connection.setAutoCommit(true);
+            database.write("music-data", "replaceGuildData", Priority.NORMAL, connection -> {
+                try (PreparedStatement deleteHistory = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_BY_GUILD);
+                     PreparedStatement deletePlaylists = connection.prepareStatement(SQL_DELETE_USER_PLAYLISTS_BY_GUILD);
+                     PreparedStatement deleteRequester = connection.prepareStatement(SQL_DELETE_REQUESTER_STATS_BY_GUILD)) {
+                    deleteHistory.setLong(1, guildId);
+                    deleteHistory.executeUpdate();
+                    deletePlaylists.setLong(1, guildId);
+                    deletePlaylists.executeUpdate();
+                    deleteRequester.setLong(1, guildId);
+                    deleteRequester.executeUpdate();
                 }
-            }
+
+                try (PreparedStatement insertHistory = connection.prepareStatement(SQL_INSERT_PLAY_HISTORY)) {
+                    int index = 0;
+                    for (PlaybackEntry entry : history) {
+                        if (entry == null) {
+                            continue;
+                        }
+                        insertHistory.setLong(1, guildId);
+                        insertHistory.setInt(2, index++);
+                        insertHistory.setLong(3, entry.playedAtEpochMillis());
+                        insertHistory.setString(4, readText(entry.title()));
+                        insertHistory.setString(5, readText(entry.author()));
+                        insertHistory.setString(6, readText(entry.source()));
+                        insertHistory.setString(7, readText(entry.uri()));
+                        insertHistory.setString(8, readText(entry.artworkUrl()));
+                        insertHistory.setLong(9, Math.max(0L, entry.durationMillis()));
+                        insertHistory.setString(10, entry.requesterId() == null ? "" : String.valueOf(entry.requesterId()));
+                        insertHistory.setString(11, readText(entry.requesterName()));
+                        insertHistory.addBatch();
+                    }
+                    insertHistory.executeBatch();
+                }
+
+                try (PreparedStatement insertPlaylists = connection.prepareStatement(SQL_INSERT_USER_PLAYLISTS)) {
+                    for (Map.Entry<String, PlaylistData> entry : playlists.entrySet()) {
+                        String normalized = normalizePlaylistName(entry.getKey());
+                        PlaylistData playlist = entry.getValue();
+                        if (normalized.isBlank() || playlist == null || playlist.tracks == null || playlist.tracks.isEmpty()) {
+                            continue;
+                        }
+                        insertPlaylists.setLong(1, guildId);
+                        insertPlaylists.setString(2, normalized);
+                        insertPlaylists.setString(3, safePlaylistDisplayName(playlist.name));
+                        insertPlaylists.setLong(4, Math.max(0L, playlist.updatedAtEpochMillis));
+                        insertPlaylists.setString(5, playlist.ownerId == null ? "" : String.valueOf(playlist.ownerId));
+                        insertPlaylists.setString(6, safePlaylistOwnerName(playlist.ownerName));
+                        insertPlaylists.setString(7, buildTracksYaml(playlist.tracks));
+                        insertPlaylists.addBatch();
+                    }
+                    insertPlaylists.executeBatch();
+                }
+
+                try (PreparedStatement insertRequester = connection.prepareStatement(SQL_INSERT_REQUESTER_STATS)) {
+                    for (Map.Entry<Long, Integer> entry : safeRequesterCounts.entrySet()) {
+                        Long requesterId = entry.getKey();
+                        Integer playCount = entry.getValue();
+                        if (requesterId == null || requesterId <= 0L || playCount == null || playCount <= 0) {
+                            continue;
+                        }
+                        long lastPlayedAt = Math.max(0L, safeRequesterLastPlayedAt.getOrDefault(requesterId, 0L));
+                        insertRequester.setLong(1, guildId);
+                        insertRequester.setLong(2, requesterId);
+                        insertRequester.setInt(3, playCount);
+                        insertRequester.setLong(4, lastPlayedAt);
+                        insertRequester.addBatch();
+                    }
+                    insertRequester.executeBatch();
+                }
+
+                return null;
+            });
         }
 
         private int deletePlayHistoryOlderThan(long cutoffMillis) throws SQLException {
-            try (Connection connection = DriverManager.getConnection(jdbcUrl);
-                 PreparedStatement statement = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_OLDER_THAN)) {
-                statement.setLong(1, cutoffMillis);
-                return statement.executeUpdate();
-            }
+            return database.write("music-data", "deletePlayHistoryOlderThan", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_OLDER_THAN)) {
+                    statement.setLong(1, cutoffMillis);
+                    return statement.executeUpdate();
+                }
+            });
         }
 
         private String buildTracksYaml(List<PlaybackEntry> tracks) {
