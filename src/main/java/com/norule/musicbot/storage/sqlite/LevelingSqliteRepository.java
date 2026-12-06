@@ -109,16 +109,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                             level INTEGER NOT NULL, xp INTEGER NOT NULL, PRIMARY KEY (guild_id, job_key)
                         )
                         """);
-                addColumn(connection, schema, "level_rewards", "rule_version", "INTEGER NOT NULL DEFAULT 0");
-                addColumn(connection, schema, "level_rewards", "state", "TEXT NOT NULL DEFAULT 'UNVERIFIED'");
-                addColumn(connection, schema, "level_rewards", "issue", "TEXT");
-                addColumn(connection, schema, "level_reward_grants", "pending_add", "INTEGER NOT NULL DEFAULT 0");
-                addColumn(connection, schema, "level_notification_outbox", "wait_flags", "INTEGER NOT NULL DEFAULT 0");
                 schema.executeUpdate("CREATE INDEX IF NOT EXISTS idx_level_outbox_due ON level_notification_outbox(due_at)");
-                schema.executeUpdate("""
-                        CREATE INDEX IF NOT EXISTS idx_level_outbox_ready
-                        ON level_notification_outbox(kind, due_at) WHERE wait_flags = 0
-                        """);
                 schema.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS level_notice_rewards (
                             guild_id INTEGER NOT NULL, job_key TEXT NOT NULL, role_id INTEGER NOT NULL,
@@ -176,13 +167,6 @@ public final class LevelingSqliteRepository implements LevelRepository {
             }
             return null;
         });
-    }
-
-    private static void addColumn(Connection connection, Statement schema, String table, String column, String type)
-            throws SQLException {
-        if (scalar(connection, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", table, column) == 0) {
-            schema.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
-        }
     }
 
     private static void migrateNoticeSettings(Connection connection, Statement schema) throws SQLException {
@@ -587,15 +571,8 @@ public final class LevelingSqliteRepository implements LevelRepository {
         }
         if (level > previousLevel) {
             long total = previousXp + amount;
-            if (scalar(connection, """
-                    SELECT EXISTS(SELECT 1 FROM level_rewards reward WHERE guild_id = ? AND level <= ?
-                        AND state NOT IN ('INVALID', 'DISABLED')
-                        AND (? = 'STACK' OR level = (SELECT MAX(level) FROM level_rewards
-                            WHERE guild_id = reward.guild_id AND level <= ?))
-                        AND (level > ? OR NOT EXISTS (SELECT 1 FROM level_notification_outbox pending
-                            WHERE pending.guild_id = reward.guild_id AND pending.job_key = 'roles:' || ?
-                                AND pending.wait_flags != 0)))
-                    """, guild, level, rules.rewardMode().name(), level, previousLevel, user) != 0) {
+            if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM level_rewards WHERE guild_id = ? AND level <= ?)",
+                    guild, level) != 0) {
                 enqueueRoles(connection, guild, user, at, award.channelId(), previousLevel, level, total);
             }
             Notification notice = rules.notification();
@@ -605,9 +582,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
             String eventId = "notice:" + award.eventKey();
             if (reason == NoticeReason.LEVEL_UP) {
                 execute(connection, """
-                        INSERT INTO level_notification_outbox
-                            (guild_id, job_key, user_id, kind, generation, attempts, due_at, channel_id, old_level, level, xp)
-                        VALUES (?, ?, ?, 'NOTIFICATION', 1, 0, ?, ?, ?, ?, ?)
+                        INSERT INTO level_notification_outbox VALUES (?, ?, ?, 'NOTIFICATION', 1, 0, ?, ?, ?, ?, ?)
                         ON CONFLICT(guild_id, job_key) DO NOTHING
                         """, guild, eventId, user, at, award.channelId(), previousLevel, level, total);
             }
@@ -874,58 +849,6 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     @Override
-    public List<RewardRule> rewardRules(long guildId) {
-        return read(connection -> {
-            List<RewardRule> result = new ArrayList<>();
-            try (PreparedStatement query = prepare(connection, """
-                    SELECT level, role_id, rule_version, state, issue FROM level_rewards
-                    WHERE guild_id = ? ORDER BY level, role_id
-                    """, guildId); ResultSet rows = query.executeQuery()) {
-                while (rows.next()) {
-                    String issue = rows.getString(5);
-                    result.add(new RewardRule(new Reward(rows.getInt(1), rows.getLong(2)), rows.getLong(3),
-                            RewardState.valueOf(rows.getString(4)), issue == null ? null : RoleAssignmentReason.valueOf(issue)));
-                }
-            }
-            return List.copyOf(result);
-        });
-    }
-
-    @Override
-    public List<Long> rewardGuilds(long afterId, int limit) {
-        return read(connection -> {
-            List<Long> result = new ArrayList<>();
-            try (PreparedStatement query = prepare(connection, """
-                    SELECT DISTINCT guild_id FROM level_rewards WHERE guild_id > ? ORDER BY guild_id LIMIT ?
-                    """, afterId, limit); ResultSet rows = query.executeQuery()) {
-                while (rows.next()) result.add(rows.getLong(1));
-            }
-            return List.copyOf(result);
-        });
-    }
-
-    @Override
-    public boolean updateRewardState(long guildId, long revision, RewardRule expected, RewardState state,
-                                     RoleAssignmentReason reason, Instant now) {
-        if (expected.state() == RewardState.DISABLED || expected.state() == state && expected.reason() == reason) return false;
-        return write("updateRewardState", connection -> {
-            if (settings(connection, guildId).revision() != revision) return false;
-            int changed = execute(connection, """
-                    UPDATE level_rewards SET state = ?, issue = ?
-                    WHERE guild_id = ? AND role_id = ? AND rule_version = ? AND state = ? AND issue IS ?
-                    """, state.name(), reason == null ? null : reason.name(), guildId, expected.reward().roleId(),
-                    expected.version(), expected.state().name(), expected.reason() == null ? null : expected.reason().name());
-            if (changed == 0) return false;
-            if (state == RewardState.ACTIVE || state == RewardState.INVALID) {
-                int resumed = resumeRoles(connection, guildId, null, RewardWait.RULE.bit(), now);
-                if (resumed > 0) LOGGER.info("LEVEL_REWARD_RECOVERY_QUEUED guildId={} roleId={} jobs={}",
-                        guildId, expected.reward().roleId(), resumed);
-            }
-            return true;
-        });
-    }
-
-    @Override
     public void updateReward(long guildId, long actorId, Reward reward, boolean add, Instant now) {
         updateReward(guildId, actorId, -1, List.of(), reward, add, now);
     }
@@ -943,9 +866,8 @@ public final class LevelingSqliteRepository implements LevelRepository {
                 throw new IllegalArgumentException("Too many level rewards");
             }
             int changed = add ? execute(connection, """
-                    INSERT INTO level_rewards(guild_id, role_id, level, rule_version) VALUES (?, ?, ?, random())
-                    ON CONFLICT(guild_id, role_id) DO UPDATE SET level = excluded.level,
-                        rule_version = excluded.rule_version, state = 'UNVERIFIED', issue = NULL WHERE level != excluded.level
+                    INSERT INTO level_rewards(guild_id, role_id, level) VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, role_id) DO UPDATE SET level = excluded.level WHERE level != excluded.level
                     """, guildId, reward.roleId(), reward.level()) : execute(connection, """
                     DELETE FROM level_rewards WHERE guild_id = ? AND role_id = ? AND level = ?
                     """, guildId, reward.roleId(), reward.level());
