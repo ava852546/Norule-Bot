@@ -603,7 +603,7 @@ public final class LevelingService implements AutoCloseable {
         }
         try {
             if (!writer.join(java.time.Duration.ofSeconds(7))) {
-                LOGGER.warn("Leveling shutdown reached its deadline with {} queued events", writes.size());
+                LOGGER.error("Leveling shutdown reached its deadline with {} queued events", writes.size());
                 writer.interrupt();
             }
         } catch (InterruptedException interrupted) {

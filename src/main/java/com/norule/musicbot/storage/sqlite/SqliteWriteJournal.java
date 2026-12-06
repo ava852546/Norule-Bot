@@ -42,6 +42,9 @@ public final class SqliteWriteJournal {
     private long nextFailureLog;
     private long nextReplay;
     private long applied;
+    private Long oldestObserved;
+    private long oldestObservedAt;
+    private long nextBacklogWarning;
 
     public SqliteWriteJournal(Path database, String feature) {
         this.directory = database.resolveSibling(database.getFileName() + "." + feature + "-journal");
@@ -105,6 +108,7 @@ public final class SqliteWriteJournal {
 
     /** The consumer must apply the batch idempotently and return only after the database commit. */
     public synchronized int replay(int limit, BatchWriter writer) {
+        checkBacklog();
         if (nextReplay != 0 && System.nanoTime() - nextReplay < 0) {
             return 0;
         }
@@ -157,12 +161,32 @@ public final class SqliteWriteJournal {
     }
 
     public synchronized void report(String event) {
+        checkBacklog();
         report(event, pending());
     }
 
     private void report(String event, int count) {
         if (count > 0 || applied > 0) {
-            LOG.info("event={} feature={} DB_JOURNAL_PENDING={} DB_RECOVERY_REPLAYED={}", event, feature, count, applied);
+            LOG.debug("event={} feature={} DB_JOURNAL_PENDING={} DB_RECOVERY_REPLAYED={}", event, feature, count, applied);
+        }
+    }
+
+    private void checkBacklog() {
+        Long oldest;
+        int count;
+        synchronized (filesLock) {
+            count = pending.size();
+            oldest = count == 0 ? null : pending.firstKey();
+        }
+        long now = System.nanoTime();
+        if (!java.util.Objects.equals(oldestObserved, oldest)) {
+            oldestObserved = oldest;
+            oldestObservedAt = now;
+            nextBacklogWarning = now + TimeUnit.MINUTES.toNanos(2);
+        } else if (oldest != null && now - nextBacklogWarning >= 0) {
+            nextBacklogWarning = now + TimeUnit.MINUTES.toNanos(1);
+            LOG.warn("event=DB_JOURNAL_PENDING feature={} pending={} oldestBatchId={} observedAgeMs={}",
+                    feature, count, oldest, TimeUnit.NANOSECONDS.toMillis(now - oldestObservedAt));
         }
     }
 

@@ -178,7 +178,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
         if (now - nextReport >= 0) {
             nextReport = now + TimeUnit.MINUTES.toNanos(1);
             journal.report("DB_STATS_JOURNAL");
-            LOG.info("event=DB_STATS_METRICS DB_DEDUPLICATED={}", deduplicated.sum());
+            LOG.debug("event=DB_STATS_METRICS DB_DEDUPLICATED={}", deduplicated.sum());
         }
     }
 

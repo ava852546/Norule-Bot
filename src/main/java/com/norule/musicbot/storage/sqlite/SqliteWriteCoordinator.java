@@ -13,6 +13,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -47,6 +48,11 @@ final class SqliteWriteCoordinator {
     private int depth;
     private long nextReport;
     private int pressureLevel;
+    private long nextBusyWarning;
+    private long nextSlowWarning;
+    private boolean busyReported;
+    private boolean slowReported;
+    private final Map<Priority, Long> lastRejection = new EnumMap<>(Priority.class);
     private final Map<String, Long> lastFailure = new LinkedHashMap<>();
 
     SqliteWriteCoordinator(Path path) {
@@ -115,6 +121,15 @@ final class SqliteWriteCoordinator {
                 rejected.increment();
                 if (priority == Priority.LOW) {
                     dropped.increment();
+                }
+                long now = System.nanoTime();
+                Long previous = lastRejection.get(priority);
+                if (previous == null || now - previous >= REPORT_INTERVAL) {
+                    lastRejection.put(priority, now);
+                    LOG.error("event={} feature={} operation={} priority={} accepting={} DB_WRITE_QUEUE_DEPTH={} "
+                                    + "DB_WRITE_QUEUE_REJECTED={} DB_WRITE_DROPPED={}",
+                            priority == Priority.LOW ? "DB_WRITE_DROPPED" : "DB_WRITE_QUEUE_REJECTED",
+                            feature, operation, priority, accepting, depth, rejected.sum(), dropped.sum());
                 }
                 return CompletableFuture.failedFuture(new SQLException("SQLite write admission rejected"));
             }
@@ -203,15 +218,31 @@ final class SqliteWriteCoordinator {
                 long delay = backoff + ThreadLocalRandom.current().nextLong(backoff / 4 + 1);
                 job.readyAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
                 retried.increment();
+                long now = System.nanoTime();
+                if (!busyReported || now - nextBusyWarning >= 0) {
+                    busyReported = true;
+                    nextBusyWarning = now + REPORT_INTERVAL;
+                    LOG.warn("event=DB_WRITE_RETRY reason=SQLITE_BUSY feature={} operation={} attempt={} "
+                                    + "DB_WRITE_RETRY={} DB_BUSY_COUNT={} DB_WRITE_QUEUE_DEPTH={}",
+                            job.feature, job.operation, job.attempt, retried.sum(), busy.sum(), queueDepth());
+                }
                 return;
             }
             failed.increment();
             remove(job);
-            logFailure(job, code, retryable, failure.getClass().getSimpleName(), elapsedMs(System.nanoTime(), started));
+            logFailure(job, code, retryable, failure, elapsedMs(System.nanoTime(), started));
             job.result.completeExceptionally(failure);
             return;
         } finally {
-            transactionMs.add(elapsedMs(System.nanoTime(), started));
+            long now = System.nanoTime();
+            long duration = elapsedMs(now, started);
+            transactionMs.add(duration);
+            if (duration >= 2_000 && (!slowReported || now - nextSlowWarning >= 0)) {
+                slowReported = true;
+                nextSlowWarning = now + REPORT_INTERVAL;
+                LOG.warn("event=DB_WRITE_SLOW feature={} operation={} transactionMs={} queueWaitMs={}",
+                        job.feature, job.operation, duration, job.queueWaitMs);
+            }
         }
         committed.increment();
         endToEndMs.add(elapsedMs(System.nanoTime(), job.queuedAt));
@@ -268,18 +299,22 @@ final class SqliteWriteCoordinator {
         return 0;
     }
 
-    private void logFailure(Job<?> job, int code, boolean retryable, String rootCause, long duration) {
+    private void logFailure(Job<?> job, int code, boolean retryable, Throwable failure, long duration) {
         // JDBC messages can contain SQL and application data. Log the classified result rather than the message.
         long now = System.nanoTime();
-        String key = job.feature + ":" + code;
+        boolean duplicate = failure.getSuppressed().length == 0 && (code == 1555 || code == 2067)
+                && (("short-url".equals(job.feature) && "insert".equals(job.operation))
+                || ("media".equals(job.feature) && "saveIfAbsent".equals(job.operation)));
+        String key = job.feature + ":" + code + ":" + duplicate;
         Long previous = lastFailure.get(key);
         if (previous == null || now - previous >= REPORT_INTERVAL) {
             lastFailure.put(key, now);
-            var level = (code & 0xff) == 19 ? LOG.atDebug() : LOG.atError();
-            level.log("event=DB_WRITE_FAILED feature={} operation={} attempt={} queueWaitMs={} transactionMs={} "
-                            + "errorCode={} retryable={} queueDepth={} rootCause={}",
+            var level = duplicate ? LOG.atDebug() : LOG.atError();
+            level.log("event={} feature={} operation={} attempt={} queueWaitMs={} transactionMs={} "
+                            + "errorCode={} retryable={} queueDepth={} DB_WRITE_FAILED={} rootCause={}",
+                    duplicate ? "DB_DEDUPLICATED" : "DB_WRITE_FAILED",
                     job.feature, job.operation, job.attempt, job.queueWaitMs, duration,
-                    code, retryable, queueDepth(), rootCause);
+                    code, retryable, queueDepth(), failed.sum(), failure.getClass().getSimpleName());
         }
     }
 
@@ -287,7 +322,7 @@ final class SqliteWriteCoordinator {
         long now = System.nanoTime();
         int currentDepth = queueDepth();
         int pressure = currentDepth >= 9_000 ? 2 : currentDepth >= 7_000 ? 1 : 0;
-        if (!closing && pressure > pressureLevel) {
+        if (!closing && pressure > pressureLevel && now < nextReport) {
             LOG.warn("event=DB_WRITE_QUEUE_PRESSURE DB_WRITE_QUEUE_DEPTH={} capacity={}", currentDepth, CAPACITY);
         }
         pressureLevel = pressure;
@@ -295,20 +330,22 @@ final class SqliteWriteCoordinator {
             return;
         }
         nextReport = now + REPORT_INTERVAL;
-        Path wal = path.resolveSibling(path.getFileName() + "-wal");
-        long walBytes = 0;
-        try {
-            if (Files.exists(wal)) {
-                walBytes = Files.size(wal);
-            }
-        } catch (IOException unavailable) {
-            walBytes = -1;
-        }
         long age;
         synchronized (queueLock) {
             age = lanes.values().stream().mapToLong(lane -> elapsedMs(now, lane.getFirst().queuedAt)).max().orElse(0);
         }
-        LOG.info("event=DB_WRITE_METRICS database={} DB_WRITE_QUEUED={} DB_WRITE_COMMITTED={} DB_WRITE_RETRY={} "
+        if (!closing && (pressure > 0 || age >= 5_000)) {
+            LOG.warn("event=DB_WRITE_QUEUE_PRESSURE DB_WRITE_QUEUE_DEPTH={} DB_WRITE_QUEUE_AGE_MS={} capacity={}",
+                    currentDepth, age, CAPACITY);
+        }
+        Path wal = path.resolveSibling(path.getFileName() + "-wal");
+        long walBytes = 0;
+        try {
+            if (Files.exists(wal)) walBytes = Files.size(wal);
+        } catch (IOException unavailable) {
+            walBytes = -1;
+        }
+        LOG.debug("event=DB_WRITE_METRICS database={} DB_WRITE_QUEUED={} DB_WRITE_COMMITTED={} DB_WRITE_RETRY={} "
                         + "DB_WRITE_FAILED={} DB_WRITE_QUEUE_DEPTH={} DB_WRITE_QUEUE_AGE_MS={} DB_WRITE_QUEUE_REJECTED={} "
                         + "DB_WRITE_DROPPED={} DB_WRITE_LATENCY_TOTAL_MS={} DB_TRANSACTION_LATENCY_TOTAL_MS={} "
                         + "DB_BUSY_COUNT={} DB_WAL_SIZE={}",
