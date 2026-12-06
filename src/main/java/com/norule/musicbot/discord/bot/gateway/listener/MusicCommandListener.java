@@ -117,7 +117,7 @@ public class MusicCommandListener extends ListenerAdapter {
         developerCommands.setMusicPanelCommand(service.devMusicPanelCommandHandler()::execute);
         developerCommands.setMusicInfoCommand(service.devMusicInfoCommandHandler()::execute);
         this.devOps = new DevOps(developerCommands);
-        this.rateLimits = new DiscordRateLimitInterceptor(service.backgroundRest(), service.devMusicInfoCommandHandler()::observeRateLimit);
+        this.rateLimits = new DiscordRateLimitInterceptor(service.backgroundRest(), service.devMusicInfoCommandHandler()::observePanelRateLimit);
     }
 
     public void initializeSelfRoles(SelfRoleOps ops) { service.initializeSelfRoles(ops); }

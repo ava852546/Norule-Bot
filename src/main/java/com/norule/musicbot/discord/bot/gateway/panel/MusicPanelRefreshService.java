@@ -598,6 +598,7 @@ public final class MusicPanelRefreshService {
     }
 
     public void refreshAllPanelsSafely() {
+        coordinator.expireCooldowns();
         for (long guildId : stateStore.snapshotGuildIds()) {
             try {
                 refreshPanelPeriodic(guildId);
@@ -1050,7 +1051,8 @@ public final class MusicPanelRefreshService {
                                     .replace("inFlight=", "candidateInFlight=")
                                     .replace("coalescedCount=", "candidateCoalescedCount="));
             // Measure after payload creation, at REST admission (not background queue insertion).
-            coordinator.patchSubmitted(guildId);
+            DiscordRateLimitInterceptor.identifyPanelEdit(action, operation.requestId());
+            coordinator.patchSubmitted(guildId, ref.channelId, ref.messageId, operation.requestId());
             action.queue(success -> {
                         if (current(guild, operation) && stateStore.isActivePanel(guildId, ref.channelId, ref.messageId)) {
                             stateStore.markRefreshed(guildId, ref, System.currentTimeMillis());
@@ -1157,15 +1159,9 @@ public final class MusicPanelRefreshService {
 
     public record Diagnostics(MusicPanelModeResolver.Selection mode, MusicPanelStateStore.PanelRef panel,
                               long refreshedAt, boolean pending, MusicDiagnostics.Error error) {}
-    public void observeRateLimit(String method, String path) {
-        if (!"PATCH".equals(method) || !path.matches("/channels/[0-9]+/messages/[0-9]+")) return;
-        // This proves only a managed-message route hit 429; it cannot prove the originating feature.
-        stateStore.panelRefs().forEach((guildId, ref) -> {
-            if (path.equals("/channels/" + Long.toUnsignedString(ref.channelId) + "/messages/" + Long.toUnsignedString(ref.messageId))) {
-                stateStore.recordDiagnosticError(guildId, "PANEL_ROUTE_429");
-                coordinator.observeRateLimit(guildId);
-            }
-        });
+    public void observePanelRateLimit(DiscordRateLimitInterceptor.RateLimit limit) {
+        Long guildId = coordinator.observeRateLimit(limit);
+        if (guildId != null) stateStore.recordDiagnosticError(guildId, "PANEL_ROUTE_429");
     }
 
     public Diagnostics diagnostics(Guild guild) {

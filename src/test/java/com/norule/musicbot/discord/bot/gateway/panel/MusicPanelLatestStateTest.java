@@ -72,7 +72,7 @@ class MusicPanelLatestStateTest {
                         snapshot(latest), () -> {
                     active[0]++;
                     maxActive[0] = Math.max(maxActive[0], active[0]);
-                    ref.get().patchSubmitted(guild);
+                    ref.get().patchSubmitted(guild, 10, 100, "test-" + renders[0]);
                     displayed.add(latest);
                     latencies.add(TimeUnit.NANOSECONDS.toMillis(clock.nanos()) - requestedAt[0]);
                     active[0]--;

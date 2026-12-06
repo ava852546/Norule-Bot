@@ -42,7 +42,9 @@ public final class DevMusicInfoCommandHandler implements AutoCloseable {
     }
 
     public void initialize(MusicDiagnosticsSqliteRepository repository) { history.initialize(repository); }
-    public void observeRateLimit(String method, String path) { panels.observeRateLimit(method, path); }
+    public void observePanelRateLimit(com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor.RateLimit limit) {
+        panels.observePanelRateLimit(limit);
+    }
     @Override public void close() { history.close(); }
 
     public CompletableFuture<EmbedBuilder> execute(String argument) {

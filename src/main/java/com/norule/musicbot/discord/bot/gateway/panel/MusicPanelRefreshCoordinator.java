@@ -1,11 +1,13 @@
 package com.norule.musicbot.discord.bot.gateway.panel;
 
+import com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor.RateLimit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.EnumSet;
 import java.util.ArrayDeque;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,6 +15,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.function.LongSupplier;
@@ -22,7 +25,10 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     public static final long DEBOUNCE_MILLIS = 750L;
     public static final long MIN_UPDATE_INTERVAL_MILLIS = 1_000L;
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelRefreshCoordinator.class);
+    private static final long QUIET_PERIOD = TimeUnit.SECONDS.toNanos(30);
+    private static final String MESSAGE_EDIT_ROUTE = "/channels/{id}/messages/{id}";
     private final Map<Long, RefreshState> states = new ConcurrentHashMap<>();
+    private final Map<String, Patch> activePatches = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler;
     private final LongSupplier nanoTime;
     private final BiFunction<Long, Set<RefreshReason>, CompletableFuture<Update>> prepare;
@@ -112,17 +118,19 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         if (!closed && !state.inFlight && state.task == null
                 && ((!state.pending.isEmpty() && !state.batchOnly) || !state.manual.isEmpty())) {
             try {
-                long remaining = state.submitted
-                        ? TimeUnit.NANOSECONDS.toMillis(Math.max(0, state.nextSubmission - nanoTime.getAsLong())
-                                + TimeUnit.MILLISECONDS.toNanos(1) - 1) : 0;
+                long now = nanoTime.getAsLong();
+                long remaining = state.submitted ? Math.max(0, state.nextSubmission - now) : 0;
+                long cooldown = cooldownRemaining(state, now);
                 // Stable per-guild staggering; foreground events retain the short debounce.
                 state.backgroundTask = state.manual.isEmpty()
                         && state.pending.stream().noneMatch(RefreshReason::highPriority);
                 long debounce = DEBOUNCE_MILLIS + (state.backgroundTask
                         ? Math.floorMod(Long.hashCode(guildId), 251) : 0);
+                long ordinaryDelay = Math.max(TimeUnit.MILLISECONDS.toNanos(debounce), remaining);
+                if (cooldown > ordinaryDelay) state.cooldownDeferredCount++;
                 long taskVersion = ++state.taskVersion;
                 state.task = scheduler.schedule(() -> drain(guildId, state, taskVersion),
-                        Math.max(debounce, remaining), TimeUnit.MILLISECONDS);
+                        Math.max(ordinaryDelay, cooldown), TimeUnit.NANOSECONDS);
             } catch (RejectedExecutionException failure) {
                 state.manual.forEach(work -> work.result().completeExceptionally(failure));
                 state.manual.clear();
@@ -141,6 +149,10 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 return;
             }
             state.task = null;
+            if (cooldownRemaining(state, nanoTime.getAsLong()) > 0) {
+                schedule(guildId, state);
+                return;
+            }
             state.inFlight = true;
             state.flightFinished = new CompletableFuture<>();
             state.activeManual = state.manual.poll();
@@ -203,6 +215,12 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     private void finish(long guildId, RefreshState state, long generation, Update update, Throwable failure) {
         synchronized (state) {
             long now = nanoTime.getAsLong();
+            Patch patch = detachPatch(state);
+            if (patch != null && generation == state.generation) {
+                Feedback feedback = patch.feedback.get();
+                state.rateLimitedCount += feedback.count();
+                state.cooldown = feedback.cooldown();
+            }
             state.lastTotalMs = TimeUnit.NANOSECONDS.toMillis(now - state.activeRequestedAt);
             state.lastRestMs = state.admitted ? TimeUnit.NANOSECONDS.toMillis(now - state.admittedAt) : 0;
             Throwable cause = failure;
@@ -295,6 +313,10 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                     state.nextSubmission = nanoTime.getAsLong()
                             + TimeUnit.MILLISECONDS.toNanos(MIN_UPDATE_INTERVAL_MILLIS);
                 }
+                if (update == null || (state.cooldown != null
+                        && !state.cooldown.matches(update.channelId(), update.messageId()))) state.cooldown = null;
+                if (state.patch != null && (update == null
+                        || !state.patch.matches(update.channelId(), update.messageId()))) detachPatch(state);
                 state.lastSent = update;
                 state.contentVersion++;
                 return;
@@ -311,6 +333,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             state.generation++;
             state.pending.clear();
             state.lastSent = null;
+            state.cooldown = null;
+            detachPatch(state);
             state.manual.forEach(work -> work.result().cancel(false));
             state.manual.clear();
             if (state.activeManual != null) {
@@ -333,6 +357,11 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         if (state == null) return;
         synchronized (state) {
             Update last = state.lastSent;
+            if (state.cooldown != null && state.cooldown.matches(channelId, messageId)) state.cooldown = null;
+            if (state.patch != null && state.patch.matches(channelId, messageId)) {
+                detachPatch(state);
+                state.contentVersion++;
+            }
             if (last != null && last.channelId() == channelId && last.messageId() == messageId) {
                 state.lastSent = null;
                 state.contentVersion++;
@@ -366,6 +395,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                     + " sentCount=" + state.sentCount + " unchangedCount=" + state.unchangedCount
                     + " preparedCount=" + state.preparedCount
                     + " route429Count=" + state.rateLimitedCount + " reasons=" + state.activeReasons
+                    + " cooldownDeferredCount=" + state.cooldownDeferredCount
+                    + " cooldownMs=" + TimeUnit.NANOSECONDS.toMillis(cooldownRemaining(state, nanoTime.getAsLong()))
                     + " scheduleWaitMs=" + state.lastScheduleWaitMs + " admissionWaitMs=" + state.lastAdmissionWaitMs
                     + " restMs=" + state.lastRestMs + " totalMs=" + state.lastTotalMs
                     + " completionMetrics=" + metrics(guildId);
@@ -420,21 +451,101 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     }
 
     /** Counts PATCH actions handed to JDA, not renders, GET/POST work or HTTP retry attempts. */
-    void patchSubmitted(long guildId) {
+    void patchSubmitted(long guildId, long channelId, long messageId, String requestId) {
         RefreshState state = states.get(guildId);
         if (state == null) return;
         synchronized (state) {
             state.sentCount++;
             submitted(guildId);
+            Cooldown cooldown = state.cooldown;
+            if (cooldown != null && !cooldown.matches(channelId, messageId)) state.cooldown = cooldown = null;
+            Patch patch = new Patch(guildId, channelId, messageId, requestId, cooldown);
+            state.patch = patch;
+            activePatches.put(requestId, patch);
         }
     }
 
-    void observeRateLimit(long guildId) {
-        RefreshState state = states.get(guildId);
-        if (state != null) {
-            synchronized (state) {
-                state.rateLimitedCount++;
+    /** The interceptor only publishes feedback for an active, identified request. */
+    Long observeRateLimit(RateLimit limit) {
+        if (!limit.confirmed() || !"MUSIC_PANEL_REFRESH".equals(limit.feature()) || limit.requestId() == null
+                || !"PATCH".equals(limit.method()) || !MESSAGE_EDIT_ROUTE.equals(limit.route())) return null;
+        Patch patch = activePatches.get(limit.requestId());
+        if (patch == null || !Long.toUnsignedString(patch.channelId).equals(limit.majorResourceId())
+                || !Long.toUnsignedString(patch.channelId).equals(limit.channelId())
+                || !Long.toUnsignedString(patch.messageId).equals(limit.messageId())) return null;
+        patch.feedback.updateAndGet(previous -> new Feedback(previous.count() + 1,
+                limit.global() || limit.retryAfterMs() < 0 ? previous.cooldown()
+                        : Cooldown.observe(patch, previous.cooldown(), limit)));
+        return patch.guildId;
+    }
+
+    private Patch detachPatch(RefreshState state) {
+        Patch patch = state.patch;
+        if (patch != null) {
+            state.patch = null;
+            activePatches.remove(patch.requestId, patch);
+        }
+        return patch;
+    }
+
+    void expireCooldowns() {
+        long now = nanoTime.getAsLong();
+        states.values().forEach(state -> {
+            synchronized (state) { cooldownRemaining(state, now); }
+        });
+    }
+
+    private static long cooldownRemaining(RefreshState state, long now) {
+        Cooldown cooldown = state.cooldown;
+        if (cooldown == null) return 0;
+        long remaining = Math.max(0, cooldown.until() - now);
+        if (remaining == 0 && now - cooldown.observedAt() >= QUIET_PERIOD
+                && !state.inFlight && state.pending.isEmpty() && state.manual.isEmpty()) state.cooldown = null;
+        return remaining;
+    }
+
+    private record RateLimitKey(String route, String bucketHash, String majorResourceId, String scope) {}
+
+    private record Cooldown(long channelId, long messageId, RateLimitKey key, long observedAt, long until, int strikes) {
+        static Cooldown observe(Patch patch, Cooldown previous, RateLimit limit) {
+            var key = new RateLimitKey(limit.route(), limit.bucketHash(), limit.majorResourceId(), limit.scope());
+            long now = limit.observedAtNanos();
+            int strikes = 1;
+            if (previous != null && Objects.equals(previous.key(), key)) {
+                long quiet = Math.max(0, now - previous.observedAt());
+                strikes = Math.min(5, Math.max(0, previous.strikes() - (int) Math.min(5, quiet / QUIET_PERIOD)) + 1);
             }
+            long interval = strikes == 1 ? limit.retryAfterMs() : Math.max(limit.retryAfterMs(), strikes * 1_000L);
+            long until = now + Math.min(Long.MAX_VALUE / 2, TimeUnit.MILLISECONDS.toNanos(interval));
+            if (previous != null && previous.until() - until > 0) until = previous.until();
+            long latestObservation = previous != null && previous.observedAt() - now > 0 ? previous.observedAt() : now;
+            return new Cooldown(patch.channelId, patch.messageId, key, latestObservation, until, strikes);
+        }
+
+        boolean matches(long channelId, long messageId) {
+            return this.channelId == channelId && this.messageId == messageId;
+        }
+    }
+
+    private record Feedback(long count, Cooldown cooldown) {}
+
+    private static final class Patch {
+        final long guildId;
+        final long channelId;
+        final long messageId;
+        final String requestId;
+        final AtomicReference<Feedback> feedback;
+
+        Patch(long guildId, long channelId, long messageId, String requestId, Cooldown cooldown) {
+            this.guildId = guildId;
+            this.channelId = channelId;
+            this.messageId = messageId;
+            this.requestId = requestId;
+            this.feedback = new AtomicReference<>(new Feedback(0, cooldown));
+        }
+
+        boolean matches(long channelId, long messageId) {
+            return this.channelId == channelId && this.messageId == messageId;
         }
     }
 
@@ -490,6 +601,9 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         private long preparedCount;
         private long unchangedCount;
         private long rateLimitedCount;
+        private long cooldownDeferredCount;
+        private Patch patch;
+        private Cooldown cooldown;
         private long successCount;
         private long failedCount;
         private long cancelledCount;

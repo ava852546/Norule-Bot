@@ -1,5 +1,6 @@
 package com.norule.musicbot.discord.bot.gateway.panel;
 
+import com.norule.musicbot.discord.bot.gateway.DiscordRateLimitInterceptor.RateLimit;
 import net.dv8tion.jda.api.EmbedBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -106,7 +107,8 @@ class MusicPanelRefreshCoordinatorTest {
     @org.junit.jupiter.params.provider.ValueSource(longs = {1_000, 4_000, 5_000})
     void jdaRateLimitWaitKeepsOnlyLatestFollowUpWithoutApplicationRetries(long retryAfter) {
         requestAndDrain(1);
-        coordinator.observeRateLimit(1);
+        coordinator.patchSubmitted(1, 10, 100, "first");
+        assertEquals(1L, coordinator.observeRateLimit(sharedLimit("first", retryAfter)));
         for (int i = 1; i <= 41; i++) {
             content = "queued=" + i;
             coordinator.requestRefresh(1, RefreshReason.QUEUE_CHANGED, true);
@@ -122,6 +124,49 @@ class MusicPanelRefreshCoordinatorTest {
         scheduler.advance(30_000);
         assertFalse(coordinator.hasPending(1));
         assertEquals(2, sent.size());
+    }
+
+    @Test
+    void cooldownDelaysOnlyIdentifiedResourceAndNeverShortensForAnOlderReply() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "first");
+        assertNull(coordinator.observeRateLimit(sharedLimit("other", 20_000)));
+        assertEquals(1L, coordinator.observeRateLimit(sharedLimit("first", 4_000)));
+        scheduler.advance(1);
+        assertEquals(1L, coordinator.observeRateLimit(sharedLimit("first", 1_000)));
+        content = "skip";
+        coordinator.requestRefresh(1, RefreshReason.TRACK_START);
+        coordinator.requestRefresh(2, RefreshReason.TRACK_START);
+        scheduler.advance(750);
+        assertEquals(List.of("1:volume 30", "2:skip"), sent);
+        flights.getFirst().complete(null);
+        content = "latest after stop";
+        coordinator.requestRefresh(1, RefreshReason.BUTTON_INTERACTION);
+        scheduler.advance(3_248);
+        assertEquals(2, sent.size());
+        scheduler.advance(1);
+        assertEquals(List.of("1:volume 30", "2:skip", "1:latest after stop"), sent);
+        assertTrue(coordinator.diagnostics(1).contains("route429Count=2"));
+        assertTrue(coordinator.diagnostics(1).contains("cooldownDeferredCount=1"));
+    }
+
+    @Test
+    void replacementDropsOldCooldownAndIgnoresLateFeedback() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "first");
+        coordinator.observeRateLimit(sharedLimit("first", 30_000));
+        coordinator.recordRemoved(1, 10, 100);
+        assertNull(coordinator.observeRateLimit(sharedLimit("first", 60_000)));
+        flights.getFirst().complete(null);
+        coordinator.recordCreated(1, new MusicPanelRefreshCoordinator.Update(10, 101, snapshot("new panel"), null));
+        content = "new playback";
+        requestAndDrain(1);
+        assertEquals(List.of("1:volume 30", "1:new playback"), sent);
+    }
+
+    private RateLimit sharedLimit(String requestId, long retryMs) {
+        return new RateLimit("PATCH", "/channels/{id}/messages/{id}", "10", "bucket", "10", "100",
+                retryMs, retryMs, "shared", false, 1, requestId, "MUSIC_PANEL_REFRESH", true, scheduler.nanos());
     }
 
     @Test
@@ -436,8 +481,8 @@ class MusicPanelRefreshCoordinatorTest {
         assertEquals(1, sent.size());
         scheduler.advance(1);
         assertEquals("1:new song", sent.getLast());
-        coordinator.submitted(1);
-        coordinator.observeRateLimit(1);
+        coordinator.patchSubmitted(1, 10, 100, "track");
+        coordinator.observeRateLimit(sharedLimit("track", 1_000));
         scheduler.advance(2_000);
         flights.getLast().complete(null);
         assertTrue(coordinator.diagnostics(1).contains("route429Count=1"));
