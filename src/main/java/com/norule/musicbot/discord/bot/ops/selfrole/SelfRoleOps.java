@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -56,8 +57,11 @@ public final class SelfRoleOps implements AutoCloseable {
     private final AtomicBoolean panelCleanupRequested = new AtomicBoolean();
     private final Set<String> sendingPanel = ConcurrentHashMap.newKeySet();
     private final java.util.LinkedHashMap<MemberKey, Long> cooldowns = new java.util.LinkedHashMap<>();
+    private final LinkedHashMap<MaintenanceFailure, FailureLog> maintenanceFailures = new LinkedHashMap<>();
 
     private record MemberKey(String guild, String member) {}
+    private record MaintenanceFailure(String phase, String guildId, String cause) {}
+    private record FailureLog(long nextLog, long suppressed) {}
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(64), Thread.ofPlatform().daemon().name("self-role-", 0).factory());
     private volatile long nextPrune;
@@ -557,31 +561,21 @@ public final class SelfRoleOps implements AutoCloseable {
         if (jda == null || jda.getStatus() != JDA.Status.CONNECTED || !maintenanceQueued.compareAndSet(false, true)) return;
         try {
             submit(() -> {
+                long started = System.nanoTime();
+                String phase = "load_operations";
                 try {
                     long now = System.currentTimeMillis();
                     for (var operation : service.repository().due(now, 8)) {
                         if (Thread.currentThread().isInterrupted()) break;
-                        Guild guild = jda.getGuildById(operation.guildId());
-                        if (guild == null) {
-                            service.repository().defer(operation, now + TimeUnit.HOURS.toMillis(6));
-                            continue;
-                        }
-                        try {
-                            locked(guild, () -> {
-                                service.repository().finish(operation, actualRoles(guild, operation.memberId()));
-                                return null;
-                            });
-                        } catch (RuntimeException failure) {
-                            service.repository().defer(operation, now + TimeUnit.MINUTES.toMillis(2));
-                            LOGGER.debug("Self-role operation still pending guild={} operation={}", operation.guildId(), operation.id());
-                        }
+                        maintainOperation(jda, operation, now);
                     }
                     if (now >= nextPrune) {
+                        phase = "prune";
                         service.repository().prune(now);
                         nextPrune = now + TimeUnit.HOURS.toMillis(12);
                     }
                 } catch (RuntimeException failure) {
-                    LOGGER.warn("Self-role maintenance failed reason={}", failure.getClass().getSimpleName());
+                    logMaintenanceFailure(phase, null, null, "repository", null, started, failure);
                 } finally {
                     maintenanceQueued.set(false);
                 }
@@ -591,26 +585,58 @@ public final class SelfRoleOps implements AutoCloseable {
         }
     }
 
+    private void maintainOperation(JDA jda, SelfRoleRepository.Operation operation, long now) {
+        long started = System.nanoTime();
+        String[] phase = {"find_guild"};
+        try {
+            Guild guild = jda.getGuildById(operation.guildId());
+            if (guild == null) {
+                phase[0] = "defer_unavailable_guild";
+                service.repository().defer(operation, now + TimeUnit.HOURS.toMillis(6));
+                return;
+            }
+            phase[0] = "lock_guild";
+            locked(guild, () -> {
+                phase[0] = "retrieve_member_roles";
+                var held = actualRoles(guild, operation.memberId());
+                phase[0] = "finish_operation";
+                service.repository().finish(operation, held);
+                return null;
+            });
+        } catch (RuntimeException failure) {
+            logMaintenanceFailure(phase[0], operation.guildId(), operation.panel(), "reconcile", operation.id(), started, failure);
+            if (Thread.currentThread().isInterrupted() || phase[0].equals("defer_unavailable_guild")) return;
+            try {
+                service.repository().defer(operation, now + TimeUnit.MINUTES.toMillis(2));
+            } catch (RuntimeException deferFailure) {
+                logMaintenanceFailure("defer_operation", operation.guildId(), operation.panel(), "reconcile",
+                        operation.id(), started, deferFailure);
+            }
+        }
+    }
+
     private void maintainPanelCleanup(JDA jda) {
         if (jda == null || jda.getStatus() != JDA.Status.CONNECTED || workers.isShutdown()) return;
         panelCleanupRequested.set(true);
         if (!panelCleanupQueued.compareAndSet(false, true)) return;
         try {
             submit(() -> {
+                long started = System.nanoTime();
                 try {
                     panelCleanupRequested.set(false);
                     long now = System.currentTimeMillis();
                     for (var work : service.repository().duePanelCleanup(now, 8)) {
                         if (Thread.currentThread().isInterrupted()) break;
+                        long panelStarted = System.nanoTime();
                         try {
                             cleanPanelMessages(jda, work, now);
                         } catch (RuntimeException failure) {
-                            LOGGER.warn("Self-role panel cleanup deferred guildId={} panelId={} reason={}",
-                                    work.guildId(), work.panelId(), failure.getClass().getSimpleName());
+                            logMaintenanceFailure("reconcile_panel_messages", work.guildId(), work.panelId(),
+                                    "panel_cleanup", null, panelStarted, failure);
                         }
                     }
                 } catch (RuntimeException failure) {
-                    LOGGER.warn("Self-role panel maintenance failed reason={}", failure.getClass().getSimpleName());
+                    logMaintenanceFailure("load_panel_cleanup", null, null, "panel_cleanup", null, started, failure);
                 } finally {
                     panelCleanupQueued.set(false);
                     if (panelCleanupRequested.get()) maintainPanelCleanup(jda);
@@ -619,6 +645,49 @@ public final class SelfRoleOps implements AutoCloseable {
         } catch (Rejected failure) {
             panelCleanupQueued.set(false);
         }
+    }
+
+    private void logMaintenanceFailure(String phase, String guildId, String panelId, String operation, String correlationId,
+                                       long started, RuntimeException failure) {
+        Throwable root = failure;
+        while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+        String cause = root.getClass().getSimpleName();
+        if (root instanceof java.sql.SQLException sql) cause += ":" + sql.getErrorCode();
+        if (root instanceof ErrorResponseException discord) cause += ":" + discord.getErrorResponse().name();
+        var key = new MaintenanceFailure(phase, guildId, cause);
+        long suppressed;
+        synchronized (maintenanceFailures) {
+            long now = System.currentTimeMillis();
+            FailureLog previous = maintenanceFailures.get(key);
+            if (previous != null && now < previous.nextLog()) {
+                maintenanceFailures.put(key, new FailureLog(previous.nextLog(), previous.suppressed() + 1));
+                return;
+            }
+            if (maintenanceFailures.size() >= 256 && previous == null) maintenanceFailures.pollFirstEntry();
+            suppressed = previous == null ? 0 : previous.suppressed();
+            maintenanceFailures.put(key, new FailureLog(now + TimeUnit.MINUTES.toMillis(10), 0));
+        }
+        boolean retryable = !Thread.currentThread().isInterrupted()
+                && (!(root instanceof ErrorResponseException discord)
+                || discord.isServerError() || discord.getResponse().isRateLimit());
+        LOGGER.warn("SELF_ROLE_MAINTENANCE_FAILED maintenancePhase={} guildId={} panelId={} operation={} rootCause={} durationMs={} retryable={} correlationId={} suppressed={}\n{}",
+                phase, guildId, panelId, operation, cause, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                retryable, correlationId == null ? UUID.randomUUID() : correlationId, suppressed, maintenanceStack(failure));
+    }
+
+    private static String maintenanceStack(Throwable root) {
+        // External exception messages can contain request details. Keep the exception chain and frames.
+        var trace = new StringBuilder();
+        appendStack(trace, root, "", java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+        return trace.toString();
+    }
+
+    private static void appendStack(StringBuilder trace, Throwable failure, String prefix, Set<Throwable> seen) {
+        if (failure == null || !seen.add(failure)) return;
+        trace.append(prefix).append(failure.getClass().getName()).append('\n');
+        for (var frame : failure.getStackTrace()) trace.append("\tat ").append(frame).append('\n');
+        for (var suppressed : failure.getSuppressed()) appendStack(trace, suppressed, "Suppressed: ", seen);
+        appendStack(trace, failure.getCause(), "Caused by: ", seen);
     }
 
     private void cleanPanelMessages(JDA jda, SelfRoleRepository.PanelWork work, long now) {

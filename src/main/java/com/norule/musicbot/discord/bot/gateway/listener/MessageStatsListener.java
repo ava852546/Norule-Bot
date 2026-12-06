@@ -14,11 +14,15 @@ import net.dv8tion.jda.api.events.guild.member.GuildMemberJoinEvent;
 import net.dv8tion.jda.api.events.guild.member.GuildMemberRemoveEvent;
 import net.dv8tion.jda.api.events.guild.member.GuildMemberRoleAddEvent;
 import net.dv8tion.jda.api.events.guild.member.GuildMemberRoleRemoveEvent;
+import net.dv8tion.jda.api.events.guild.override.GenericPermissionOverrideEvent;
 import net.dv8tion.jda.api.events.guild.update.GuildUpdateAfkChannelEvent;
 import net.dv8tion.jda.api.events.guild.voice.GenericGuildVoiceEvent;
 import net.dv8tion.jda.api.events.guild.voice.GuildVoiceUpdateEvent;
 import net.dv8tion.jda.api.events.channel.ChannelDeleteEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.role.RoleDeleteEvent;
+import net.dv8tion.jda.api.events.role.update.RoleUpdatePermissionsEvent;
+import net.dv8tion.jda.api.events.role.update.RoleUpdatePositionEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.events.session.SessionDisconnectEvent;
 import net.dv8tion.jda.api.events.session.SessionRecreateEvent;
@@ -81,12 +85,32 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     @Override
     public void onGuildMemberRoleAdd(GuildMemberRoleAddEvent event) {
-        if (leveling != null) leveling.dispatchVoiceState(event.getMember());
+        if (leveling != null) leveling.memberRolesChanged(event.getMember());
     }
 
     @Override
     public void onGuildMemberRoleRemove(GuildMemberRoleRemoveEvent event) {
         if (leveling != null) leveling.rolesRemoved(event.getMember(), event.getRoles());
+    }
+
+    @Override
+    public void onRoleDelete(RoleDeleteEvent event) {
+        if (leveling != null) leveling.rewardRoleDeleted(event.getGuild(), event.getRole().getIdLong());
+    }
+
+    @Override
+    public void onRoleUpdatePermissions(RoleUpdatePermissionsEvent event) {
+        if (leveling != null) leveling.rewardPermissionsChanged(event.getGuild(), false);
+    }
+
+    @Override
+    public void onRoleUpdatePosition(RoleUpdatePositionEvent event) {
+        if (leveling != null) leveling.rewardPermissionsChanged(event.getGuild(), true);
+    }
+
+    @Override
+    public void onGenericPermissionOverride(GenericPermissionOverrideEvent event) {
+        if (leveling != null && event.isRoleOverride()) leveling.rewardPermissionsChanged(event.getGuild(), false);
     }
 
     @Override
@@ -130,6 +154,7 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
     public void onGuildAvailable(GuildAvailableEvent event) {
         if (leveling != null) {
             leveling.dispatchObserveGuild(event.getJDA(), event.getGuild().getIdLong());
+            leveling.rewardGuildAvailable(event.getGuild());
         }
         if (activityTracker != null) activityTracker.observeVoiceStates(event.getGuild());
     }
@@ -138,6 +163,7 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
     public void onGuildJoin(GuildJoinEvent event) {
         if (leveling != null) {
             leveling.dispatchObserveGuild(event.getJDA(), event.getGuild().getIdLong());
+            leveling.rewardGuildAvailable(event.getGuild());
         }
         if (activityTracker != null) activityTracker.observeVoiceStates(event.getGuild());
     }

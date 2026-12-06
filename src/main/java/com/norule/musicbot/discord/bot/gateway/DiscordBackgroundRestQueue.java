@@ -83,6 +83,7 @@ public final class DiscordBackgroundRestQueue implements AutoCloseable {
 
     public synchronized int pendingCount() { return pending.size(); }
     public synchronized int inFlightCount() { return inFlight; }
+    public synchronized boolean paused() { return nanoTime.getAsLong() < pausedUntil; }
 
     public synchronized Metrics metrics() {
         return new Metrics(pending.size(), inFlight, maximumPending, coalesced, rejected, completed, failed, cancelled);

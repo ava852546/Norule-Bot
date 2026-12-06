@@ -2,6 +2,8 @@ package com.norule.musicbot.discord.bot.ops.selfrole;
 
 import com.norule.musicbot.discord.bot.service.roles.RoleAssignmentFailure;
 import com.norule.musicbot.domain.selfrole.SelfRoleConfig.*;
+import com.norule.musicbot.domain.selfrole.SelfRoleRuleEngine.Change;
+import com.norule.musicbot.service.selfrole.SelfRoleRepository.Operation;
 import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelLifecycle;
 import com.norule.musicbot.service.selfrole.SelfRoleRepository.PanelMessage;
 import com.norule.musicbot.storage.sqlite.SelfRoleSqliteRepository;
@@ -266,6 +268,35 @@ class SelfRoleOpsTest {
             await(() -> f.repository.panels("1").getFirst().messageId().isEmpty());
             assertEquals("message_lost", f.ops.view(f.guild).panelStatus(f.ops.view(f.guild).panel("games")));
             assertTrue(f.ops.delete(f.manager, "games", 3));
+        }
+    }
+
+    @Test
+    void maintenanceContinuesToOtherGuildsWhenDeferringAFailureAlsoFails() throws Exception {
+        try (var f = fixture(0)) {
+            long started = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5);
+            var change = new Change(Set.of("11"), Set.of());
+            assertTrue(f.repository.begin(new Operation("broken", "2", "101", "games", change, started)));
+            assertTrue(f.repository.begin(new Operation("healthy", "1", "102", "games", change, started + 1)));
+            var database = new SqliteDatabase(directory.resolve("roles.db"));
+            database.write("test", "installTrigger", SqliteDatabase.Priority.CRITICAL, connection -> {
+                try (var statement = connection.createStatement()) {
+                    statement.execute("""
+                            CREATE TRIGGER fail_self_role_defer BEFORE UPDATE ON self_role_operations
+                            WHEN OLD.id = 'broken' BEGIN SELECT RAISE(ABORT, 'simulated deferred write failure'); END
+                            """);
+                }
+                return null;
+            });
+            var jda = proxy(JDA.class, (method, args) -> switch (method) {
+                case "getStatus" -> JDA.Status.CONNECTED;
+                case "getGuildById" -> "1".equals(args[0]) ? f.guild : null;
+                default -> throw new AssertionError(method);
+            });
+            f.ops.maintain(jda);
+            await(() -> !f.repository.hasPending("1", "102"));
+            assertTrue(f.repository.hasPending("2", "101"));
+            assertEquals(1, f.repository.panels("1").size());
         }
     }
 

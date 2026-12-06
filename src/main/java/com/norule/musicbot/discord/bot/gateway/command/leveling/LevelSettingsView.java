@@ -51,7 +51,7 @@ final class LevelSettingsView {
     record Panel(MessageEmbed embed, List<ActionRow> rows) {}
 
     Panel render(String token, Page page, int index, LevelRepository.SettingsVersion version,
-                 List<LevelRepository.Reward> rewards, List<LevelRepository.NoticeResult> notices,
+                 List<LevelRepository.RewardRule> rewards, List<LevelRepository.NoticeResult> notices,
                  String dashboard, String status, String confirmation) {
         LevelSettings settings = version.settings();
         var embed = new EmbedBuilder().setColor(COLOR).setTitle(limit(t.apply("settings") + " · " + t.apply(page.key()), 256));
@@ -98,11 +98,12 @@ final class LevelSettingsView {
             case CHANNELS, ROLES -> { /* The paginated exclusion list is shown below. */ }
         }
         List<String> items = items(page, settings, rewards);
-        int last = Math.max(0, (items.size() - 1) / ITEMS_PER_PAGE);
+        int pageSize = page == Page.REWARDS ? 5 : ITEMS_PER_PAGE;
+        int last = Math.max(0, (items.size() - 1) / pageSize);
         int current = Math.clamp(index, 0, last);
         if (page == Page.REWARDS || page == Page.MULTIPLIERS || page == Page.CHANNELS || page == Page.ROLES) {
-            List<String> subset = items.subList(Math.min(items.size(), current * ITEMS_PER_PAGE),
-                    Math.min(items.size(), (current + 1) * ITEMS_PER_PAGE));
+            List<String> subset = items.subList(Math.min(items.size(), current * pageSize),
+                    Math.min(items.size(), (current + 1) * pageSize));
             field(embed, "entries", subset.isEmpty() ? t.apply("none") : String.join("\n", subset));
         }
         if (last > 0) embed.setFooter((current + 1) + " / " + (last + 1));
@@ -142,9 +143,9 @@ final class LevelSettingsView {
         }
     }
 
-    private List<String> items(Page page, LevelSettings settings, List<LevelRepository.Reward> rewards) {
+    private List<String> items(Page page, LevelSettings settings, List<LevelRepository.RewardRule> rewards) {
         return switch (page) {
-            case REWARDS -> rewards.stream().map(LevelSettingsView::reward).toList();
+            case REWARDS -> rewards.stream().map(this::rewardRule).toList();
             case CHANNELS -> settings.excludedChannels().stream().sorted().map(id -> "<#" + id + ">").toList();
             case ROLES -> settings.excludedRoles().stream().sorted().map(id -> "<@&" + id + ">").toList();
             case MULTIPLIERS -> {
@@ -153,6 +154,16 @@ final class LevelSettingsView {
             }
             default -> List.of();
         };
+    }
+
+    private String rewardRule(LevelRepository.RewardRule rule) {
+        String state = t.apply("reward_state_" + rule.state().name().toLowerCase(Locale.ROOT));
+        String detail = rule.reason() == null ? "" : switch (rule.reason()) {
+            case MISSING -> t.apply("reward_role_deleted");
+            default -> t.apply("role_assignment." + rule.reason().name().toLowerCase(Locale.ROOT));
+        };
+        String reason = detail.isEmpty() ? "" : "\n" + detail;
+        return limit(reward(rule.reward()) + " · " + state + reason, 195);
     }
 
     String multiplier(int index, LevelOptions.Multiplier multiplier) {

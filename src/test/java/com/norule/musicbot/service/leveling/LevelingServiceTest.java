@@ -11,6 +11,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelRepository.Ranking;
 import com.norule.musicbot.domain.leveling.LevelRepository.Source;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
 import com.norule.musicbot.storage.sqlite.SqliteDatabase;
 import org.junit.jupiter.api.BeforeEach;
@@ -290,7 +291,8 @@ class LevelingServiceTest {
         var restarted = new LevelingSqliteRepository(database);
         assertEquals(settings, restarted.settings(GUILD).settings());
         var jobs = restarted.pendingJobs(NOW, 10);
-        assertEquals(List.of(LevelRepository.JobKind.ROLES), jobs.stream().map(LevelRepository.Job::kind).toList());
+        assertEquals(Set.of(LevelRepository.JobKind.ROLES, LevelRepository.JobKind.NOTIFICATION),
+                jobs.stream().map(LevelRepository.Job::kind).collect(java.util.stream.Collectors.toSet()));
         String eventId = restarted.recordRewardGrant(jobs.getFirst(), 8);
         assertEquals("notice:with-outbox", eventId);
         assertEquals(Set.of(8L), restarted.managedRoles(GUILD, 1));
@@ -342,6 +344,34 @@ class LevelingServiceTest {
         assertTrue(new LevelingSqliteRepository(database).pendingJobs(NOW.plusSeconds(60), 10).isEmpty());
         assertEquals(List.of(result), repository.recentNotices(GUILD));
         assertEquals(105, repository.rank(GUILD, 1).profile().totalXp());
+    }
+
+    @Test
+    void anOldRoleAttemptCannotChangeAnEditedOrDisabledRule() {
+        var version = repository.saveSettings(GUILD, ADMIN, 0, LevelSettings.DEFAULT.withEnabled(true), NOW);
+        var reward = new LevelRepository.Reward(1, 8);
+        repository.updateReward(GUILD, ADMIN, reward, true, NOW);
+        repository.award(List.of(award(1, "role-revision", version.revision())));
+        var previous = repository.rewardRules(GUILD).getFirst();
+        var oldJob = repository.pendingJobs(NOW, 10).stream().filter(job -> job.kind() == LevelRepository.JobKind.ROLES)
+                .findFirst().orElseThrow();
+        assertTrue(repository.updateRewardState(GUILD, version.revision(), previous, LevelRepository.RewardState.ACTIVE, null, NOW));
+        assertTrue(repository.beginRoleGrant(oldJob, version.revision(), repository.rewardRules(GUILD).getFirst()));
+
+        repository.updateReward(GUILD, ADMIN, new LevelRepository.Reward(2, reward.roleId()), true, NOW);
+        assertFalse(repository.updateRewardState(GUILD, version.revision(), previous,
+                LevelRepository.RewardState.INVALID, RoleAssignmentReason.MISSING, NOW));
+        assertFalse(repository.finishRoles(oldJob, version.revision(), null, 0, Set.of(), Map.of(), NOW));
+        assertNull(repository.recordRewardGrant(oldJob, reward.roleId(), version.revision()));
+        var updated = repository.rewardRules(GUILD).getFirst();
+        assertEquals(2, updated.reward().level());
+        repository.setRewardEnabled(GUILD, ADMIN, version.revision(), updated, false, NOW);
+        var disabled = repository.rewardRules(GUILD).getFirst();
+        assertFalse(repository.updateRewardState(GUILD, version.revision(), disabled,
+                LevelRepository.RewardState.ACTIVE, null, NOW));
+        assertEquals(LevelRepository.RewardState.DISABLED, repository.rewardRules(GUILD).getFirst().state());
+        assertThrows(ConcurrentModificationException.class,
+                () -> repository.setRewardEnabled(GUILD, ADMIN, version.revision(), updated, true, NOW));
     }
 
     @Test

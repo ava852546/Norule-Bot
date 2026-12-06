@@ -2,6 +2,7 @@ package com.norule.musicbot.discord.bot.service.leveling;
 
 import com.norule.musicbot.discord.bot.service.privateroom.PrivateRoomService;
 import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
+import com.norule.musicbot.domain.leveling.LevelRepository.RewardWait;
 import com.norule.musicbot.domain.leveling.LevelSettings;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
@@ -33,6 +34,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -58,6 +60,7 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("leveling-voice")::unstarted);
         scheduler.scheduleWithFixedDelay(this::tick, 5, 5, TimeUnit.SECONDS);
         delivery = new DiscordLevelingDelivery(leveling, clock, () -> connected, i18n, language);
+        leveling.onRewardSettingsChanged(guildId -> delivery.checkRewards(guildId, 0, null, 0));
         leveling.onVoiceSettingsChanged(this::prepareSettingsRefresh);
     }
 
@@ -164,12 +167,45 @@ public final class DiscordLevelingEvents implements AutoCloseable {
 
     public void rolesRemoved(Member member, List<Role> roles) {
         roles.forEach(role -> leveling.observeRoleRemoval(member.getGuild().getIdLong(), member.getIdLong(), role.getIdLong()));
+        memberRolesChanged(member);
+    }
+
+    public void memberRolesChanged(Member member) {
+        Guild guild = member.getGuild();
+        if (connected == guild.getJDA()) {
+            if (guild.getSelfMember().getIdLong() == member.getIdLong()) {
+                rewardPermissionsChanged(guild, true);
+            } else if (leveling.active(guild.getIdLong()) != null) {
+                delivery.checkRewards(guild.getIdLong(), 0, member.getIdLong(), RewardWait.MEMBER.bit());
+            }
+        }
         dispatchVoiceState(member);
+    }
+
+    public void rewardRoleDeleted(Guild guild, long roleId) {
+        delivery.checkRewards(guild.getIdLong(), roleId, null, RewardWait.ACCESS.bit());
+    }
+
+    public void rewardPermissionsChanged(Guild guild, boolean hierarchyChanged) {
+        if (connected != guild.getJDA()) return;
+        int waitFlags = RewardWait.ACCESS.bit();
+        if (hierarchyChanged) waitFlags |= RewardWait.MEMBER.bit();
+        delivery.checkRewards(guild.getIdLong(), 0, null, waitFlags);
+    }
+
+    public void rewardGuildAvailable(Guild guild) {
+        delivery.checkRewards(guild.getIdLong(), 0, null,
+                RewardWait.CONNECTION.bit() | RewardWait.TRANSIENT.bit() | RewardWait.ACCESS.bit());
+    }
+
+    public void pauseRestAdmissionWhen(BooleanSupplier paused) {
+        delivery.pauseAdmissionWhen(paused);
     }
 
     public void ready(JDA jda) {
         synchronized (leveling) {
             if (scheduler.isShutdown()) return;
+            delivery.connectionChanged();
             connected = jda;
             scheduler.execute(this::tick);
         }
@@ -179,6 +215,7 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         synchronized (leveling) {
             if (guildId == null) {
                 connected = null;
+                delivery.connectionChanged();
                 nextSettlement.clear();
             } else {
                 nextSettlement.remove(guildId);
@@ -332,6 +369,7 @@ public final class DiscordLevelingEvents implements AutoCloseable {
             unavailable(null);
         }
         delivery.close();
+        leveling.onRewardSettingsChanged(ignored -> {});
         leveling.close();
     }
 

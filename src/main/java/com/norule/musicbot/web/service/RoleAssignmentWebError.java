@@ -10,7 +10,8 @@ final class RoleAssignmentWebError {
     static int status(RoleAssignmentReason reason) {
         return switch (reason) {
             case MISSING -> 404;
-            case BOT_PERMISSION, BOT_HIERARCHY, ACTOR_PERMISSION, ACTOR_HIERARCHY, MEMBER_HIERARCHY -> 403;
+            case BOT_PERMISSION, BOT_HIERARCHY, ACTOR_PERMISSION, ACTOR_HIERARCHY, MEMBER_HIERARCHY,
+                 DISCORD_MISSING_ACCESS, DISCORD_MISSING_PERMISSIONS -> 403;
             case SETTINGS_CHANGED -> 409;
             case DISCORD_API -> 502;
             default -> 400;

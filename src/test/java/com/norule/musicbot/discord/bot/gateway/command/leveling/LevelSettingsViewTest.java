@@ -34,16 +34,22 @@ class LevelSettingsViewTest {
                 new LevelSettings.Text(31, 42, 68, 7, 900, 69, true), base.voice(), ids, ids,
                 LevelSettings.RewardMode.REPLACE, notice, new LevelOptions(42, ids, 9.5, boosts, base.options().rankStyle()));
         var version = new LevelRepository.SettingsVersion(settings, 18);
-        var rewards = IntStream.rangeClosed(1, 100).mapToObj(i -> new LevelRepository.Reward(i, i)).toList();
-        var notices = List.of(new LevelRepository.NoticeResult(1, "notice:one", 2, 8, 0, 1, Instant.EPOCH,
-                LevelRepository.NoticeStatus.RETRY, LevelRepository.NoticeReason.MISSING_EMBED_PERMISSION));
+        var states = LevelRepository.RewardState.values();
+        var rewards = IntStream.rangeClosed(1, 100).mapToObj(i ->
+                new LevelRepository.RewardRule(new LevelRepository.Reward(i, i), i, states[i % states.length],
+                        i % states.length == 2 ? com.norule.musicbot.domain.roles.RoleAssignmentReason.BOT_HIERARCHY : null)).toList();
         for (String lang : List.of("en", "zh-TW", "zh-CN")) {
             UnaryOperator<String> t = key -> {
-                String full = "leveling.panel." + key;
+                String full = key.startsWith("role_assignment.") ? key : "leveling.panel." + key;
                 String value = i18n.t(lang, full);
                 assertNotEquals(full, value, lang);
                 return value;
             };
+            for (var reason : LevelRepository.NoticeReason.values()) {
+                t.apply("notice_reason_" + reason.name().toLowerCase(java.util.Locale.ROOT));
+            }
+            var notices = List.of(new LevelRepository.NoticeResult(1, "notice:one", 2, 8, 0, 1, Instant.EPOCH,
+                    LevelRepository.NoticeStatus.RETRY, LevelRepository.NoticeReason.MISSING_EMBED_PERMISSION));
             var view = new LevelSettingsView(t);
             for (var page : LevelSettingsView.Page.values()) {
                 var panel = view.render("token", page, 3, version, rewards, notices, "https://example.com", "", null);

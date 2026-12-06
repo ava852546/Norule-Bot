@@ -56,7 +56,7 @@ enum LevelSettingsForm {
                     toggle("show_rank", notice.showRank()), toggle("show_progress", notice.showProgress()),
                     toggle("show_rewards", notice.showRewards()));
             case REWARD_MODE -> List.of(choice("reward_mode", settings.rewardMode()));
-            case REWARD -> List.of(choice("operation", Operation.ADD), input("role_id", "", 20), number("level", 1));
+            case REWARD -> List.of(choice("operation", RewardOperation.ADD), input("role_id", "", 20), number("level", 1));
             case MULTIPLIER_CAP -> List.of(number("multiplier_cap", settings.options().multiplierCap()));
             case MULTIPLIER_ADD -> List.of(choice("scope", LevelOptions.Scope.SERVER), optional("target_id", "", 20),
                     number("factor", 1), optional("start", "", 30), optional("end", "", 30));
@@ -212,6 +212,7 @@ enum LevelSettingsForm {
     private enum Toggle { ON, OFF }
     private enum Format { EMBED, PLAIN }
     private enum Operation { ADD, REMOVE }
+    enum RewardOperation { ADD, REMOVE, ENABLE, DISABLE }
 
     record Field(String key, String current, int limit, boolean required, List<String> choices, VoiceNumber voiceNumber) {
         Label component(UnaryOperator<String> t) {

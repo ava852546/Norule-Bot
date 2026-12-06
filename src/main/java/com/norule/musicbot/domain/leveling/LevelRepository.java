@@ -24,15 +24,32 @@ public interface LevelRepository {
         }
     }
 
+    enum RewardState { ACTIVE, INVALID, BLOCKED, UNVERIFIED, DISABLED }
+
+    record RewardRule(Reward reward, long version, RewardState state, RoleAssignmentReason reason) {}
+
+    enum RewardWait {
+        RULE(1), MEMBER(2), CONNECTION(4), ACCESS(8), TRANSIENT(16);
+
+        private final int bit;
+
+        RewardWait(int bit) { this.bit = bit; }
+
+        public int bit() { return bit; }
+    }
+
     record Job(long guildId, long userId, String key, JobKind kind, long generation, int attempts,
-               long channelId, int oldLevel, int level, long xp) {}
+               long channelId, int oldLevel, int level, long xp, Instant dueAt) {}
+
+    record OutboxCounts(long queued, long waiting) {}
 
     enum NoticeStatus { QUEUED, SENT, SKIPPED, FAILED, RETRY }
 
     enum NoticeReason {
         LEVEL_UP, DISABLED, CONDITION, NO_REWARD, MEMBER_MISSING, LEVEL_CHANGED, PROFILE_RESET,
         GUILD_UNAVAILABLE, CHANNEL_MISSING, UNSUPPORTED_CHANNEL, CANNOT_SEND, MISSING_EMBED_PERMISSION,
-        DISCORD_PERMISSION, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, SENT
+        DISCORD_PERMISSION, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, SENT,
+        REWARD_INVALID, REWARD_PERMISSION_BLOCKED, REWARD_FAILED, REWARD_ALREADY_GRANTED, REWARD_PENDING
     }
 
     record NoticeResult(long guildId, String eventId, long userId, long channelId, int oldLevel, int newLevel, Instant at,
@@ -127,9 +144,18 @@ public interface LevelRepository {
 
     List<Reward> rewards(long guildId);
 
+    List<RewardRule> rewardRules(long guildId);
+
+    List<Long> rewardGuilds(long afterId, int limit);
+
+    boolean updateRewardState(long guildId, long revision, RewardRule expected, RewardState state,
+                              RoleAssignmentReason reason, Instant now);
+
     void updateReward(long guildId, long actorId, Reward reward, boolean add, Instant now);
 
     void updateReward(long guildId, long actorId, long revision, List<Reward> expected, Reward reward, boolean add, Instant now);
+
+    void setRewardEnabled(long guildId, long actorId, long revision, RewardRule expected, boolean enabled, Instant now);
 
     void syncRoles(long guildId, long userId, Instant now);
 
@@ -137,7 +163,15 @@ public interface LevelRepository {
 
     void roleGrant(long guildId, long userId, long roleId, boolean granted);
 
+    Set<Long> pendingRoleGrants(long guildId, long userId);
+
+    boolean beginRoleGrant(Job job, long revision, RewardRule rule);
+
     String recordRewardGrant(Job job, long roleId);
+
+    String recordRewardGrant(Job job, long roleId, long revision);
+
+    void discardRoleIntent(long guildId, long userId, long roleId);
 
     void recordRewardFailure(Job job, long roleId, RoleAssignmentReason reason);
 
@@ -145,9 +179,20 @@ public interface LevelRepository {
 
     Set<Long> notificationRewards(Job job);
 
+    NoticeReason notificationRewardReason(Job job);
+
     List<NoticeResult> recentNotices(long guildId);
 
     List<Job> pendingJobs(Instant now, int limit);
+
+    List<Job> pendingJobs(Instant now, int limit, JobKind kind, Set<Long> busyGuilds, long afterGuildId);
+
+    OutboxCounts outboxCounts();
+
+    void resumeRoles(long guildId, Long userId, int waitFlags, Instant now);
+
+    boolean finishRoles(Job job, long revision, Instant retryAt, int waitFlags,
+                        Set<Long> waitingRules, Map<Long, NoticeReason> outcomes, Instant now);
 
     boolean jobCurrent(Job job);
 

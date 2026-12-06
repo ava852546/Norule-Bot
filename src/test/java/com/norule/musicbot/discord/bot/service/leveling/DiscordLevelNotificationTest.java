@@ -6,6 +6,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository;
 import com.norule.musicbot.domain.leveling.LevelRepository.NoticeReason;
 import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.roles.RoleAssignmentReason;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
@@ -54,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -117,6 +119,7 @@ class DiscordLevelNotificationTest {
             }
             assertEquals(80, repository.recentNotices(original).getFirst().channelId());
             assertEquals(81, repository.recentNotices(selected).getFirst().channelId());
+            await(() -> repository.managedRoles(rewardGranted, 1).equals(Set.of(98L)));
             assertEquals(Set.of(98L), repository.managedRoles(rewardGranted, 1));
             assertEquals(Map.of((long) rewardGranted, 98L), discord.grantedRoles);
             assertEquals(NoticeStatus.FAILED, repository.recentNotices(denied).getFirst().status());
@@ -373,6 +376,194 @@ class DiscordLevelNotificationTest {
         assertTrue(condition.getAsBoolean(), "expected the outbox worker to finish");
     }
 
+    @Test
+    void confirmedRoleDeletionUnblocksRewardNoticeAndStopsCreatingRoleJobs(@TempDir Path temp) throws Exception {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var repository = new LevelingSqliteRepository(database);
+        var discord = new FakeDiscord();
+        Guild guild = discord.guild(1, 80, TextChannel.class, true);
+        var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                LevelSettings.NoticeWhen.REWARD, 1, 0x2B9D8F, "", false, "");
+        repository.updateReward(1, 500, new LevelRepository.Reward(1, 98), true, NOW);
+        enqueue(repository, 1, guild, notice, 80);
+        var i18n = I18nService.load(temp, "en");
+        try (var leveling = new LevelingService(repository, CLOCK)) {
+            var verify = new DiscordLevelRewards(leveling, CLOCK, ignored -> Set.of(98L));
+            verify.verify(guild, Set.of(), false, () -> true);
+            assertEquals(LevelRepository.RewardState.UNVERIFIED, repository.rewardRules(1).getFirst().state());
+            try (var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "en",
+                    (ignored, id) -> fail("Unexpected channel verify"), ignored -> Set.of(98L))) {
+                delivery.checkRewards(1, 98, null, 0);
+                await(() -> repository.recentNotices(1).getFirst().reason() == NoticeReason.REWARD_INVALID);
+                assertEquals(NoticeStatus.SKIPPED, repository.recentNotices(1).getFirst().status());
+                assertTrue(discord.grantedRoles.isEmpty());
+                assertTrue(discord.sent.isEmpty());
+            }
+        }
+        var restarted = new LevelingSqliteRepository(database);
+        var rule = restarted.rewardRules(1).getFirst();
+        assertEquals(new LevelRepository.Reward(1, 98), rule.reward());
+        assertEquals(LevelRepository.RewardState.INVALID, rule.state());
+        assertEquals(RoleAssignmentReason.MISSING, rule.reason());
+        long revision = restarted.settings(1).revision();
+        restarted.award(List.of(new LevelRepository.Award(1, 2, 80, LevelRepository.Source.TEXT,
+                "next-member", NOW, LocalDate.ofInstant(NOW, ZoneOffset.UTC), 105, 3_000, 0, 0, null, revision)));
+        var pending = restarted.pendingJobs(NOW, 10);
+        assertEquals(List.of(LevelRepository.JobKind.NOTIFICATION), pending.stream().map(LevelRepository.Job::kind).toList());
+        assertEquals(NoticeReason.REWARD_INVALID, restarted.notificationRewardReason(pending.getFirst()));
+    }
+
+    @Test
+    void retriesACommittedDiscordSendWithTheSameNonceAfterLocalCommitFailure(@TempDir Path temp) throws Exception {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var repository = new LevelingSqliteRepository(database);
+        var discord = new FakeDiscord();
+        discord.acceptNonceReplay = true;
+        enqueue(repository, 1, discord.guild(1, 80, TextChannel.class, true), LevelSettings.Destination.ORIGINAL, 80, 0);
+        database.write("test", "installTrigger", SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("""
+                        CREATE TRIGGER fail_notice_commit BEFORE UPDATE ON level_notice_results
+                        WHEN NEW.status = 'SENT' BEGIN SELECT RAISE(ABORT, 'simulated commit failure'); END
+                        """);
+            }
+            return null;
+        });
+        var i18n = I18nService.load(temp, "en");
+        try (var leveling = new LevelingService(repository, CLOCK);
+             var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "en")) {
+            await(() -> discord.sent.containsKey(1L));
+        }
+        assertEquals(NoticeStatus.QUEUED, repository.recentNotices(1).getFirst().status());
+        assertEquals(1, repository.pendingJobs(NOW, 10).size());
+        database.write("test", "removeTrigger", SqliteDatabase.Priority.CRITICAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.execute("DROP TRIGGER fail_notice_commit");
+            }
+            return null;
+        });
+        var restarted = new LevelingSqliteRepository(database);
+        try (var leveling = new LevelingService(restarted, CLOCK);
+             var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "en")) {
+            await(() -> restarted.recentNotices(1).getFirst().status() == NoticeStatus.SENT);
+            assertTrue(restarted.pendingJobs(NOW, 10).isEmpty());
+        }
+        assertEquals(1, discord.sent.size());
+        assertTrue(discord.nonces.size() >= 2);
+        assertEquals(1, Set.copyOf(discord.nonces).size());
+        assertEquals(105, restarted.rank(1, 1).profile().totalXp());
+    }
+
+    @Test
+    void aSlowRoleRequestDoesNotBlockOtherGuildsOrOrdinaryNotices(@TempDir Path temp) throws Exception {
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        var discord = new FakeDiscord();
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        discord.beforeGrant = guildId -> {
+            if (guildId != 1) return;
+            started.countDown();
+            try {
+                assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw new java.util.concurrent.CancellationException();
+            }
+        };
+        for (long id : List.of(1L, 2L)) {
+            discord.roles.put(id, rewardRole(98));
+            repository.updateReward(id, 500, new LevelRepository.Reward(1, 98), true, NOW);
+            enqueue(repository, id, discord.guild(id, 80, TextChannel.class, true), LevelSettings.Destination.ORIGINAL, 80, 0);
+        }
+        var i18n = I18nService.load(temp, "en");
+        try (var leveling = new LevelingService(repository, CLOCK);
+             var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "en")) {
+            assertTrue(started.await(8, TimeUnit.SECONDS));
+            try {
+                await(() -> repository.managedRoles(2, 1).equals(Set.of(98L))
+                        && repository.recentNotices(1).getFirst().status() == NoticeStatus.SENT
+                        && repository.recentNotices(2).getFirst().status() == NoticeStatus.SENT);
+                assertFalse(discord.grantedRoles.containsKey(1L));
+            } finally {
+                release.countDown();
+            }
+            await(() -> repository.managedRoles(1, 1).equals(Set.of(98L)));
+        }
+    }
+
+    @Test
+    void restartReconcilesHeldRolesOnlyWhenAStoredGrantIntentExists(@TempDir Path temp) throws Exception {
+        var database = new SqliteDatabase(temp.resolve("leveling.db"));
+        var repository = new LevelingSqliteRepository(database);
+        var discord = new FakeDiscord();
+        for (long id : List.of(1L, 2L)) {
+            discord.roles.put(id, rewardRole(98));
+            discord.heldRoleGuilds.add(id);
+            repository.updateReward(id, 500, new LevelRepository.Reward(1, 98), true, NOW);
+            var notice = new LevelSettings.Notification(LevelSettings.Destination.ORIGINAL, 0, true,
+                    LevelSettings.NoticeWhen.REWARD, 1, 0x2B9D8F, "", false, "");
+            enqueue(repository, id, discord.guild(id, 80, TextChannel.class, true), notice, 80);
+        }
+        var job = repository.pendingJobs(NOW, 10).stream().filter(item -> item.guildId() == 1).findFirst().orElseThrow();
+        long revision = repository.settings(1).revision();
+        assertTrue(repository.updateRewardState(1, revision, repository.rewardRules(1).getFirst(),
+                LevelRepository.RewardState.ACTIVE, null, NOW));
+        assertTrue(repository.beginRoleGrant(job, revision, repository.rewardRules(1).getFirst()));
+        assertTrue(repository.managedRoles(1, 1).isEmpty());
+        assertEquals(Set.of(98L), repository.pendingRoleGrants(1, 1));
+
+        var restarted = new LevelingSqliteRepository(database);
+        var i18n = I18nService.load(temp, "en");
+        try (var leveling = new LevelingService(restarted, CLOCK);
+             var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "en")) {
+            await(() -> restarted.recentNotices(1).getFirst().status() == NoticeStatus.SENT
+                    && restarted.recentNotices(2).getFirst().reason() == NoticeReason.REWARD_ALREADY_GRANTED);
+        }
+        assertEquals(Set.of(98L), restarted.managedRoles(1, 1));
+        assertTrue(restarted.pendingRoleGrants(1, 1).isEmpty());
+        assertTrue(restarted.managedRoles(2, 1).isEmpty());
+        assertTrue(discord.grantedRoles.isEmpty());
+        assertEquals(105, restarted.rank(1, 1).profile().totalXp());
+    }
+
+    private static Role rewardRole(long id) {
+        return mock(Role.class, (self, method, args) -> switch (method.getName()) {
+            case "getIdLong" -> id;
+            case "getName" -> "Level one reward";
+            case "isPublicRole", "isManaged" -> false;
+            case "getPermissionsRaw" -> 0L;
+            default -> throw new AssertionError(method);
+        });
+    }
+
+    @Test
+    void replacementKeepsTheExistingManagedRoleWhenTheNewRuleIsInvalid(@TempDir Path temp) {
+        var repository = new LevelingSqliteRepository(new SqliteDatabase(temp.resolve("leveling.db")));
+        var discord = new FakeDiscord();
+        discord.roles.put(1L, rewardRole(77));
+        discord.heldRoleGuilds.add(1L);
+        Guild guild = discord.guild(1, 80, TextChannel.class, true);
+        var defaults = LevelSettings.DEFAULT;
+        var settings = new LevelSettings(true, defaults.zone(), defaults.formula(), defaults.text(), defaults.voice(),
+                defaults.excludedChannels(), defaults.excludedRoles(), LevelSettings.RewardMode.REPLACE,
+                defaults.notification(), defaults.options());
+        repository.saveSettings(1, 500, 0, settings, NOW);
+        repository.updateReward(1, 500, new LevelRepository.Reward(1, 77), true, NOW);
+        repository.updateReward(1, 500, new LevelRepository.Reward(2, 98), true, NOW);
+        repository.adjust(1, 500, 1, LevelRepository.Adjustment.SET, 300, "seed", NOW);
+        repository.roleGrant(1, 1, 77, true);
+        try (var leveling = new LevelingService(repository, CLOCK)) {
+            var job = repository.pendingJobs(NOW, 10).getFirst();
+            var version = leveling.active(1);
+            var delivery = new DiscordLevelRewards(leveling, CLOCK, ignored -> Set.of(77L));
+            delivery.sync(guild, discord.members.get(1L), version, job, 2, NOW, () -> repository.jobCurrent(job));
+        }
+        assertEquals(LevelRepository.RewardState.INVALID, repository.rewardRules(1).getLast().state());
+        assertEquals(Set.of(77L), repository.managedRoles(1, 1));
+        assertTrue(repository.pendingJobs(NOW.plusSeconds(300), 10).isEmpty());
+        assertTrue(discord.grantedRoles.isEmpty());
+    }
+
     private static final class FakeDiscord {
         final Map<Long, Guild> guilds = new HashMap<>();
         final Map<Long, Member> members = new HashMap<>();
@@ -381,7 +572,16 @@ class DiscordLevelNotificationTest {
         final Map<Long, RuntimeException> rejectedSends = new ConcurrentHashMap<>();
         final Map<Long, Long> grantedRoles = new ConcurrentHashMap<>();
         final Map<Long, MessageCreateData> sent = new ConcurrentHashMap<>();
-        final JDA jda = mock(JDA.class, (self, method, args) -> guilds.get((Long) args[0]));
+        final java.util.concurrent.CopyOnWriteArrayList<String> nonces = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final Set<Long> heldRoleGuilds = ConcurrentHashMap.newKeySet();
+        boolean acceptNonceReplay;
+        java.util.function.LongConsumer beforeGrant = ignored -> {};
+        final JDA jda = mock(JDA.class, (self, method, args) -> switch (method.getName()) {
+            case "getStatus" -> JDA.Status.CONNECTED;
+            case "getGuildById" -> guilds.get((Long) args[0]);
+            case "getUnavailableGuilds" -> Set.of();
+            default -> throw new AssertionError(method);
+        });
 
         void addChannel(long guildId, long channelId, Class<?> type) {
             var union = mock(MessageChannelUnion.class, (self, method, args) -> channelId);
@@ -390,15 +590,21 @@ class DiscordLevelNotificationTest {
                 case "canTalk" -> true;
                 case "isArchived", "isLocked" -> false;
                 case "getGuild" -> guilds.get(guildId);
-                case "sendMessage" -> mock(MessageCreateAction.class, (action, called, parameters) -> {
-                    if ("submit".equals(called.getName())) {
-                        var rejection = rejectedSends.remove(guildId);
-                        if (rejection != null) return CompletableFuture.failedFuture(rejection);
-                        assertNull(sent.putIfAbsent(guildId, (MessageCreateData) args[0]));
-                        return CompletableFuture.completedFuture(message);
-                    }
-                    return action;
-                });
+                case "sendMessage" -> {
+                    var nonce = new AtomicReference<String>();
+                    yield mock(MessageCreateAction.class, (action, called, parameters) -> {
+                        if ("setNonce".equals(called.getName())) nonce.set((String) parameters[0]);
+                        if ("submit".equals(called.getName())) {
+                            var rejection = rejectedSends.remove(guildId);
+                            if (rejection != null) return CompletableFuture.failedFuture(rejection);
+                            if (nonce.get() != null) nonces.add(nonce.get());
+                            var first = sent.putIfAbsent(guildId, (MessageCreateData) args[0]);
+                            if (!acceptNonceReplay) assertNull(first);
+                            return CompletableFuture.completedFuture(message);
+                        }
+                        return action;
+                    });
+                }
                 default -> throw new AssertionError(method);
             });
             channels.computeIfAbsent(guildId, ignored -> new ConcurrentHashMap<>()).put(channelId, channel);
@@ -419,7 +625,7 @@ class DiscordLevelNotificationTest {
                 case "getId" -> "1";
                 case "getIdLong" -> 1L;
                 case "getGuild" -> guilds.get(guildId);
-                case "getRoles" -> List.of();
+                case "getRoles" -> heldRoleGuilds.contains(guildId) ? List.of(roles.get(guildId)) : List.of();
                 default -> throw new AssertionError(method);
             });
             Guild guild = mock(Guild.class, (self, method, args) -> switch (method.getName()) {
@@ -442,6 +648,7 @@ class DiscordLevelNotificationTest {
                 }
                 case "addRoleToMember" -> mock(AuditableRestAction.class, (action, called, parameters) -> {
                     if ("complete".equals(called.getName())) {
+                        beforeGrant.accept(guildId);
                         assertNull(grantedRoles.putIfAbsent(guildId, ((Role) args[1]).getIdLong()));
                         return null;
                     }

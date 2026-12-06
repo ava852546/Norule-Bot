@@ -167,19 +167,26 @@ final class LevelSettingsPanel {
     private void applyForm(LevelingService service, Context context, InteractionHook hook, Screen screen,
                            LevelSettingsForm form, LevelSettingsForm.Values values) {
         if (form == LevelSettingsForm.REWARD) {
-            boolean add = values.adding();
+            var operation = values.choice("operation", LevelSettingsForm.RewardOperation.class);
+            if (operation == LevelSettingsForm.RewardOperation.ENABLE || operation == LevelSettingsForm.RewardOperation.DISABLE) {
+                showRewardToggle(service, context, hook, screen, values.id("role_id"),
+                        operation == LevelSettingsForm.RewardOperation.ENABLE);
+                return;
+            }
+            boolean add = operation == LevelSettingsForm.RewardOperation.ADD;
             var reward = new LevelRepository.Reward(values.integer("level"), values.id("role_id"));
+            var expected = screen.rules.stream().map(LevelRepository.RewardRule::reward).toList();
             if (service.settings(context.guildId()).revision() != screen.version.revision()
-                    || !service.rewards(context.guildId()).equals(screen.rewards)) {
+                    || !service.rewards(context.guildId()).equals(expected)) {
                 throw new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, reward.roleId(),
                         context.guild().getRoleById(reward.roleId()));
             }
             rolePermissions.editReward(context.guild(), context.actor(), reward.roleId(), add);
-            if (!add && !screen.rewards.contains(reward)) throw new IllegalArgumentException("Unknown reward");
+            if (!add && !expected.contains(reward)) throw new IllegalArgumentException("Unknown reward");
             Pending pending = new Pending(text(context.lang(), add ? "confirm_reward_add" : "confirm_reward_remove")
                     + "\n" + LevelSettingsView.reward(reward), (current, actor) -> {
                         rolePermissions.editReward(actor.guild(), actor.actor(), reward.roleId(), add);
-                        current.updateReward(actor.guildId(), actor.actor().getIdLong(), screen.version.revision(), screen.rewards, reward, add);
+                        current.updateReward(actor.guildId(), actor.actor().getIdLong(), screen.version.revision(), expected, reward, add);
                         return text(actor.lang(), "saved");
                     });
             show(service, context, hook, screen, screen.page, screen.index, "", pending);
@@ -207,6 +214,21 @@ final class LevelSettingsPanel {
             save(service, context, screen, next);
             show(service, context, hook, screen, screen.page, screen.index, text(context.lang(), "saved"), null);
         }
+    }
+
+    private void showRewardToggle(LevelingService service, Context context, InteractionHook hook, Screen screen, long roleId,
+                                  boolean enabled) {
+        var rule = screen.rules.stream().filter(item -> item.reward().roleId() == roleId).findFirst().orElseThrow(() ->
+                new IllegalArgumentException("Unknown reward"));
+        requireCurrent(service, context, screen);
+        rolePermissions.editReward(context.guild(), context.actor(), roleId, enabled);
+        Pending pending = new Pending(text(context.lang(), enabled ? "confirm_reward_enable" : "confirm_reward_disable")
+                + "\n" + LevelSettingsView.reward(rule.reward()), (current, actor) -> {
+                    rolePermissions.editReward(actor.guild(), actor.actor(), roleId, enabled);
+                    current.setRewardEnabled(actor.guildId(), actor.actor().getIdLong(), screen.version.revision(), rule, enabled);
+                    return text(actor.lang(), "saved");
+                });
+        show(service, context, hook, screen, screen.page, screen.index, "", pending);
     }
 
     private void stageSettings(LevelingService service, Context context, InteractionHook hook, Screen screen,
@@ -319,13 +341,15 @@ final class LevelSettingsPanel {
                       String status, Pending pending) {
         Screen next = new Screen(UUID.randomUUID().toString(), context.guildId(), context.actor().getIdLong(),
                 page, index, pending == null ? service.settings(context.guildId()) : previous.version,
-                pending == null ? service.rewards(context.guildId()) : previous.rewards,
+                pending == null ? service.rewardRules(context.guildId()) : previous.rules,
                 Instant.now().plusSeconds(pending == null ? PANEL_SECONDS : CONFIRM_SECONDS), pending);
         if (previous != null) next.messageId = previous.messageId;
         var notices = page == Page.NOTIFICATIONS && pending == null ? service.recentNotices(context.guildId())
                 : List.<LevelRepository.NoticeResult>of();
+        var rules = page == Page.REWARDS && pending == null ? next.rules.stream()
+                .map(rule -> rolePermissions.inspectReward(context.guild(), rule)).toList() : next.rules;
         var panel = new LevelSettingsView(key -> text(context.lang(), key))
-                .render(next.token, page, index, next.version, next.rewards, notices, dashboard(context.guildId()),
+                .render(next.token, page, index, next.version, rules, notices, dashboard(context.guildId()),
                         status, pending == null ? null : pending.prompt());
         synchronized (screens) {
             cleanupExpiredRequests(Instant.now());
@@ -421,7 +445,7 @@ final class LevelSettingsPanel {
     }
 
     String text(String lang, String key) {
-        String fullKey = "leveling.panel." + key;
+        String fullKey = key.startsWith("role_assignment.") ? key : "leveling.panel." + key;
         String translated = i18n.get().t(lang, fullKey);
         return translated.isBlank() || translated.equals(fullKey) ? "—" : translated;
     }
@@ -465,7 +489,7 @@ final class LevelSettingsPanel {
         private final Page page;
         private final int index;
         private final LevelRepository.SettingsVersion version;
-        private final List<LevelRepository.Reward> rewards;
+        private final List<LevelRepository.RewardRule> rules;
         private final Instant expiresAt;
         private final Pending pending;
         private final AtomicBoolean busy = new AtomicBoolean();
@@ -474,14 +498,14 @@ final class LevelSettingsPanel {
         private boolean confirmAttempted;
 
         private Screen(String token, long guildId, long actorId, Page page, int index, LevelRepository.SettingsVersion version,
-                       List<LevelRepository.Reward> rewards, Instant expiresAt, Pending pending) {
+                       List<LevelRepository.RewardRule> rules, Instant expiresAt, Pending pending) {
             this.token = token;
             this.guildId = guildId;
             this.actorId = actorId;
             this.page = page;
             this.index = index;
             this.version = version;
-            this.rewards = rewards;
+            this.rules = rules;
             this.expiresAt = expiresAt;
             this.pending = pending;
         }

@@ -1,5 +1,7 @@
 package com.norule.musicbot.discord.bot.service.roles;
 
+import com.norule.musicbot.domain.leveling.LevelRepository.RewardRule;
+import com.norule.musicbot.domain.leveling.LevelRepository.RewardState;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
@@ -60,6 +62,21 @@ public final class DiscordRolePermissions {
         Role role = assignable(guild, id, guild.getRoleById(id));
         actorHierarchy(actor, id, role);
         return role;
+    }
+
+    public RewardRule inspectReward(Guild guild, RewardRule rule) {
+        if (rule.state() == RewardState.DISABLED || rule.reason() != null) return rule;
+        try {
+            target(guild, null, rule.reward().roleId());
+            return rule;
+        } catch (RoleAssignmentFailure failure) {
+            return switch (failure.reason()) {
+                case MISSING -> new RewardRule(rule.reward(), rule.version(), RewardState.UNVERIFIED, null);
+                case BOT_PERMISSION, BOT_HIERARCHY ->
+                        new RewardRule(rule.reward(), rule.version(), RewardState.BLOCKED, failure.reason());
+                default -> new RewardRule(rule.reward(), rule.version(), RewardState.INVALID, failure.reason());
+            };
+        }
     }
 
     private Role assignable(Guild guild, long id, Role role) {

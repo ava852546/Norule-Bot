@@ -51,6 +51,7 @@ public final class LevelingService implements AutoCloseable {
     private final EventJournal journal;
     private final Clock clock;
     private final LongConsumer notificationDestinationChanged;
+    private volatile LongConsumer rewardSettingsChanged = guildId -> {};
     private final ConcurrentHashMap<Long, SettingsVersion> enabled = new ConcurrentHashMap<>();
     private final Set<Long> configured = ConcurrentHashMap.newKeySet();
     private final ArrayBlockingQueue<Write> writes = new ArrayBlockingQueue<>(4_096);
@@ -285,17 +286,45 @@ public final class LevelingService implements AutoCloseable {
         return repository.rewards(guildId);
     }
 
+    public List<LevelRepository.RewardRule> rewardRules(long guildId) {
+        return repository.rewardRules(guildId);
+    }
+
+    public List<Long> rewardGuilds(long afterId, int limit) {
+        return repository.rewardGuilds(afterId, limit);
+    }
+
+    public void onRewardSettingsChanged(LongConsumer listener) {
+        rewardSettingsChanged = listener;
+    }
+
+    public boolean updateRewardState(long guildId, long revision, LevelRepository.RewardRule expected,
+                                     LevelRepository.RewardState state, RoleAssignmentReason reason) {
+        boolean changed = repository.updateRewardState(guildId, revision, expected, state, reason, clock.instant());
+        if (changed) notificationDestinationChanged.accept(guildId);
+        return changed;
+    }
+
     public void updateReward(long guildId, long actorId, LevelRepository.Reward reward, boolean add) {
         repository.updateReward(guildId, actorId, reward, add, clock.instant());
+        rewardSettingsChanged.accept(guildId);
     }
 
     public void updateReward(long guildId, long actorId, long revision, List<LevelRepository.Reward> expected,
                              LevelRepository.Reward reward, boolean add) {
         repository.updateReward(guildId, actorId, revision, expected, reward, add, clock.instant());
+        rewardSettingsChanged.accept(guildId);
     }
 
     public void syncRoles(long guildId, long userId) {
         repository.syncRoles(guildId, userId, clock.instant());
+    }
+
+    public void setRewardEnabled(long guildId, long actorId, long revision, LevelRepository.RewardRule expected,
+                                 boolean enabled) {
+        repository.setRewardEnabled(guildId, actorId, revision, expected, enabled, clock.instant());
+        rewardSettingsChanged.accept(guildId);
+        notificationDestinationChanged.accept(guildId);
     }
 
     public Set<Long> managedRoles(long guildId, long userId) {
@@ -312,6 +341,14 @@ public final class LevelingService implements AutoCloseable {
 
     public List<LevelRepository.Job> pendingJobs() {
         return repository.pendingJobs(clock.instant(), 16);
+    }
+
+    public List<LevelRepository.Job> pendingJobs(LevelRepository.JobKind kind, Set<Long> busyGuilds, long afterGuildId, int limit) {
+        return repository.pendingJobs(clock.instant(), limit, kind, busyGuilds, afterGuildId);
+    }
+
+    public LevelRepository.OutboxCounts outboxCounts() {
+        return repository.outboxCounts();
     }
 
     public boolean jobCurrent(LevelRepository.Job job) {
@@ -336,8 +373,33 @@ public final class LevelingService implements AutoCloseable {
         return repository.notificationRewards(job);
     }
 
-    public String recordRewardGrant(LevelRepository.Job job, long roleId) {
-        return repository.recordRewardGrant(job, roleId);
+    public LevelRepository.NoticeReason notificationRewardReason(LevelRepository.Job job) {
+        return repository.notificationRewardReason(job);
+    }
+
+    public Set<Long> pendingRoleGrants(long guildId, long userId) {
+        return repository.pendingRoleGrants(guildId, userId);
+    }
+
+    public boolean beginRoleGrant(LevelRepository.Job job, long revision, LevelRepository.RewardRule rule) {
+        return repository.beginRoleGrant(job, revision, rule);
+    }
+
+    public void discardRoleIntent(long guildId, long userId, long roleId) {
+        repository.discardRoleIntent(guildId, userId, roleId);
+    }
+
+    public void resumeRoles(long guildId, Long userId, int waitFlags) {
+        repository.resumeRoles(guildId, userId, waitFlags, clock.instant());
+    }
+
+    public boolean finishRoles(LevelRepository.Job job, long revision, Instant retryAt, int waitFlags,
+                               Set<Long> waitingRules, Map<Long, LevelRepository.NoticeReason> outcomes) {
+        return repository.finishRoles(job, revision, retryAt, waitFlags, waitingRules, outcomes, clock.instant());
+    }
+
+    public String recordRewardGrant(LevelRepository.Job job, long roleId, long revision) {
+        return repository.recordRewardGrant(job, roleId, revision);
     }
 
     public void recordRewardFailure(LevelRepository.Job job, long roleId, RoleAssignmentReason reason) {

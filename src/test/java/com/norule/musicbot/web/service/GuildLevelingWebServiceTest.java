@@ -96,7 +96,18 @@ class GuildLevelingWebServiceTest {
             repository.recordRewardGrant(job, 71);
             assertFalse(rewardRow(route).hasKey("deliveryIssueCode"));
             roles.exists = false;
+            assertEquals("UNVERIFIED", rewardRow(route).getString("state"));
+            assertFalse(rewardRow(route).hasKey("issueCode"));
+            assertTrue(leveling.updateRewardState(1, leveling.settings(1).revision(), leveling.rewardRules(1).getFirst(),
+                    LevelRepository.RewardState.INVALID, RoleAssignmentReason.MISSING));
+            assertEquals("INVALID", rewardRow(route).getString("state"));
             assertEquals(RoleAssignmentReason.MISSING.code(), rewardRow(route).getString("issueCode"));
+            String previousRule = rewardRow(route).getString("ruleVersion");
+            assertTrue(request(route, "PATCH", "/rewards/71",
+                    DataObject.empty().put("enabled", false).put("ruleVersion", previousRule), 200).getBoolean("ok"));
+            assertEquals("DISABLED", rewardRow(route).getString("state"));
+            assertEquals(RoleAssignmentReason.SETTINGS_CHANGED.code(), request(route, "PATCH", "/rewards/71",
+                    DataObject.empty().put("enabled", true).put("ruleVersion", previousRule), 409).getString("errorCode"));
             assertTrue(request(route, "DELETE", "/rewards/71", null, 200).getBoolean("ok"));
             assertTrue(leveling.rewards(1).isEmpty());
         } finally {

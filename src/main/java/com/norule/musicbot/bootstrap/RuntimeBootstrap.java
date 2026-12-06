@@ -288,6 +288,7 @@ public final class RuntimeBootstrap {
             return web.isEnabled() ? web.getPublicBaseUrl() : "";
         };
         musicCommandListener.initializeLeveling(LEVELING_SERVICE.get(), dashboardBase);
+        if (levelingEvents != null) levelingEvents.pauseRestAdmissionWhen(musicCommandListener.backgroundRest()::paused);
         musicCommandListener.initializeSettingsDashboard(dashboardBase);
         try {
             var selfRoleDatabase = sharedSqliteDatabase != null ? sharedSqliteDatabase

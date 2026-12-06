@@ -303,14 +303,15 @@ final class GuildLevelingWebService {
         if ("GET".equals(method) && detail.isEmpty()) {
             DataArray values = DataArray.empty();
             var failures = service.rewardFailures(guildId);
-            for (var reward : service.rewards(guildId)) {
+            for (var stored : service.rewardRules(guildId)) {
+                var rule = rolePermissions.inspectReward(guild, stored);
+                var reward = rule.reward();
                 long id = reward.roleId();
-                var row = DataObject.empty().put("roleId", Long.toString(id)).put("level", reward.level());
-                try {
-                    row.put("name", rolePermissions.target(guild, null, id).getName());
-                } catch (RoleAssignmentFailure failure) {
-                    row.put("name", failure.roleName()).put("issueCode", failure.reason().code());
-                }
+                var role = guild.getRoleById(id);
+                var row = DataObject.empty().put("roleId", Long.toString(id)).put("level", reward.level())
+                        .put("name", role == null ? "" : role.getName()).put("state", rule.state().name())
+                        .put("ruleVersion", Long.toString(stored.version()));
+                if (rule.reason() != null) row.put("issueCode", rule.reason().code());
                 RoleAssignmentReason delivery = failures.get(id);
                 if (delivery != null) row.put("deliveryIssueCode", delivery.code());
                 values.add(row);
@@ -318,9 +319,28 @@ final class GuildLevelingWebService {
             json(exchange, DataObject.empty().put("rewards", values));
             return;
         }
+        if ("PATCH".equals(method) && !detail.isEmpty()) {
+            long id = Long.parseLong(detail);
+            DataObject data = body(exchange, MAX_BODY);
+            if (!data.hasKey("enabled")) throw new IllegalArgumentException("Missing reward state");
+            boolean enabled = data.getBoolean("enabled");
+            long expectedVersion = Long.parseLong(data.getString("ruleVersion"));
+            var version = service.settings(guildId);
+            var rule = service.rewardRules(guildId).stream().filter(item -> item.reward().roleId() == id
+                    && item.version() == expectedVersion).findFirst().orElseThrow(() ->
+                    new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, id, guild.getRoleById(id)));
+            rolePermissions.editReward(guild, actor, id, enabled);
+            try {
+                service.setRewardEnabled(guildId, actor.getIdLong(), version.revision(), rule, enabled);
+            } catch (ConcurrentModificationException stale) {
+                throw new RoleAssignmentFailure(RoleAssignmentReason.SETTINGS_CHANGED, id, guild.getRoleById(id));
+            }
+            json(exchange, DataObject.empty().put("ok", true));
+            return;
+        }
         boolean add = "POST".equals(method) && detail.isEmpty();
         if (!add && !("DELETE".equals(method) && !detail.isEmpty())) {
-            methodNotAllowed(exchange, "GET, POST, DELETE");
+            methodNotAllowed(exchange, "GET, POST, PATCH, DELETE");
             return;
         }
         var version = service.settings(guildId);

@@ -438,6 +438,16 @@ function selectPage(page: number) { void run(request => loadBoard(request, page)
 
 function findRank() { void run(request => loadBoard(request, 1, boardSearch.value.trim())) }
 
+function toggleReward(reward: LevelingReward) {
+  void run(async request => {
+    await request(`/rewards/${encodeURIComponent(reward.roleId)}`, payload('PATCH', {
+      enabled: reward.state === 'DISABLED',
+      ruleVersion: reward.ruleVersion,
+    }))
+    await loadView(request)
+  }, 'write')
+}
+
 function editReward(roleId = '') {
   void run(async request => {
     if (roleId) {
@@ -607,12 +617,20 @@ function olderAudits() {
           <li v-for="reward in rewards" :key="reward.roleId">
             <div>
               <span>Lv. {{ reward.level }} · {{ reward.name || reward.roleId }}</span>
-              <p v-if="reward.issueCode" class="leveling-reward-issue">{{ roleIssue(reward.issueCode) }}</p>
+              <p class="leveling-reward-issue">{{ label(`reward_state_${reward.state.toLowerCase()}`, reward.state) }}</p>
+              <p v-if="reward.issueCode" class="leveling-reward-issue">
+                {{ reward.issueCode === 'ROLE_ASSIGNMENT_MISSING' ? label('reward_role_deleted', roleIssue(reward.issueCode)) : roleIssue(reward.issueCode) }}
+              </p>
               <p v-else-if="reward.deliveryIssueCode" class="leveling-reward-issue">
                 {{ t('leveling_reward_delivery_issue', '最近曾發放失敗。{reason}', { reason: roleIssue(reward.deliveryIssueCode) }) }}
               </p>
             </div>
-            <button type="button" class="nr-button" :disabled="busy" @click="editReward(reward.roleId)">{{ label('remove', '移除') }}</button>
+            <div class="leveling-reward-actions">
+              <button type="button" class="nr-button" :disabled="busy" @click="toggleReward(reward)">
+                {{ reward.state === 'DISABLED' ? label('reward_enable', '啟用') : label('reward_disable', '停用') }}
+              </button>
+              <button type="button" class="nr-button" :disabled="busy" @click="editReward(reward.roleId)">{{ label('remove', '移除') }}</button>
+            </div>
           </li>
         </ul>
         <p v-else>{{ label('no_rewards', '目前沒有等級獎勵。') }}</p>
@@ -808,6 +826,7 @@ function olderAudits() {
 .leveling-status { margin: 0; color: var(--nr-muted); white-space: pre-line; }
 .leveling-status[role='alert'] { color: var(--nr-ink); font-weight: 700; }
 .leveling-reward-issue { margin: .25rem 0 0; color: var(--nr-muted); overflow-wrap: anywhere; }
+.leveling-reward-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; }
 .leveling-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1rem; margin: 0 0 1.5rem; }
 .leveling-metrics > div { border-bottom: 1px solid var(--nr-line); padding-bottom: .5rem; }
 .leveling-metrics dt { color: var(--nr-muted); font-size: .85rem; }

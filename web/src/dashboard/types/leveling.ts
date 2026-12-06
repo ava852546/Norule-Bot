@@ -99,6 +99,8 @@ export interface LevelingReward {
   roleId: string
   name: string
   level: number
+  state: 'ACTIVE' | 'INVALID' | 'BLOCKED' | 'UNVERIFIED' | 'DISABLED'
+  ruleVersion: string
   issueCode?: string
   deliveryIssueCode?: string
 }

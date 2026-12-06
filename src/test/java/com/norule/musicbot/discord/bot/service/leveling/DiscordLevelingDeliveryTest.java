@@ -49,6 +49,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DiscordLevelingDeliveryTest {
     @Test
+    void discordRateLimitsAndTransportErrorsAreRetryableButAccessErrorsAreNot() {
+        var rateLimited = new net.dv8tion.jda.api.exceptions.RateLimitedException("/guilds/1/members/2/roles/8", 1000);
+        for (Throwable error : List.of(rateLimited, new java.net.SocketTimeoutException(), new IOException())) {
+            assertTrue(DiscordLevelRewards.apiFailure(new java.util.concurrent.CompletionException(error)).retryable());
+        }
+        var missing = ErrorResponseException.create(ErrorResponse.MISSING_ACCESS,
+                new Response(null, 403, "simulated missing access", 0, Set.of()));
+        assertEquals(DiscordLevelRewards.ApiFailure.MISSING_ACCESS, DiscordLevelRewards.apiFailure(missing));
+        assertFalse(DiscordLevelRewards.apiFailure(missing).retryable());
+    }
+
+    @Test
     void partialFailureKeepsXpValidGrantsAndTheOrdinaryNoticeAndAllowsRetry(@TempDir Path temp) throws Exception {
         var database = new SqliteDatabase(temp.resolve("leveling.db"));
         var repository = new LevelingSqliteRepository(database);
@@ -94,7 +106,12 @@ class DiscordLevelingDeliveryTest {
             });
             default -> throw new AssertionError(method);
         });
-        var jda = proxy(JDA.class, (self, method, args) -> guildRef.get());
+        var jda = proxy(JDA.class, (self, method, args) -> switch (method.getName()) {
+            case "getStatus" -> JDA.Status.CONNECTED;
+            case "getGuildById" -> guildRef.get();
+            case "getUnavailableGuilds" -> Set.of();
+            default -> throw new AssertionError(method);
+        });
         guildRef.set(proxy(Guild.class, (self, method, args) -> switch (method.getName()) {
             case "getIdLong" -> 1L;
             case "getName" -> "Test guild";
@@ -123,6 +140,7 @@ class DiscordLevelingDeliveryTest {
             var i18n = I18nService.load(temp.resolve("lang"), "en");
             try (var delivery = new DiscordLevelingDelivery(leveling, clock, () -> jda, () -> i18n, ignored -> "en")) {
                 await(() -> repository.recentNotices(1).stream().anyMatch(notice -> notice.status() == LevelRepository.NoticeStatus.SENT));
+                await(() -> repository.rewardFailures(1).get(8L) == RoleAssignmentReason.DISCORD_API && held.contains(9L));
                 assertEquals(1, notices.get());
                 assertEquals(Set.of(9L), held);
                 assertEquals(150, leveling.rank(1, 2).profile().totalXp());
@@ -131,12 +149,13 @@ class DiscordLevelingDeliveryTest {
 
                 phase.set(1);
                 now.updateAndGet(time -> time.plusSeconds(6));
-                await(() -> repository.pendingJobs(clock.instant().plusSeconds(10), 10).stream()
-                        .anyMatch(job -> job.kind() == LevelRepository.JobKind.ROLES && job.attempts() == 2));
+                await(() -> repository.rewardFailures(1).get(8L) == RoleAssignmentReason.MEMBER_HIERARCHY
+                        && repository.pendingJobs(clock.instant().plusSeconds(300), 10).isEmpty());
                 assertEquals(RoleAssignmentReason.MEMBER_HIERARCHY, repository.rewardFailures(1).get(8L));
                 assertEquals(Set.of(9L), held);
                 phase.set(2);
                 now.updateAndGet(time -> time.plusSeconds(11));
+                delivery.checkRewards(1, 0, null, LevelRepository.RewardWait.MEMBER.bit());
                 await(() -> leveling.managedRoles(1, 2).equals(roles.keySet()));
                 assertEquals(roles.keySet(), held);
                 assertTrue(repository.rewardFailures(1).isEmpty());
