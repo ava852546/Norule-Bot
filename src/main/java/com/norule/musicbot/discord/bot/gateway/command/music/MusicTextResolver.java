@@ -25,7 +25,7 @@ public final class MusicTextResolver {
     }
 
     public String panelStatus(String lang, MusicPanelModeResolver.Selection mode) {
-        String reasonKey = panelReasonKey(mode.reason());
+        String reasonKey = panelReasonKey(mode);
         String permissions = mode.missingPermissions().isEmpty()
                 ? musicText(lang, mode.modern() ? "panel_permissions_none" : "panel_permissions_unknown")
                 : mode.missingPermissions().stream().map(permission -> musicText(lang, "panel_permission_" + permission))
@@ -35,6 +35,10 @@ public final class MusicTextResolver {
                         "configured", mode.configured().name(), "effective", mode.effective().name(),
                         "reason", musicText(lang, reasonKey), "permissions", permissions))
                 + "\n" + musicText(lang, "panel_repair");
+    }
+
+    public static String panelReasonKey(MusicPanelModeResolver.Selection mode) {
+        return mode.deletedSettingCleared() ? "panel_reason_deleted_setting_cleared" : panelReasonKey(mode.reason());
     }
 
     public static String panelReasonKey(String reason) {
@@ -66,6 +70,7 @@ public final class MusicTextResolver {
             case "panel_reason_permissions" -> zhCn ? "缺少必要的频道权限，部分面板功能可能无法工作。" : (zh ? "缺少必要的頻道權限，部分面板功能可能無法工作。" : "Required channel permissions are missing; some panel features may not work.");
             case "panel_reason_not_configured" -> zhCn ? "尚未设置面板频道" : (zh ? "尚未設定面板頻道" : "No panel channel configured");
             case "panel_reason_deleted" -> zhCn ? "Discord 已确认频道不存在" : (zh ? "Discord 已確認頻道不存在" : "Discord confirmed the channel does not exist");
+            case "panel_reason_deleted_setting_cleared" -> zhCn ? "原音乐面板频道已删除，系统已清除频道设置。目前使用传统模式，请通过 /settings 重新指定频道。" : (zh ? "原音樂面板頻道已刪除，系統已清除頻道設定。目前使用傳統模式，請透過 /settings 重新指定頻道。" : "The previous music panel channel was deleted and its setting was cleared. Legacy mode is active. Choose a new channel in /settings.");
             case "panel_reason_verification" -> zhCn ? "暂时无法验证频道；不代表频道已删除" : (zh ? "暫時無法驗證頻道；不代表頻道已刪除" : "Channel verification is temporarily unavailable; this does not mean it was deleted");
             case "panel_reason_access" -> zhCn ? "无法访问频道；请检查 Bot 角色及频道权限" : (zh ? "無法存取頻道；請檢查 Bot 角色及頻道權限" : "Cannot access the channel; check the bot role and channel permissions");
             case "panel_reason_unsupported" -> zhCn ? "不支持的频道类型" : (zh ? "不支援的頻道類型" : "Unsupported channel type");

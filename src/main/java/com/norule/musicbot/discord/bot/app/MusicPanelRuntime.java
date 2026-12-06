@@ -28,7 +28,9 @@ class MusicPanelRuntime {
         this.musicPanelRenderer = new MusicPanelRenderer(service, this.panelStateStore);
         MusicPanelModeResolver modes = new MusicPanelModeResolver(service.settingsService(),
                 guildId -> service.requestPanelRefresh(guildId,
-                        com.norule.musicbot.discord.bot.gateway.panel.RefreshReason.RECOVERY));
+                        com.norule.musicbot.discord.bot.gateway.panel.RefreshReason.RECOVERY),
+                (guild, channelId) -> service.musicPanelChannelDeleted(guild.getIdLong(), channelId),
+                service.backgroundRest());
         this.musicPanelRefreshService = new MusicPanelRefreshService(
                 service,
                 this.panelStateStore,

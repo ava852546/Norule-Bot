@@ -429,6 +429,7 @@ panel_repair: "請管理員在指定頻道允許 NoRule Bot 檢視頻道、傳�
 panel_reason_permissions: "缺少必要的頻道權限，部分面板功能可能無法工作。"
 panel_reason_not_configured: "尚未設定面板頻道"
 panel_reason_deleted: "Discord 已確認頻道不存在"
+panel_reason_deleted_setting_cleared: "原音樂面板頻道已刪除，系統已清除頻道設定。目前使用傳統模式，請透過 /settings 重新指定頻道。"
 panel_reason_verification: "暫時無法驗證頻道；不代表頻道已刪除"
 panel_reason_access: "無法存取頻道；請檢查 Bot 角色及頻道權限"
 panel_reason_unsupported: "不支援的頻道類型"

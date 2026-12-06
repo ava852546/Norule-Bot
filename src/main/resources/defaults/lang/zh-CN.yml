@@ -22,6 +22,7 @@ music:
   panel_reason_permissions: "缺少必要的频道权限，部分面板功能可能无法工作。"
   panel_reason_not_configured: "尚未设置面板频道"
   panel_reason_deleted: "Discord 已确认频道不存在"
+  panel_reason_deleted_setting_cleared: "原音乐面板频道已删除，系统已清除频道设置。目前使用传统模式，请通过 /settings 重新指定频道。"
   panel_reason_verification: "暂时无法验证频道；不代表频道已删除"
   panel_reason_access: "无法访问频道；请检查 Bot 角色及频道权限"
   panel_reason_unsupported: "不支持的频道类型"

@@ -203,7 +203,17 @@ public class GuildSettingsService {
 
     public synchronized GuildSettings updateSettings(long guildId, UnaryOperator<GuildSettings> updater) {
         GuildSettings current = getSettings(guildId);
-        GuildSettings updated = updater.apply(current);
+        return saveSettings(guildId, current, updater.apply(current));
+    }
+
+    public synchronized boolean clearDeletedMusicChannel(long guildId, long channelId) {
+        GuildSettings current = readSettings(guildId);
+        if (!Objects.equals(current.getMusic().getCommandChannelId(), channelId)) return false;
+        saveSettings(guildId, current, current.withMusic(current.getMusic().withCommandChannelId(null)));
+        return true;
+    }
+
+    private GuildSettings saveSettings(long guildId, GuildSettings current, GuildSettings updated) {
         writeSettings(guildId, updated);
         cache.put(guildId, updated);
         if (current.getMusic().getPanelMode() != updated.getMusic().getPanelMode()

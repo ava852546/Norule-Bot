@@ -373,7 +373,16 @@ public class MusicCommandService extends ListenerAdapter {
 
     @Override
     public void onMessageBulkDelete(net.dv8tion.jda.api.events.message.MessageBulkDeleteEvent event) {
-        event.getMessageIds().forEach(id -> prefixCommandRouter.messageDeleted(Long.parseLong(id)));
+        for (String id : event.getMessageIds()) {
+            long messageId = Long.parseLong(id);
+            prefixCommandRouter.messageDeleted(messageId);
+            musicPanelRuntime.musicPanelRefreshService().clearPanel(
+                    event.getGuild().getIdLong(), event.getChannel().getIdLong(), messageId);
+        }
+    }
+
+    public void musicPanelChannelDeleted(long guildId, long channelId) {
+        musicPanelRuntime.musicPanelRefreshService().channelDeleted(guildId, channelId);
     }
 
     public void initializePanelPersistence(MusicPanelBindingService bindings) {

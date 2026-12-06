@@ -22,6 +22,7 @@ music:
   panel_reason_permissions: "Required channel permissions are missing; some panel features may not work."
   panel_reason_not_configured: "No panel channel configured"
   panel_reason_deleted: "Discord confirmed the channel does not exist"
+  panel_reason_deleted_setting_cleared: "The previous music panel channel was deleted and its setting was cleared. Legacy mode is active. Choose a new channel in /settings."
   panel_reason_verification: "Channel verification is temporarily unavailable; this does not mean it was deleted"
   panel_reason_access: "Cannot access the channel; check the bot role and channel permissions"
   panel_reason_unsupported: "Unsupported channel type"

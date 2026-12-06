@@ -63,10 +63,24 @@ public final class MusicPanelSqliteRepository {
     }
 
     public void delete(long guildId) {
+        delete(guildId, null);
+    }
+
+    public void delete(MusicPanelBinding expected) {
+        delete(expected.guildId(), expected);
+    }
+
+    private void delete(long guildId, MusicPanelBinding expected) {
         try {
             database.write("music-panel", "delete", Priority.NORMAL, connection -> {
-                try (PreparedStatement statement = connection.prepareStatement("DELETE FROM music_panels WHERE guild_id = ?")) {
+                String sql = "DELETE FROM music_panels WHERE guild_id = ?";
+                if (expected != null) sql += " AND channel_id = ? AND message_id = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
                     statement.setLong(1, guildId);
+                    if (expected != null) {
+                        statement.setLong(2, expected.channelId());
+                        statement.setLong(3, expected.messageId());
+                    }
                     statement.executeUpdate();
                 }
                 return null;

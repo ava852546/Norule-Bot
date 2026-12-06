@@ -23,4 +23,8 @@ public final class MusicPanelBindingService {
     public void forgetGuild(long guildId) {
         repository.delete(guildId);
     }
+
+    public void forgetPanel(long guildId, long channelId, long messageId) {
+        repository.delete(new MusicPanelBinding(guildId, channelId, messageId));
+    }
 }

@@ -502,7 +502,7 @@ public final class GuildSettingsWebService {
                 .put("musicPanelEffectiveMode", status.effective().name())
                 .put("musicPanelStatusChannelId", owner.toIdText(music.getCommandChannelId()))
                 .put("musicPanelReason", target.reason())
-                .put("musicPanelReasonKey", MusicTextResolver.panelReasonKey(target.reason()))
+                .put("musicPanelReasonKey", MusicTextResolver.panelReasonKey(target))
                 .put("musicPanelMissingPermissions", target.missingPermissions())
                 .put("historyLimit", music.getHistoryLimit())
                 .put("statsRetentionDays", music.getStatsRetentionDays());

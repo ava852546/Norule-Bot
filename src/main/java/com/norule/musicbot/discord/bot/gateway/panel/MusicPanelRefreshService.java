@@ -149,6 +149,7 @@ public final class MusicPanelRefreshService {
                 "MUSIC_PANEL_RECOVERY_VERIFY", false, false, "GET",
                 "/channels/" + ref.channelId + "/messages/" + ref.messageId).submit()
                 .handle((message, failure) -> {
+                    reportDeletedChannel(guild, target.getIdLong(), failure, modes);
                     requireCurrent(guild, operation);
                     if (failure != null) {
                         if (!isUnknownMessage(failure)) return CompletableFuture.<MusicPanelRefreshCoordinator.Update>failedFuture(failure);
@@ -179,9 +180,11 @@ public final class MusicPanelRefreshService {
             if (!isMusicPanelMessage(guild, message)) throw new IllegalStateException("Stored message is not a managed music panel");
             return prepareVerifiedUpdate(guild, target, retained, message, operation);
         }).handle((update, failure) -> {
+            reportDeletedChannel(guild, target.getIdLong(), failure, modes);
             requireCurrent(guild, operation);
             if (failure == null) return CompletableFuture.completedFuture(update);
             if (!isUnknownMessage(failure)) return CompletableFuture.<MusicPanelRefreshCoordinator.Update>failedFuture(failure);
+            clearPanel(guild.getIdLong(), retained.channelId, retained.messageId);
             return createPanelInChannel(guild, target, operation);
         }).thenCompose(result -> result);
     }
@@ -242,9 +245,11 @@ public final class MusicPanelRefreshService {
             return DiscordRateLimitInterceptor.track(channel.retrieveMessageById(ref.messageId),
                     "MUSIC_PANEL_DEV_VERIFY", false, false,
                     "GET", "/channels/" + ref.channelId + "/messages/" + ref.messageId).submit().handle((message, failure) -> {
+                reportDeletedChannel(guild, channel.getIdLong(), failure, modes);
                 requireCurrent(guild, operation);
                 if (failure != null) {
                     if (isUnknownMessage(failure)) {
+                        clearPanel(guild.getIdLong(), ref.channelId, ref.messageId);
                         return createPanelInChannel(guild, channel, operation);
                     }
                     return CompletableFuture.<MusicPanelRefreshCoordinator.Update>failedFuture(failure);
@@ -303,6 +308,10 @@ public final class MusicPanelRefreshService {
         return hasResponse(failure, ErrorResponse.UNKNOWN_MESSAGE);
     }
 
+    private static void reportDeletedChannel(Guild guild, long channelId, Throwable failure, MusicPanelModeResolver modes) {
+        if (hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL)) modes.confirmedChannelDeleted(guild, channelId);
+    }
+
     private static boolean hasResponse(Throwable failure, ErrorResponse expected) {
         while (failure != null) {
             if (failure instanceof ErrorResponseException response) {
@@ -336,6 +345,7 @@ public final class MusicPanelRefreshService {
                     "GET", "/channels/" + channel.getId() + "/messages").queue(
                     messages -> recoverPanelOrCreate(guild, channel, lang, messages, result, operation),
                     failure -> {
+                        reportDeletedChannel(guild, channel.getIdLong(), failure, modes);
                         LOGGER.debug(
                                 "[NoRule] Music panel history recovery skipped: guildId={} channelId={} reason={}",
                                 guild.getIdLong(),
@@ -831,7 +841,7 @@ public final class MusicPanelRefreshService {
         GuildMessageChannel channel = mode.modern() && Objects.equals(mode.channelId(), ref.channelId)
                 ? mode.channel() : cachedChannel(guild, ref.channelId);
         if (channel == null) {
-            logOperationalFailure(guildId, ref.channelId, ref.messageId, "UNKNOWN_CHANNEL", null);
+            logOperationalFailure(guildId, ref.channelId, ref.messageId, "CHANNEL_NOT_CACHED", null);
             return CompletableFuture.completedFuture(null);
         }
         Permission missingPermission = missingRefreshPermission(guild, channel);
@@ -971,7 +981,7 @@ public final class MusicPanelRefreshService {
     private static CompletableFuture<Boolean> deleteManagedPanel(Guild guild, MusicPanelStateStore.PanelRef ref,
             MusicPanelModeResolver modes, GuildMessageChannel channel, java.util.function.BooleanSupplier currentOperation) {
         if (channel == null) {
-            modes.log("MUSIC_PANEL_DELETE_FAILED", guild, ref.channelId, ref.messageId, "UNKNOWN_CHANNEL");
+            modes.log("MUSIC_PANEL_DELETE_FAILED", guild, ref.channelId, ref.messageId, "CHANNEL_NOT_CACHED");
             return CompletableFuture.completedFuture(false);
         }
         if (!guild.getSelfMember().hasPermission(channel, Permission.VIEW_CHANNEL, Permission.MESSAGE_HISTORY)) {
@@ -992,6 +1002,7 @@ public final class MusicPanelRefreshService {
                         message.delete(), "MUSIC_PANEL_DELETE", false, false,
                         "DELETE", "/channels/" + ref.channelId + "/messages/" + ref.messageId).submit().thenApply(ignored -> true);
             }).handle((deleted, failure) -> {
+                reportDeletedChannel(guild, ref.channelId, failure, modes);
                 if (failure != null && !isUnknownMessage(failure) && !hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL)) {
                     modes.log("MUSIC_PANEL_DELETE_FAILED", guild, ref.channelId, ref.messageId,
                             MusicPanelModeResolver.failureReason(failure));
@@ -999,6 +1010,7 @@ public final class MusicPanelRefreshService {
                 return failure == null ? deleted : isUnknownMessage(failure) || hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL);
             });
         } catch (RuntimeException failure) {
+            reportDeletedChannel(guild, ref.channelId, failure, modes);
             modes.log("MUSIC_PANEL_DELETE_FAILED", guild, ref.channelId, ref.messageId,
                     MusicPanelModeResolver.failureReason(failure));
             return CompletableFuture.completedFuture(isUnknownMessage(failure) || hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL));
@@ -1050,6 +1062,7 @@ public final class MusicPanelRefreshService {
                         Guild currentGuild = currentJda == null ? null : currentJda.getGuildById(guildId);
                         var mode = currentGuild == null ? null : modes.resolveLocal(currentGuild);
                         if (currentGuild == null || !current(currentGuild, operation)) {
+                            reportDeletedChannel(guild, ref.channelId, failure, modes);
                             result.completeExceptionally(superseded(guild));
                             return;
                         }
@@ -1066,9 +1079,7 @@ public final class MusicPanelRefreshService {
                             return;
                         }
                         if (isUnknownMessage(failure)) {
-                            if (currentGuild != null && current(currentGuild, operation)) {
-                                invalidateReference(currentGuild, ref, operation, "UNKNOWN_MESSAGE");
-                            }
+                            clearPanel(guildId, ref.channelId, ref.messageId);
                             result.completeExceptionally(failure);
                             return;
                         }
@@ -1087,14 +1098,60 @@ public final class MusicPanelRefreshService {
         playChannels.remove(guildId);
         settingsSyncs.remove(guildId);
         stateStore.forgetGuild(guildId);
+        modes.forget(guildId);
         targetDiagnostics.remove(guildId);
         coordinator.clear(guildId);
     }
 
     public void clearPanel(long guildId, long channelId, long messageId) {
-        // Deletion events invalidate comparison, but only a REST 10008 authorizes replacement.
-        if (stateStore.isActivePanel(guildId, channelId, messageId)) {
-            coordinator.recordCreated(guildId, null);
+        if (stateStore.referencesMessage(guildId, channelId, messageId)) {
+            scheduleDeletion(guildId, channelId, messageId, 0);
+        }
+    }
+
+    public void channelDeleted(long guildId, long channelId) {
+        scheduleDeletion(guildId, channelId, null, 0);
+    }
+
+    private void scheduleDeletion(long guildId, long channelId, Long messageId, int attempt) {
+        if (closed) return;
+        try {
+            owner.scheduler().schedule(() -> {
+                if (closed) return;
+                // A Delete event can be the echo of our own verified replacement.
+                // Let that operation finish, then match the exact persisted message again.
+                if (messageId != null) {
+                    if (!stateStore.referencesMessage(guildId, channelId, messageId)) return;
+                    var flight = coordinator.flightFinished(guildId);
+                    if (flight != null) {
+                        flight.thenRun(() -> scheduleDeletion(guildId, channelId, messageId, attempt));
+                        return;
+                    }
+                }
+                try {
+                    // Delete the conditional binding first. If saving settings fails, the same
+                    // confirmed channel can be retried without touching a replacement binding.
+                    var removed = stateStore.forgetDeleted(guildId, channelId, messageId);
+                    if (removed != null) coordinator.recordRemoved(guildId, removed.channelId, removed.messageId);
+                    if (messageId == null) {
+                        if (owner.settingsService().clearDeletedMusicChannel(guildId, channelId)) {
+                            modes.markDeletedSettingCleared(guildId);
+                            LOGGER.info("[MusicPanel] event=MUSIC_PANEL_DELETED_CHANNEL_CLEARED guildId={} channelId={}",
+                                    guildId, channelId);
+                        }
+                    } else if (removed != null) {
+                        JDA jda = owner.currentJda();
+                        Guild guild = jda == null ? null : jda.getGuildById(guildId);
+                        if (guild != null && modes.inspect(guild).modern()) requestRefresh(guildId, RefreshReason.RECOVERY);
+                    }
+                } catch (RuntimeException failure) {
+                    LOGGER.warn("[MusicPanel] event=MUSIC_PANEL_DELETION_CLEANUP_FAILED guildId={} channelId={} messageId={} attempt={}",
+                            guildId, channelId, messageId, attempt + 1, failure);
+                    if (attempt < 2) scheduleDeletion(guildId, channelId, messageId, attempt + 1);
+                }
+            }, attempt, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException unavailable) {
+            if (!closed) LOGGER.warn("Music panel deletion cleanup scheduler unavailable: guildId={}", guildId);
         }
     }
 
@@ -1156,11 +1213,10 @@ public final class MusicPanelRefreshService {
         }
 
         logOperationalFailure(guildId, channelId, messageId, classified.reason(), classified.permission());
-        if (clearStaleState && (isUnknownMessage(failure) || hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL))) {
-            var ref = stateStore.getPanelRef(guildId);
-            if (ref != null && ref.channelId == channelId && ref.messageId == messageId && stateStore.forgetPanel(guildId, ref)) {
-                coordinator.recordCreated(guildId, null);
-            }
+        if (hasResponse(failure, ErrorResponse.UNKNOWN_CHANNEL)) {
+            channelDeleted(guildId, channelId);
+        } else if (clearStaleState && isUnknownMessage(failure)) {
+            clearPanel(guildId, channelId, messageId);
         }
         if (clearStaleState && classified.disposition() == PanelRefreshFailurePolicy.FailureDisposition.CLEAR_STATE) {
             clearPanel(guildId, channelId, messageId);

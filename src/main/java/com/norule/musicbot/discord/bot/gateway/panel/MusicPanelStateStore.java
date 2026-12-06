@@ -7,7 +7,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Active message references and notices. Refresh scheduling belongs to the coordinator. */
 public final class MusicPanelStateStore {
@@ -115,11 +114,37 @@ public final class MusicPanelStateStore {
     public synchronized boolean forgetPanel(long guildId, PanelRef expected) {
         if (panelByGuild.get(guildId) != expected) return false;
         if (durablePanels.get(guildId) == expected && retainedModernPanels.get(guildId) != expected) {
-            if (bindings != null) bindings.forgetGuild(guildId);
+            if (bindings != null) bindings.forgetPanel(guildId, expected.channelId, expected.messageId);
             durablePanels.remove(guildId, expected);
         }
         panelByGuild.remove(guildId, expected);
         return true;
+    }
+
+    /** A Discord deletion proves the reference is gone, even when retained during fallback. */
+    synchronized PanelRef forgetDeleted(long guildId, long channelId, Long messageId) {
+        PanelRef durable = durablePanels.get(guildId);
+        if (matches(durable, channelId, messageId)) {
+            if (bindings != null) bindings.forgetPanel(guildId, durable.channelId, durable.messageId);
+            durablePanels.remove(guildId, durable);
+        }
+        PanelRef retained = retainedModernPanels.get(guildId);
+        if (matches(retained, channelId, messageId)) retainedModernPanels.remove(guildId, retained);
+        PanelRef active = panelByGuild.get(guildId);
+        if (!matches(active, channelId, messageId)) return null;
+        if (active.revision == revision(guildId)) invalidate(guildId);
+        panelByGuild.remove(guildId, active);
+        return active;
+    }
+
+    private static boolean matches(PanelRef ref, long channelId, Long messageId) {
+        return ref != null && ref.channelId == channelId && (messageId == null || ref.messageId == messageId);
+    }
+
+    boolean referencesMessage(long guildId, long channelId, long messageId) {
+        return matches(panelByGuild.get(guildId), channelId, messageId)
+                || matches(durablePanels.get(guildId), channelId, messageId)
+                || matches(retainedModernPanels.get(guildId), channelId, messageId);
     }
 
     public void clearPanelState(long guildId) {
@@ -129,17 +154,6 @@ public final class MusicPanelStateStore {
         panelNoticeByGuild.remove(guildId);
     }
 
-    public boolean compareAndClearPanelState(long guildId, long channelId, long messageId) {
-        AtomicBoolean cleared = new AtomicBoolean();
-        panelByGuild.computeIfPresent(guildId, (ignored, active) -> {
-            if (active.channelId == channelId && active.messageId == messageId) {
-                cleared.set(true);
-                return null;
-            }
-            return active;
-        });
-        return cleared.get();
-    }
 
     public long getLastRefreshAt(long guildId) {
         PanelRef ref = panelByGuild.get(guildId);

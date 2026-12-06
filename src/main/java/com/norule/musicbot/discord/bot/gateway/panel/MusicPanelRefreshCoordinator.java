@@ -142,6 +142,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             }
             state.task = null;
             state.inFlight = true;
+            state.flightFinished = new CompletableFuture<>();
             state.activeManual = state.manual.poll();
             reasons = state.activeManual == null ? Set.copyOf(state.pending) : Set.of(RefreshReason.MANUAL);
             state.activeReasons = reasons;
@@ -247,6 +248,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 LOGGER.debug("[NoRule] panel.refresh.sent guildId={}", guildId);
             }
             state.inFlight = false;
+            CompletableFuture<Void> flightFinished = state.flightFinished;
+            state.flightFinished = null;
             ManualWork completed = state.activeManual;
             state.activeManual = null;
             // A failure alone never queues a retry. Only requests arriving during the flight remain.
@@ -264,7 +267,14 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                     completed.result().complete(null);
                 }
             }
+            flightFinished.complete(null);
         }
+    }
+
+    CompletableFuture<Void> flightFinished(long guildId) {
+        RefreshState state = states.get(guildId);
+        if (state == null) return null;
+        synchronized (state) { return state.flightFinished; }
     }
 
     public void recordCreated(long guildId, Update update) {
@@ -314,6 +324,18 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             // Retain the flight barrier until JDA completes, even across panel replacement.
             if (!state.inFlight) {
                 states.remove(guildId, state);
+            }
+        }
+    }
+
+    void recordRemoved(long guildId, long channelId, long messageId) {
+        RefreshState state = states.get(guildId);
+        if (state == null) return;
+        synchronized (state) {
+            Update last = state.lastSent;
+            if (last != null && last.channelId() == channelId && last.messageId() == messageId) {
+                state.lastSent = null;
+                state.contentVersion++;
             }
         }
     }
@@ -448,6 +470,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         private boolean backgroundTask;
         private boolean batchOnly;
         private boolean inFlight;
+        private CompletableFuture<Void> flightFinished;
         private long generation;
         private boolean submitted;
         private long nextSubmission;

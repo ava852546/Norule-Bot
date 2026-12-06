@@ -14,14 +14,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Resolves current Discord channel access; never provisions channels or changes settings. */
+/** Resolves current Discord channel access and reports confirmed channel deletion. */
 public final class MusicPanelModeResolver {
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelModeResolver.class);
     private final GuildSettingsService settings;
     private final Map<Long, Selection> selections = new ConcurrentHashMap<>();
     private final Map<Long, Probe> probes = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> clearedChannels = ConcurrentHashMap.newKeySet();
     private final java.util.function.BiFunction<Guild, Long, java.util.concurrent.CompletableFuture<GuildMessageChannel>> retrieve;
     private final java.util.function.LongConsumer recovered;
+    private final java.util.function.ObjLongConsumer<Guild> deleted;
     private final java.util.function.LongSupplier nanoTime;
     private volatile boolean closed;
     private static final long PROBE_CACHE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
@@ -38,9 +40,14 @@ public final class MusicPanelModeResolver {
     // null means NOT_CONFIGURED (or an unset ID in explicit LEGACY); missing/access-denied
     // configured channels retain their ID and are distinguished by reason and effective mode.
     public record Selection(MusicPanelMode configured, MusicPanelMode effective,
-                            Long channelId, GuildMessageChannel channel, String reason, java.util.List<String> missingPermissions) {
+                            Long channelId, GuildMessageChannel channel, String reason, java.util.List<String> missingPermissions,
+                            boolean deletedSettingCleared) {
         public Selection {
             missingPermissions = java.util.List.copyOf(missingPermissions);
+        }
+        public Selection(MusicPanelMode configured, MusicPanelMode effective, Long channelId,
+                         GuildMessageChannel channel, String reason, java.util.List<String> missingPermissions) {
+            this(configured, effective, channelId, channel, reason, missingPermissions, false);
         }
         public Selection(MusicPanelMode configured, MusicPanelMode effective, Long channelId,
                          GuildMessageChannel channel, String reason) {
@@ -58,11 +65,34 @@ public final class MusicPanelModeResolver {
         this(settings, recovered, MusicPanelTargetResolver::retrieve, System::nanoTime);
     }
 
+    public MusicPanelModeResolver(GuildSettingsService settings, java.util.function.LongConsumer recovered,
+            java.util.function.ObjLongConsumer<Guild> deleted,
+            com.norule.musicbot.discord.bot.gateway.DiscordBackgroundRestQueue background) {
+        this(settings, recovered, deleted, (guild, channelId) -> {
+            var result = new java.util.concurrent.CompletableFuture<GuildMessageChannel>();
+            background.submit("music-panel-probe:" + guild.getIdLong() + ":" + channelId,
+                    () -> MusicPanelTargetResolver.retrieve(guild, channelId).thenAccept(result::complete))
+                    .whenComplete((ignored, failure) -> {
+                        if (failure != null) result.completeExceptionally(failure);
+                        else result.complete(null); // A superseded probe may share the queue completion.
+                    });
+            return result;
+        }, System::nanoTime);
+    }
+
     MusicPanelModeResolver(GuildSettingsService settings, java.util.function.LongConsumer recovered,
+            java.util.function.BiFunction<Guild, Long, java.util.concurrent.CompletableFuture<GuildMessageChannel>> retrieve,
+            java.util.function.LongSupplier nanoTime) {
+        this(settings, recovered, (guild, channelId) -> {}, retrieve, nanoTime);
+    }
+
+    MusicPanelModeResolver(GuildSettingsService settings, java.util.function.LongConsumer recovered,
+            java.util.function.ObjLongConsumer<Guild> deleted,
             java.util.function.BiFunction<Guild, Long, java.util.concurrent.CompletableFuture<GuildMessageChannel>> retrieve,
             java.util.function.LongSupplier nanoTime) {
         this.settings = settings;
         this.recovered = recovered;
+        this.deleted = deleted;
         this.retrieve = retrieve;
         this.nanoTime = nanoTime;
     }
@@ -75,7 +105,12 @@ public final class MusicPanelModeResolver {
     }
 
     private Selection selection(Guild guild, com.norule.musicbot.config.BotConfig.Music music) {
-        return inspectChannel(guild, music.getPanelMode(), music.getCommandChannelId());
+        Selection current = inspectChannel(guild, music.getPanelMode(), music.getCommandChannelId());
+        if ("NOT_CONFIGURED".equals(current.reason()) && clearedChannels.contains(guild.getIdLong())) {
+            return new Selection(current.configured(), current.effective(), null, null, current.reason(),
+                    current.missingPermissions(), true);
+        }
+        return current;
     }
 
     /** Shared local validation for settings boundaries; cache misses are never proof of deletion. */
@@ -112,8 +147,11 @@ public final class MusicPanelModeResolver {
     /** Invalidate identity even for A -> B -> A configuration changes. */
     public synchronized void settingsChanged(long guildId) {
         probes.remove(guildId);
+        clearedChannels.remove(guildId);
         // Retain the last logged state: unrelated music edits must not repeat the same warning.
     }
+
+    void markDeletedSettingCleared(long guildId) { clearedChannels.add(guildId); }
 
     private Selection verifyMissing(Guild guild, Selection current) {
         if (closed) return current;
@@ -136,6 +174,7 @@ public final class MusicPanelModeResolver {
                 try {
                     retrieve.apply(guild, fresh.channelId).whenComplete((channel, failure) -> {
                         boolean notifyRecovery;
+                        boolean confirmedDeleted;
                         synchronized (MusicPanelModeResolver.this) {
                             if (closed || probes.get(guildId) != fresh) return;
                             var music = settings.readSettings(guildId).getMusic();
@@ -159,10 +198,12 @@ public final class MusicPanelModeResolver {
                             Selection verified = verifiedSelection(guild, current, fresh);
                             recordSelection(guild, verified);
                             notifyRecovery = verified.modern() && (before == null || !before.modern());
+                            confirmedDeleted = "UNKNOWN_CHANNEL".equals(fresh.reason);
                         }
                         // Coordinator delivery can read mode evidence under its own flight lock.
                         // Never acquire that lock while holding the resolver monitor.
                         if (notifyRecovery) recovered.accept(guildId);
+                        if (confirmedDeleted) confirmedChannelDeleted(guild, fresh.channelId);
                     });
                 } catch (RuntimeException failure) {
                     fresh.reason = failureReason(failure);
@@ -171,6 +212,10 @@ public final class MusicPanelModeResolver {
             } else probe = probes.get(guildId);
         }
         return verifiedSelection(guild, current, probe);
+    }
+
+    void confirmedChannelDeleted(Guild guild, long channelId) {
+        if (!closed) deleted.accept(guild, channelId);
     }
 
     private Selection verifiedSelection(Guild guild, Selection current, Probe probe) {
@@ -249,7 +294,11 @@ public final class MusicPanelModeResolver {
                 ? response.getErrorResponse().name() : failure.getClass().getSimpleName();
     }
 
-    public synchronized void forget(long guildId) { selections.remove(guildId); probes.remove(guildId); }
+    public synchronized void forget(long guildId) {
+        selections.remove(guildId);
+        probes.remove(guildId);
+        clearedChannels.remove(guildId);
+    }
 
-    public synchronized void close() { closed = true; probes.clear(); selections.clear(); }
+    public synchronized void close() { closed = true; probes.clear(); selections.clear(); clearedChannels.clear(); }
 }

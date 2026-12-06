@@ -212,6 +212,7 @@ public class MusicCommandListener extends ListenerAdapter {
 
     @Override
     public void onChannelDelete(ChannelDeleteEvent event) {
+        if (event.isFromGuild()) service.musicPanelChannelDeleted(event.getGuild().getIdLong(), event.getChannel().getIdLong());
         if (selfRoleOps() != null && event.isFromGuild()) {
             selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(), java.util.Set.of());
         }
@@ -219,6 +220,7 @@ public class MusicCommandListener extends ListenerAdapter {
 
     @Override
     public void onMessageDelete(MessageDeleteEvent event) {
+        service.onMessageDelete(event);
         if (selfRoleOps() != null && event.isFromGuild()) {
             selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(), java.util.Set.of(event.getMessageId()));
         }
@@ -226,6 +228,7 @@ public class MusicCommandListener extends ListenerAdapter {
 
     @Override
     public void onMessageBulkDelete(MessageBulkDeleteEvent event) {
+        service.onMessageBulkDelete(event);
         if (selfRoleOps() != null) selfRoleOps().bindingDeleted(event.getGuild(), event.getChannel().getId(),
                 java.util.Set.copyOf(event.getMessageIds()));
     }

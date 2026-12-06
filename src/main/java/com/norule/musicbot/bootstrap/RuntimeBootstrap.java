@@ -210,6 +210,10 @@ public final class RuntimeBootstrap {
         GuildSettingsSqliteRepository guildSettingsSqliteRepository = sharedSqliteDatabase == null ? null : new GuildSettingsSqliteRepository(sharedSqliteDatabase);
         GuildSettingsService guildSettingsService =
                 new GuildSettingsService(guildSettingsPath, config, guildSettingsSqliteRepository);
+        guildSettingsService.onMusicSettingsChanged(guildId -> {
+            WebControlServer server = WEB_SERVER.get();
+            if (server != null) server.dashboardReads().invalidateGuild(guildId);
+        });
         GuildDomainConfigAdapter guildConfigAdapter = new GuildDomainConfigAdapter(guildSettingsService, config.getMusic());
         MusicConfig globalMusicConfig = new MusicConfig(config.getMusic(), config.getMusic());
         com.norule.musicbot.domain.music.CipherPolicy cipherPolicy =

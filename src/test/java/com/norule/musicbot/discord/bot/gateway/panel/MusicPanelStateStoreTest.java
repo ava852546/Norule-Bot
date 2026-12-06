@@ -51,7 +51,7 @@ class MusicPanelStateStoreTest {
         MusicPanelStateStore store = new MusicPanelStateStore();
         store.putPanelRef(1L, new MusicPanelStateStore.PanelRef(10L, 100L));
 
-        assertTrue(store.compareAndClearPanelState(1L, 10L, 100L));
+        assertEquals(100, store.forgetDeleted(1L, 10L, 100L).messageId);
         assertNull(store.getPanelRef(1L));
     }
 
@@ -62,7 +62,7 @@ class MusicPanelStateStoreTest {
 
         store.putPanelRef(1L, new MusicPanelStateStore.PanelRef(10L, 200L));
 
-        assertFalse(store.compareAndClearPanelState(1L, 10L, 100L));
+        assertNull(store.forgetDeleted(1L, 10L, 100L));
         MusicPanelStateStore.PanelRef active = store.getPanelRef(1L);
         assertEquals(10L, active.channelId);
         assertEquals(200L, active.messageId);
