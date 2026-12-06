@@ -156,7 +156,9 @@ final class DiscordLevelRewards {
                 case INVALID -> "INVALID";
                 default -> "UNVERIFIED";
             };
-            LOGGER.info("LEVEL_REWARD_RULE_{} guildId={} roleId={} reason={} settingsRevision={}",
+            var log = health.state() == RewardState.INVALID || health.state() == RewardState.BLOCKED
+                    ? LOGGER.atWarn() : LOGGER.atDebug();
+            log.log("LEVEL_REWARD_RULE_{} guildId={} roleId={} reason={} settingsRevision={}",
                     event, guildId, rule.reward().roleId(), health.reason(), revision);
         }
     }
@@ -349,7 +351,7 @@ final class DiscordLevelRewards {
 
     private Result granted(Job job, long revision, long id) {
         String event = leveling.recordRewardGrant(job, id, revision);
-        LOGGER.info("LEVEL_REWARD_GRANTED guildId={} userId={} eventId={} roleId={} settingsRevision={} jobGeneration={}",
+        LOGGER.debug("LEVEL_REWARD_GRANTED guildId={} userId={} eventId={} roleId={} settingsRevision={} jobGeneration={}",
                 job.guildId(), job.userId(), event == null ? job.key() : event, id, revision, job.generation());
         return result(job, revision, id, true, Status.GRANTED, null);
     }
@@ -404,21 +406,21 @@ final class DiscordLevelRewards {
         if (!leveling.finishRoles(job, revision, retryAt, waitFlags, waitingRules, outcomes)) {
             LOGGER.debug("LEVEL_OUTBOX_STALE guildId={} eventId={} jobGeneration={}", job.guildId(), job.key(), job.generation());
         } else if (retryAt != null) {
-            LOGGER.info("LEVEL_REWARD_RETRY guildId={} userId={} eventId={} attempt={} retryAt={}",
+            LOGGER.warn("LEVEL_REWARD_RETRY guildId={} userId={} eventId={} attempt={} retryAt={}",
                     job.guildId(), job.userId(), job.key(), job.attempts() + 1, retryAt);
         } else if (waitFlags == 0 && job.attempts() != 0 && results.stream().allMatch(DiscordLevelRewards::succeeded)) {
-            LOGGER.info("LEVEL_REWARD_RECOVERY_COMPLETED guildId={} userId={} eventId={}", job.guildId(), job.userId(), job.key());
+            LOGGER.debug("LEVEL_REWARD_RECOVERY_COMPLETED guildId={} userId={} eventId={}", job.guildId(), job.userId(), job.key());
         }
         long failures = results.stream().filter(result -> !succeeded(result)).count();
-        if (failures > 0 && failures < results.size()) {
-            LOGGER.info("LEVEL_REWARD_PARTIAL_FAILURE guildId={} userId={} eventId={} failed={} total={}",
+        if (failures > 0 && failures < results.size() && results.stream().anyMatch(DiscordLevelRewards::warnFailure)) {
+            LOGGER.warn("LEVEL_REWARD_PARTIAL_FAILURE guildId={} userId={} eventId={} failed={} total={}",
                     job.guildId(), job.userId(), job.key(), failures, results.size());
         }
     }
 
     private static void logFailure(Result result) {
         var job = result.job();
-        var log = result.status() == Status.RETRYABLE_FAILURE || result.api() != null ? LOGGER.atWarn() : LOGGER.atDebug();
+        var log = warnFailure(result) ? LOGGER.atWarn() : LOGGER.atDebug();
         log.log("LEVEL_REWARD_FAILED guildId={} userId={} eventId={} roleId={} operation={} status={} reason={} api={} retryable={} settingsRevision={} jobGeneration={}",
                 job.guildId(), job.userId(), job.key(), result.roleId(), result.add() ? "ADD" : "REMOVE",
                 result.status(), result.reason(), result.api(), result.status() == Status.RETRYABLE_FAILURE,
@@ -427,6 +429,11 @@ final class DiscordLevelRewards {
             LOGGER.debug("LEVEL_REWARD_RETRY_SUPPRESSED guildId={} userId={} roleId={} reason={} status={}",
                     job.guildId(), job.userId(), result.roleId(), result.reason(), result.status());
         }
+    }
+
+    private static boolean warnFailure(Result result) {
+        // Already invalid/blocked rules have a warning at the state transition.
+        return result.api() != null || result.waitFor() == RewardWait.MEMBER || result.waitFor() == RewardWait.ACCESS;
     }
 
     static ApiFailure apiFailure(Throwable failure) {

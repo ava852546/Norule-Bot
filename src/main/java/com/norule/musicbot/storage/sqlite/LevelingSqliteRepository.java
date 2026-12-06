@@ -626,7 +626,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     private static void logLevelUp(NoticeResult result) {
-        LOGGER.info("LEVEL_UP guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} reason={}",
+        LOGGER.debug("LEVEL_UP guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} reason={}",
                 result.guildId(), result.userId(), result.channelId(), result.oldLevel(), result.newLevel(),
                 result.eventId(), NoticeReason.LEVEL_UP);
         logNotice(result);
@@ -927,7 +927,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
                         UPDATE level_notification_outbox SET due_at = ?, attempts = 0, wait_flags = 0, generation = random()
                         WHERE guild_id = ? AND kind = 'ROLES' AND (wait_flags & ?) != 0 AND instr(waiting_rules, ?) > 0
                         """, now.toEpochMilli(), guildId, RewardWait.RULE.bit(), "," + expected.reward().roleId() + ",");
-                if (resumed > 0) LOGGER.info("LEVEL_REWARD_RECOVERY_QUEUED guildId={} roleId={} jobs={}",
+                if (resumed > 0) LOGGER.debug("LEVEL_REWARD_RECOVERY_QUEUED guildId={} roleId={} jobs={}",
                         guildId, expected.reward().roleId(), resumed);
             }
             return true;
@@ -1282,7 +1282,7 @@ public final class LevelingSqliteRepository implements LevelRepository {
     @Override
     public void resumeRoles(long guildId, Long userId, int waitFlags, Instant now) {
         int changed = write("resumeRoles", connection -> resumeRoles(connection, guildId, userId, waitFlags, now));
-        if (changed > 0) LOGGER.info("LEVEL_REWARD_RECOVERY_QUEUED guildId={} userId={} jobs={}", guildId, userId, changed);
+        if (changed > 0) LOGGER.debug("LEVEL_REWARD_RECOVERY_QUEUED guildId={} userId={} jobs={}", guildId, userId, changed);
     }
 
     private static int resumeRoles(Connection connection, long guildId, Long userId, int waitFlags, Instant now)
@@ -1384,8 +1384,14 @@ public final class LevelingSqliteRepository implements LevelRepository {
     }
 
     private static void logNotice(NoticeResult result) {
-        var log = result.status() == NoticeStatus.FAILED || result.status() == NoticeStatus.RETRY
-                ? LOGGER.atWarn() : LOGGER.atInfo();
+        boolean abnormalSkip = result.status() == NoticeStatus.SKIPPED && switch (result.reason()) {
+            case GUILD_UNAVAILABLE, CHANNEL_MISSING, UNSUPPORTED_CHANNEL, CANNOT_SEND, MISSING_EMBED_PERMISSION,
+                    DISCORD_PERMISSION, TIMEOUT, DISCORD_ERROR, ROLE_UNAVAILABLE, REWARD_INVALID,
+                    REWARD_PERMISSION_BLOCKED, REWARD_FAILED -> true;
+            default -> false;
+        };
+        var log = abnormalSkip || result.status() == NoticeStatus.FAILED || result.status() == NoticeStatus.RETRY
+                ? LOGGER.atWarn() : LOGGER.atDebug();
         log.log("LEVEL_NOTIFICATION_{} guildId={} userId={} channelId={} oldLevel={} newLevel={} eventId={} reason={}",
                 result.status(), result.guildId(), result.userId(), result.channelId(), result.oldLevel(), result.newLevel(),
                 result.eventId(), result.reason());

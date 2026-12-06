@@ -231,7 +231,7 @@ final class GuildLevelingWebService {
                             () -> owner.hasControlPermission(actor))
                     .get(12, TimeUnit.SECONDS);
             DiscordLevelNotification.deleteLater(sent, notice, eventId);
-            LOGGER.info("LEVEL_NOTIFICATION_SENT guildId={} userId={} channelId={} eventId={} reason=TEST",
+            LOGGER.debug("LEVEL_NOTIFICATION_SENT guildId={} userId={} channelId={} eventId={} reason=TEST",
                     guildId, actor.getId(), sent.getChannel().getIdLong(), eventId);
             json(exchange, DataObject.empty().put("sent", true));
         } catch (InterruptedException interrupted) {
