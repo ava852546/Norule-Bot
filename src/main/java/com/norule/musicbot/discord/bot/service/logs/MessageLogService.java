@@ -6,6 +6,7 @@ import com.norule.musicbot.config.GuildSettingsService;
 import com.norule.musicbot.domain.discord.DiscordEmbedSanitizer;
 import com.norule.musicbot.i18n.I18nService;
 import net.dv8tion.jda.api.EmbedBuilder;
+import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
@@ -18,8 +19,16 @@ import java.awt.Color;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-public class MessageLogService {
+public class MessageLogService implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(MessageLogService.class);
     private static final long CACHE_RETENTION_MILLIS = Duration.ofDays(7).toMillis();
     private static final int EMBED_FIELD_LIMIT = DiscordEmbedSanitizer.FIELD_VALUE_MAX_LENGTH;
     private static final String EMPTY_TEXT = "(empty)";
@@ -27,6 +36,11 @@ public class MessageLogService {
     private final GuildSettingsService settingsService;
     private final I18nService i18n;
     private final MessageLogCacheRepository cacheRepository;
+    private final ThreadPoolExecutor events = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(4_096), Thread.ofPlatform().daemon().name("message-log-events").factory());
+    private final AtomicLong nextRejectionLog = new AtomicLong();
+    private long nextPrune;
+    private long nextFailureLog;
 
     public MessageLogService(GuildSettingsService settingsService, I18nService i18n, MessageLogCacheRepository cacheRepository) {
         this.settingsService = settingsService;
@@ -39,77 +53,64 @@ public class MessageLogService {
         if (!event.isFromGuild() || event.getAuthor().isBot()) {
             return;
         }
-        Message msg = event.getMessage();
-        var cfg = settingsService.getMessageLogs(event.getGuild().getIdLong());
-        List<Long> authorRoleIds = resolveRoleIds(event.getMember());
-        long now = System.currentTimeMillis();
-        pruneExpired(now);
+        long guildId = event.getGuild().getIdLong();
+        var entry = snapshot(event.getMessage(), event.getMember());
+        dispatch(() -> cacheMessage(guildId, entry));
+    }
+
+    private void cacheMessage(long guildId, MessageLogCacheEntry entry) {
+        var cfg = settingsService.getMessageLogs(guildId);
+        pruneExpired(entry.getCachedAtMillis());
         if (shouldIgnoreMessage(
                 cfg.getIgnoredChannelIds(),
                 cfg.getIgnoredMemberIds(),
                 cfg.getIgnoredRoleIds(),
                 cfg.getIgnoredPrefixes(),
-                event.getChannel().getIdLong(),
-                event.getAuthor().getId(),
-                authorRoleIds,
-                msg.getContentRaw())) {
-            removeCacheEntry(msg.getIdLong());
+                entry.getChannelId(),
+                entry.getAuthorId(),
+                entry.getAuthorRoleIds(),
+                entry.getContent())) {
+            removeCacheEntry(entry.getMessageId());
             return;
         }
-        upsertCacheEntry(new MessageLogCacheEntry(
-                msg.getIdLong(),
-                event.getChannel().getIdLong(),
-                event.getAuthor().getAsTag(),
-                event.getAuthor().getId(),
-                event.getAuthor().isBot(),
-                authorRoleIds,
-                msg.getContentRaw(),
-                formatAttachments(msg),
-                now
-        ));
+        upsertCacheEntry(entry);
     }
 
     public void onMessageUpdate(MessageUpdateEvent event) {
         if (!event.isFromGuild() || event.getAuthor().isBot()) {
             return;
         }
+        JDA jda = event.getJDA();
+        long guildId = event.getGuild().getIdLong();
+        var entry = snapshot(event.getMessage(), event.getMember());
+        dispatch(() -> logEdit(jda, guildId, entry));
+    }
 
-        String lang = settingsService.getLanguage(event.getGuild().getIdLong());
-        var cfg = settingsService.getMessageLogs(event.getGuild().getIdLong());
+    private void logEdit(JDA jda, long guildId, MessageLogCacheEntry entry) {
+        String lang = settingsService.getLanguage(guildId);
+        var cfg = settingsService.getMessageLogs(guildId);
         if (!cfg.isEnabled()) {
             return;
         }
 
-        long now = System.currentTimeMillis();
-        pruneExpired(now);
-        MessageLogCacheEntry old = findCacheEntry(event.getMessageIdLong());
-        String afterRawContent = event.getMessage().getContentRaw();
-        String afterRawAttachments = formatAttachments(event.getMessage());
-        List<Long> authorRoleIds = resolveRoleIds(event.getMember());
+        pruneExpired(entry.getCachedAtMillis());
+        MessageLogCacheEntry old = findCacheEntry(entry.getMessageId());
+        String afterRawContent = entry.getContent();
+        String afterRawAttachments = entry.getAttachments();
         if (shouldIgnoreMessage(
                 cfg.getIgnoredChannelIds(),
                 cfg.getIgnoredMemberIds(),
                 cfg.getIgnoredRoleIds(),
                 cfg.getIgnoredPrefixes(),
-                event.getChannel().getIdLong(),
-                event.getAuthor().getId(),
-                authorRoleIds,
+                entry.getChannelId(),
+                entry.getAuthorId(),
+                entry.getAuthorRoleIds(),
                 afterRawContent)) {
-            removeCacheEntry(event.getMessageIdLong());
+            removeCacheEntry(entry.getMessageId());
             return;
         }
 
-        upsertCacheEntry(new MessageLogCacheEntry(
-                event.getMessageIdLong(),
-                event.getChannel().getIdLong(),
-                event.getAuthor().getAsTag(),
-                event.getAuthor().getId(),
-                event.getAuthor().isBot(),
-                authorRoleIds,
-                afterRawContent,
-                afterRawAttachments,
-                now
-        ));
+        upsertCacheEntry(entry);
 
         if (old == null) {
             return;
@@ -125,12 +126,12 @@ public class MessageLogService {
         String after = formatRawForEmbed(afterRawContent);
         String afterAttachments = trimForField(afterRawAttachments);
 
-        sendLog(event.getGuild(), resolveMessageLogChannelId(cfg.getMessageLogChannelId(), cfg.getChannelId()), new EmbedBuilder()
+        sendLog(jda.getGuildById(guildId), resolveMessageLogChannelId(cfg.getMessageLogChannelId(), cfg.getChannelId()), new EmbedBuilder()
                 .setColor(new Color(241, 196, 15))
                 .setTitle(i18n.t(lang, "message_logs.edit.title"))
-                .addField(i18n.t(lang, "message_logs.edit.user"), event.getAuthor().getAsMention() + " (`" + event.getAuthor().getAsTag() + "`)", false)
-                .addField(i18n.t(lang, "message_logs.edit.channel"), "<#" + event.getChannel().getId() + ">", true)
-                .addField(i18n.t(lang, "message_logs.edit.message_id"), event.getMessageId(), true)
+                .addField(i18n.t(lang, "message_logs.edit.user"), "<@" + entry.getAuthorId() + "> (`" + entry.getAuthorTag() + "`)", false)
+                .addField(i18n.t(lang, "message_logs.edit.channel"), "<#" + Long.toUnsignedString(entry.getChannelId()) + ">", true)
+                .addField(i18n.t(lang, "message_logs.edit.message_id"), Long.toUnsignedString(entry.getMessageId()), true)
                 .addField(i18n.t(lang, "message_logs.edit.before"), before, false)
                 .addField(i18n.t(lang, "message_logs.edit.before_attachments"), beforeAttachments, false)
                 .addField(i18n.t(lang, "message_logs.edit.after"), after, false)
@@ -143,18 +144,24 @@ public class MessageLogService {
         if (!event.isFromGuild()) {
             return;
         }
+        JDA jda = event.getJDA();
+        long guildId = event.getGuild().getIdLong();
+        long messageId = event.getMessageIdLong();
+        dispatch(() -> logDeletion(jda, guildId, messageId));
+    }
 
-        String lang = settingsService.getLanguage(event.getGuild().getIdLong());
-        var cfg = settingsService.getMessageLogs(event.getGuild().getIdLong());
+    private void logDeletion(JDA jda, long guildId, long messageId) {
+        String lang = settingsService.getLanguage(guildId);
+        var cfg = settingsService.getMessageLogs(guildId);
         if (!cfg.isEnabled()) {
             return;
         }
 
-        MessageLogCacheEntry old = removeCacheEntry(event.getMessageIdLong());
+        MessageLogCacheEntry old = removeCacheEntry(messageId);
         if (old == null) {
             return;
         }
-        if (old.isAuthorIsBot() || event.getJDA().getSelfUser().getId().equals(old.getAuthorId())) {
+        if (old.isAuthorIsBot() || jda.getSelfUser().getId().equals(old.getAuthorId())) {
             return;
         }
         if (shouldIgnoreMessage(
@@ -173,12 +180,12 @@ public class MessageLogService {
         String attachments = trimForField(old.getAttachments());
         long channelId = old.getChannelId();
 
-        sendLog(event.getGuild(), resolveMessageLogChannelId(cfg.getMessageLogChannelId(), cfg.getChannelId()), new EmbedBuilder()
+        sendLog(jda.getGuildById(guildId), resolveMessageLogChannelId(cfg.getMessageLogChannelId(), cfg.getChannelId()), new EmbedBuilder()
                 .setColor(new Color(231, 76, 60))
                 .setTitle(i18n.t(lang, "message_logs.delete.title"))
                 .addField(i18n.t(lang, "message_logs.delete.author"), author, false)
                 .addField(i18n.t(lang, "message_logs.delete.channel"), "<#" + channelId + ">", true)
-                .addField(i18n.t(lang, "message_logs.delete.message_id"), event.getMessageId(), true)
+                .addField(i18n.t(lang, "message_logs.delete.message_id"), Long.toUnsignedString(messageId), true)
                 .addField(i18n.t(lang, "message_logs.delete.content"), content, false)
                 .addField(i18n.t(lang, "message_logs.delete.attachments"), attachments, false)
                 .setTimestamp(Instant.now())
@@ -186,24 +193,31 @@ public class MessageLogService {
     }
 
     private void pruneExpired(long nowMillis) {
+        if (nowMillis < nextPrune) {
+            return;
+        }
+        nextPrune = nowMillis + TimeUnit.MINUTES.toMillis(1);
         long cutoff = nowMillis - CACHE_RETENTION_MILLIS;
         try {
             cacheRepository.pruneExpired(cutoff);
-        } catch (Exception ignored) {
+        } catch (RuntimeException failure) {
+            logStorageFailure("prune", failure);
         }
     }
 
     private void upsertCacheEntry(MessageLogCacheEntry entry) {
         try {
             cacheRepository.upsert(entry);
-        } catch (Exception ignored) {
+        } catch (RuntimeException failure) {
+            logStorageFailure("upsert", failure);
         }
     }
 
     private MessageLogCacheEntry findCacheEntry(long messageId) {
         try {
             return cacheRepository.find(messageId);
-        } catch (Exception ignored) {
+        } catch (RuntimeException failure) {
+            logStorageFailure("find", failure);
             return null;
         }
     }
@@ -211,8 +225,55 @@ public class MessageLogService {
     private MessageLogCacheEntry removeCacheEntry(long messageId) {
         try {
             return cacheRepository.remove(messageId);
-        } catch (Exception ignored) {
+        } catch (RuntimeException failure) {
+            logStorageFailure("remove", failure);
             return null;
+        }
+    }
+
+    private MessageLogCacheEntry snapshot(Message message, Member member) {
+        return new MessageLogCacheEntry(message.getIdLong(), message.getChannel().getIdLong(),
+                message.getAuthor().getAsTag(), message.getAuthor().getId(), message.getAuthor().isBot(),
+                List.copyOf(resolveRoleIds(member)), message.getContentRaw(), formatAttachments(message), System.currentTimeMillis());
+    }
+
+    private void dispatch(Runnable task) {
+        try {
+            events.execute(() -> {
+                try {
+                    task.run();
+                } catch (RuntimeException failure) {
+                    logStorageFailure("event", failure);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            long now = System.currentTimeMillis();
+            long next = nextRejectionLog.get();
+            if (!events.isShutdown() && now >= next
+                    && nextRejectionLog.compareAndSet(next, now + TimeUnit.MINUTES.toMillis(1))) {
+                LOG.warn("event=MESSAGE_LOG_QUEUE_FULL queueDepth={}", events.getQueue().size());
+            }
+        }
+    }
+
+    private void logStorageFailure(String operation, RuntimeException failure) {
+        long now = System.currentTimeMillis();
+        if (now >= nextFailureLog) {
+            nextFailureLog = now + TimeUnit.MINUTES.toMillis(1);
+            LOG.warn("event=MESSAGE_LOG_STORAGE_FAILED operation={} rootCause={}", operation, failure.getClass().getSimpleName());
+        }
+    }
+
+    @Override
+    public void close() {
+        events.shutdown();
+        try {
+            if (!events.awaitTermination(3, TimeUnit.SECONDS)) {
+                LOG.warn("event=MESSAGE_LOG_SHUTDOWN_TIMEOUT inMemoryPending={}", events.shutdownNow().size());
+            }
+        } catch (InterruptedException interrupted) {
+            events.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -277,7 +338,7 @@ public class MessageLogService {
     }
 
     private void sendLog(Guild guild, Long channelId, EmbedBuilder eb) {
-        if (channelId == null) {
+        if (guild == null || channelId == null) {
             return;
         }
         TextChannel channel = guild.getTextChannelById(channelId);

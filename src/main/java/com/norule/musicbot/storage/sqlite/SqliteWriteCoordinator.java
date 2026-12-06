@@ -256,7 +256,7 @@ final class SqliteWriteCoordinator {
         }
     }
 
-    private static int errorCode(Throwable error) {
+    static int errorCode(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof SQLiteException sqlite) {
                 return sqlite.getResultCode().code;

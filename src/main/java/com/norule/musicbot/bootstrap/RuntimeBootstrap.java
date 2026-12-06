@@ -68,6 +68,7 @@ import com.norule.musicbot.storage.sqlite.MusicCommandChannelProvisioningSqliteR
 import com.norule.musicbot.storage.sqlite.HoneypotSqliteRepository;
 import com.norule.musicbot.storage.sqlite.ModerationSqliteRepository;
 import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import com.norule.musicbot.storage.sqlite.SqliteLevelingEventJournal;
 import com.norule.musicbot.storage.sqlite.TicketSqliteRepository;
 import com.norule.musicbot.storage.sqlite.SqliteDuplicateMessageCacheRepository;
 import com.norule.musicbot.storage.sqlite.SqliteMessageLogCacheRepository;
@@ -815,12 +816,11 @@ public final class RuntimeBootstrap {
                                         MusicCommandListener musicCommandListener,
                                         boolean exitProcess) {
         if (!SHUTDOWN_STARTED.compareAndSet(false, true)) {
-            if (exitProcess) {
-                System.exit(0);
-            }
             return;
         }
 
+        var listeners = jda.getEventManager().getRegisteredListeners();
+        jda.removeEventListener(listeners.toArray());
         GatewayMonitoringRuntime monitoring = GATEWAY_MONITORING.getAndSet(null);
         if (monitoring != null) {
             monitoring.close();
@@ -839,7 +839,13 @@ public final class RuntimeBootstrap {
         if (rotation != null) {
             rotation.shutdownNow();
         }
+        for (Object listener : listeners) {
+            if (listener instanceof MessageLogListener messageLog) {
+                closeQuietly(messageLog, "message log events");
+            }
+        }
         closeStatsRepositories();
+        SqliteDatabase.shutdownAll(Duration.ofSeconds(30));
         closeQuietly(CONSOLE_FILE_STREAM.getAndSet(null), "console-file stream");
         jda.shutdown();
 
@@ -998,7 +1004,7 @@ public final class RuntimeBootstrap {
             leveling = new LevelingService(new LevelingSqliteRepository(database), clock, guildId -> {
                 WebControlServer server = WEB_SERVER.get();
                 if (server != null) server.dashboardReads().invalidateGuild(guildId);
-            });
+            }, new SqliteLevelingEventJournal(database));
             var events = new DiscordLevelingEvents(leveling, clock, I18N_SERVICE::get, guildSettingsService::getLanguage);
             LEVELING_SERVICE.set(leveling);
             return events;
@@ -1014,9 +1020,9 @@ public final class RuntimeBootstrap {
         try {
             if (STORAGE_SQLITE.equalsIgnoreCase(stats.getStorage())) {
                 Path sqlitePath = resolveDataPath(baseDir, stats.getSqlite().getPath());
-                SqliteMessageStatsRepository repository = new SqliteMessageStatsRepository(sqlitePath);
+                SqliteMessageStatsRepository repository = new SqliteMessageStatsRepository(sqlitePath, true);
                 logInfo("[NoRule] Message stats storage: sqlite (" + sqlitePath + ")");
-                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()), leveling);
+                return new MessageStatsListener(new MessageStatsService(repository), new GuildActivityService(repository.activity()), leveling, true);
             } else {
                 StatsConfig.Mysql mysql = stats.getMysql();
                 String jdbcUrl = getEnvOrDefault(ENV_MYSQL_JDBC_URL, mysql.getJdbcUrl());

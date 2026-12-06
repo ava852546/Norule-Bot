@@ -400,8 +400,11 @@ public final class SqliteShortUrlRepository implements ShortUrlRepository {
                     statement.execute(CREATE_OWNER_INDEX);
                     statement.execute(CREATE_SETTINGS_TABLE);
                     ensureColumn(connection, statement, "expired_processed_at", "INTEGER");
-                    initializeExpirationBaseline(connection);
                 }
+                return null;
+            });
+            database.write("short-url", "initializeExpirationBaseline", Priority.CRITICAL, connection -> {
+                initializeExpirationBaseline(connection);
                 return null;
             });
         } catch (SQLException e) {

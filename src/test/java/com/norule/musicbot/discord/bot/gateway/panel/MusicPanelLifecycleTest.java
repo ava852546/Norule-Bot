@@ -957,10 +957,7 @@ class MusicPanelLifecycleTest {
 
     @Test
     void createPersistenceFailureRemovesOnlyTheJustCreatedMessage() throws Exception {
-        try (var connection = new SqliteDatabase(directory.resolve("bindings.db")).open();
-             var statement = connection.createStatement()) {
-            statement.execute("DROP TABLE music_panels");
-        }
+        new SqliteDatabase(directory.resolve("bindings.db")).initializeSchema("DROP TABLE music_panels");
         var errors = new ArrayList<String>();
         panels.playQueued(discord.guild, discord.channels.get(20L), modes.resolve(discord.guild), errors::add);
         drain();

@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.service.stats;
 
 import com.norule.musicbot.domain.stats.MessageStatsService;
+import com.norule.musicbot.domain.stats.MessageStatsRepository.Update;
 import com.norule.musicbot.domain.stats.UserMessageCount;
 import com.norule.musicbot.domain.stats.UserVoiceTime;
 import net.dv8tion.jda.api.EmbedBuilder;
@@ -20,11 +21,22 @@ import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.interactions.DiscordLocale;
 
 import java.awt.Color;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-public class MessageStatsEventService {
+public class MessageStatsEventService implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(MessageStatsEventService.class);
+    private static final int CAPACITY = 10_000;
+    private static final int BATCH_SIZE = 100;
     private static final int PAGE_SIZE = 10;
     private static final int QUERY_LIMIT = 100;
     private static final String LEADERBOARD_SELECT_ID = "stats:leaderboard:type";
@@ -34,11 +46,29 @@ public class MessageStatsEventService {
     private static final String TYPE_VOICE = "voice";
 
     private final MessageStatsService statsService;
-    private final Map<String, Long> voiceSessionStartEpochMs = new ConcurrentHashMap<>();
+    private final Map<VoiceMember, VoiceSession> voiceSessions = new ConcurrentHashMap<>();
     private final Map<Long, String> guildLang = new ConcurrentHashMap<>();
+    private final ArrayBlockingQueue<Update> writes = new ArrayBlockingQueue<>(CAPACITY);
+    private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(2,
+            Thread.ofPlatform().daemon().name("message-stats-", 0).factory());
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicLong rejected = new AtomicLong();
+    private final boolean durable;
+    private List<Update> unpersisted = List.of();
+    private long lastCheckpoint = System.currentTimeMillis();
+    private long nextFailureLog;
 
     public MessageStatsEventService(MessageStatsService statsService) {
+        this(statsService, false);
+    }
+
+    public MessageStatsEventService(MessageStatsService statsService, boolean durable) {
         this.statsService = statsService;
+        this.durable = durable;
+        worker.scheduleWithFixedDelay(this::flushWrites, 100, 100, TimeUnit.MILLISECONDS);
+        if (durable) {
+            worker.scheduleWithFixedDelay(this::replayEvents, 0, 150, TimeUnit.MILLISECONDS);
+        }
     }
 
     public void onMessageReceived(MessageReceivedEvent event) {
@@ -49,29 +79,137 @@ public class MessageStatsEventService {
         if (author.isBot() || event.isWebhookMessage()) {
             return;
         }
-        statsService.trackMessage(event.getGuild().getIdLong(), author.getIdLong(),
-                event.getMessageIdLong(), event.getChannel().getIdLong());
+        offer(Update.message(event.getGuild().getIdLong(), author.getIdLong(),
+                event.getChannel().getIdLong(), event.getMessageIdLong()));
     }
 
     public void onGuildVoiceUpdate(GuildVoiceUpdateEvent event) {
         if (event.getEntity().getUser().isBot()) {
             return;
         }
-        long guildId = event.getGuild().getIdLong();
-        long userId = event.getEntity().getIdLong();
-        String key = buildVoiceSessionKey(guildId, userId);
+        var member = new VoiceMember(event.getGuild().getIdLong(), event.getEntity().getIdLong());
+        long left = event.getChannelLeft() == null ? 0 : event.getChannelLeft().getIdLong();
+        long joined = event.getChannelJoined() == null ? 0 : event.getChannelJoined().getIdLong();
+        long now = System.currentTimeMillis();
+        voiceSessions.compute(member, (key, session) -> {
+            if (session != null && session.channelId() != left) {
+                return session;
+            }
+            if (session != null) {
+                settleVoice(key, session, now);
+            }
+            return joined == 0 ? null : new VoiceSession(joined, now);
+        });
+    }
 
-        if (event.getChannelLeft() != null) {
-            Long startedAt = voiceSessionStartEpochMs.remove(key);
-            if (startedAt != null) {
-                long seconds = Math.max(0L, (System.currentTimeMillis() - startedAt) / 1000L);
-                statsService.trackVoiceDuration(guildId, userId, seconds);
+    public boolean offer(Update update) {
+        synchronized (writes) {
+            if (!closed.get() && writes.offer(update)) {
+                return true;
             }
         }
+        rejected.incrementAndGet();
+        return false;
+    }
 
-        if (event.getChannelJoined() != null) {
-            voiceSessionStartEpochMs.put(key, System.currentTimeMillis());
+    private void replayEvents() {
+        try {
+            statsService.replayEvents();
+        } catch (RuntimeException failure) {
+            LOG.error("event=DB_STATS_REPLAY_FAILED rootCause={}", failure.getClass().getSimpleName());
         }
+    }
+
+    public void endVoiceObservation(Long guildId) {
+        long now = System.currentTimeMillis();
+        voiceSessions.forEach((member, ignored) -> {
+            if (guildId == null || member.guildId() == guildId) {
+                voiceSessions.computeIfPresent(member, (key, session) -> {
+                    settleVoice(key, session, now);
+                    return null;
+                });
+            }
+        });
+    }
+
+    private VoiceSession settleVoice(VoiceMember member, VoiceSession session, long now) {
+        long end = session.startMillis() + Math.max(0, now - session.startMillis()) / 1000 * 1000;
+        if (end > session.startMillis()
+                && offer(Update.voice(member.guildId(), member.userId(), session.channelId(), session.startMillis(), end))) {
+            return new VoiceSession(session.channelId(), end);
+        }
+        return session;
+    }
+
+    private void flushWrites() {
+        long now = System.currentTimeMillis();
+        if (now - lastCheckpoint >= TimeUnit.MINUTES.toMillis(1)) {
+            lastCheckpoint = now;
+            voiceSessions.forEach((member, ignored) ->
+                    voiceSessions.computeIfPresent(member, (key, session) -> settleVoice(key, session, now)));
+        }
+        long lost = rejected.getAndSet(0);
+        if (lost > 0) {
+            LOG.error("event=DB_STATS_ADMISSION_REJECTED DB_WRITE_QUEUE_REJECTED={} queueDepth={}", lost, writes.size());
+        }
+        for (int batch = 0; batch < 10; batch++) {
+            if (unpersisted.isEmpty()) {
+                var events = new ArrayList<Update>(BATCH_SIZE);
+                writes.drainTo(events, BATCH_SIZE);
+                if (events.isEmpty()) {
+                    return;
+                }
+                unpersisted = events;
+            }
+            try {
+                statsService.recordEvents(unpersisted);
+                unpersisted = List.of();
+            } catch (RuntimeException failure) {
+                if (now >= nextFailureLog) {
+                    nextFailureLog = now + TimeUnit.MINUTES.toMillis(1);
+                    LOG.error("event=DB_STATS_BATCH_FAILED retained={} batchSize={} queueDepth={} rootCause={}",
+                            durable, unpersisted.size(), writes.size(), failure.getClass().getSimpleName());
+                }
+                if (!durable) {
+                    // A MySQL batch can have committed a prefix of its operations.
+                    unpersisted = List.of();
+                }
+                return;
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        if (worker.isShutdown()) {
+            return;
+        }
+        endVoiceObservation(null);
+        synchronized (writes) {
+            closed.set(true);
+        }
+        worker.shutdown();
+        try {
+            if (worker.awaitTermination(7, TimeUnit.SECONDS)) {
+                int remaining = writes.size();
+                do {
+                    flushWrites();
+                    int next = writes.size();
+                    if (next >= remaining) {
+                        break;
+                    }
+                    remaining = next;
+                } while (remaining > 0);
+                if (!writes.isEmpty() || !unpersisted.isEmpty()) {
+                    LOG.error("event=DB_STATS_SHUTDOWN_UNPERSISTED count={}", writes.size() + unpersisted.size());
+                }
+                return;
+            }
+            LOG.error("event=DB_STATS_SHUTDOWN_TIMEOUT queueDepth={}", writes.size());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        worker.shutdownNow();
     }
 
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
@@ -341,7 +479,7 @@ public class MessageStatsEventService {
         return (List<UserVoiceTime>) rows;
     }
 
-    private static String buildVoiceSessionKey(long guildId, long userId) {
-        return guildId + ":" + userId;
-    }
+    private record VoiceMember(long guildId, long userId) {}
+
+    private record VoiceSession(long channelId, long startMillis) {}
 }

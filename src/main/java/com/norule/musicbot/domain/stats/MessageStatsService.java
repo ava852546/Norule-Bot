@@ -30,6 +30,14 @@ public class MessageStatsService {
         repository.incrementVoiceSeconds(guildId, userId, seconds);
     }
 
+    public void recordEvents(List<MessageStatsRepository.Update> events) {
+        repository.recordEvents(events);
+    }
+
+    public void replayEvents() {
+        repository.replayEvents();
+    }
+
     public long getUserVoiceSeconds(long guildId, long userId) {
         return repository.getVoiceSeconds(guildId, userId);
     }

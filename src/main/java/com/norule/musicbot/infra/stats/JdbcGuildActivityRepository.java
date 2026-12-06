@@ -1,5 +1,7 @@
 package com.norule.musicbot.infra.stats;
 
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+
 import com.norule.musicbot.domain.stats.GuildActivityRepository;
 
 import java.sql.Connection;
@@ -18,12 +20,22 @@ public final class JdbcGuildActivityRepository implements GuildActivityRepositor
     private static final int REPORT_QUERY_TIMEOUT_SECONDS = 15;
 
     private final ConnectionFactory connections;
+    private final SqliteDatabase sqlite;
     private final boolean mysql;
     private final String upsertActivity;
     private final String insertMembership;
 
     public JdbcGuildActivityRepository(ConnectionFactory connections, boolean mysql) {
+        this(connections, mysql, null);
+    }
+
+    public JdbcGuildActivityRepository(SqliteDatabase sqlite) {
+        this(sqlite::open, false, sqlite);
+    }
+
+    private JdbcGuildActivityRepository(ConnectionFactory connections, boolean mysql, SqliteDatabase sqlite) {
         this.connections = connections;
+        this.sqlite = sqlite;
         this.mysql = mysql;
         String insertActivity = """
                 INSERT INTO guild_activity_hourly (guild_id, hour_bucket, kind, user_id, channel_id, quantity)
@@ -72,31 +84,38 @@ public final class JdbcGuildActivityRepository implements GuildActivityRepositor
 
     @Override
     public void recordVoice(long guildId, long userId, long channelId, long startedAt, long endedAt) {
-        try (Connection connection = connections.open()) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement statement = connection.prepareStatement(upsertActivity)) {
-                for (long cursor = startedAt; cursor < endedAt; ) {
-                    long hour = cursor / HOUR_MILLIS;
-                    long end = Math.min(endedAt, (hour + 1) * HOUR_MILLIS);
-                    bind(statement, guildId, hour, VOICE, userId, channelId, end - cursor).addBatch();
-                    cursor = end;
-                }
-                statement.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            }
+        try {
+            write("recordVoice", true, connection -> {
+                recordVoice(connection, guildId, userId, channelId, startedAt, endedAt);
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to record voice activity", e);
         }
     }
 
+    public void recordVoice(Connection connection, long guildId, long userId, long channelId,
+                            long startedAt, long endedAt) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(upsertActivity)) {
+            for (long cursor = startedAt; cursor < endedAt; ) {
+                long hour = cursor / HOUR_MILLIS;
+                long end = Math.min(endedAt, (hour + 1) * HOUR_MILLIS);
+                bind(statement, guildId, hour, VOICE, userId, channelId, end - cursor).addBatch();
+                cursor = end;
+            }
+            statement.executeBatch();
+        }
+    }
+
     @Override
     public void recordMusic(long guildId, long requesterId, long playedAt) {
-        try (Connection connection = connections.open();
-             PreparedStatement statement = connection.prepareStatement(upsertActivity)) {
-            bind(statement, guildId, playedAt / HOUR_MILLIS, MUSIC, requesterId, 0, 1).executeUpdate();
+        try {
+            write("recordMusic", false, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(upsertActivity)) {
+                    bind(statement, guildId, playedAt / HOUR_MILLIS, MUSIC, requesterId, 0, 1).executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to record music activity", e);
         }
@@ -104,11 +123,44 @@ public final class JdbcGuildActivityRepository implements GuildActivityRepositor
 
     @Override
     public void recordMembership(long guildId, long userId, long at, boolean joined) {
-        try (Connection connection = connections.open();
-             PreparedStatement statement = connection.prepareStatement(insertMembership)) {
-            bind(statement, guildId, joined ? 1 : 2, at, userId).executeUpdate();
+        try {
+            write("recordMembership", false, connection -> {
+                recordMembership(connection, guildId, userId, at, joined);
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to record membership activity", e);
+        }
+    }
+
+    public void recordMembership(Connection connection, long guildId, long userId, long at,
+                                 boolean joined) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(insertMembership)) {
+            bind(statement, guildId, joined ? 1 : 2, at, userId).executeUpdate();
+        }
+    }
+
+    private <T> T write(String operation, boolean transactional, SqliteDatabase.Work<T> work) throws SQLException {
+        if (sqlite != null) {
+            return sqlite.write("stats", operation, SqliteDatabase.Priority.HIGH, work);
+        }
+        try (Connection connection = connections.open()) {
+            if (!transactional) {
+                return work.run(connection);
+            }
+            connection.setAutoCommit(false);
+            try {
+                T result = work.run(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
         }
     }
 

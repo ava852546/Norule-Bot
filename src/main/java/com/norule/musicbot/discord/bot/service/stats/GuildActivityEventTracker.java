@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.service.stats;
 
 import com.norule.musicbot.domain.music.MusicDataService.PlaybackEntry;
+import com.norule.musicbot.domain.stats.MessageStatsRepository.Update;
 import com.norule.musicbot.service.stats.GuildActivityService;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.User;
@@ -15,12 +16,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 public final class GuildActivityEventTracker implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(GuildActivityEventTracker.class);
     private static final int MUSIC_QUEUE_SIZE = 256;
 
     private final GuildActivityService service;
+    private final Predicate<Update> writes;
     private final ConcurrentHashMap<VoiceMember, VoiceSession> voiceSessions = new ConcurrentHashMap<>();
     private final ArrayBlockingQueue<MusicPlay> musicPlays = new ArrayBlockingQueue<>(MUSIC_QUEUE_SIZE);
     private final AtomicBoolean musicQueueFull = new AtomicBoolean();
@@ -31,8 +34,9 @@ public final class GuildActivityEventTracker implements AutoCloseable {
         return thread;
     });
 
-    public GuildActivityEventTracker(GuildActivityService service) {
+    public GuildActivityEventTracker(GuildActivityService service, Predicate<Update> writes) {
         this.service = service;
+        this.writes = writes;
         worker.scheduleWithFixedDelay(this::flushMusic, 1, 1, TimeUnit.SECONDS);
         worker.scheduleWithFixedDelay(() -> checkpointVoice(System.currentTimeMillis()), 1, 1, TimeUnit.MINUTES);
     }
@@ -61,11 +65,7 @@ public final class GuildActivityEventTracker implements AutoCloseable {
         if (closed.get() || user.isBot()) {
             return;
         }
-        try {
-            service.trackMembership(guild.getIdLong(), user.getIdLong(), at, joined);
-        } catch (IllegalStateException e) {
-            LOGGER.warn("Could not record guild membership activity (guild {})", guild.getId());
-        }
+        writes.test(Update.membership(guild.getIdLong(), user.getIdLong(), at, joined));
     }
 
     public void trackVoice(GuildVoiceUpdateEvent event) {
@@ -126,13 +126,8 @@ public final class GuildActivityEventTracker implements AutoCloseable {
     }
 
     private boolean saveVoice(VoiceMember member, VoiceSession session, long now) {
-        try {
-            service.trackVoice(member.guildId(), member.userId(), session.channelId(), session.savedThrough(), now);
-            return true;
-        } catch (IllegalStateException e) {
-            LOGGER.warn("Could not record guild voice activity (guild {})", member.guildId());
-            return false;
-        }
+        return now <= session.savedThrough() || writes.test(Update.activityVoice(member.guildId(), member.userId(),
+                session.channelId(), session.savedThrough(), now));
     }
 
     @Override

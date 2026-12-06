@@ -10,7 +10,7 @@ import net.dv8tion.jda.api.events.message.MessageUpdateEvent;
 import net.dv8tion.jda.api.events.message.MessageDeleteEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 
-public class MessageLogListener extends ListenerAdapter {
+public class MessageLogListener extends ListenerAdapter implements AutoCloseable {
     private final MessageLogService service;
 
     public MessageLogListener(GuildSettingsService settingsService, I18nService i18n, MessageLogCacheRepository cacheRepository) {
@@ -30,6 +30,11 @@ public class MessageLogListener extends ListenerAdapter {
     @Override
     public void onMessageDelete(MessageDeleteEvent event) {
         service.onMessageDelete(event);
+    }
+
+    @Override
+    public void close() {
+        service.close();
     }
 }
 

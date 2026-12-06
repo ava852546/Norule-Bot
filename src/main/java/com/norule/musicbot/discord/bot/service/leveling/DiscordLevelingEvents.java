@@ -17,6 +17,7 @@ import net.dv8tion.jda.api.entities.channel.middleman.AudioChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import org.slf4j.LoggerFactory;
+import org.slf4j.Logger;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -24,19 +25,27 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public final class DiscordLevelingEvents implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(DiscordLevelingEvents.class);
     private final LevelingService leveling;
     private final VoiceXpService voice;
     private final Clock clock;
     private final ScheduledExecutorService scheduler;
+    private final ThreadPoolExecutor events = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(4_096), Thread.ofPlatform().daemon().name("leveling-events").factory());
+    private final AtomicLong nextRejectionLog = new AtomicLong();
     private final DiscordLevelingDelivery delivery;
     private final Map<Long, Instant> nextSettlement = new HashMap<>();
     private volatile JDA connected;
@@ -65,9 +74,88 @@ public final class DiscordLevelingEvents implements AutoCloseable {
                 parentId = parent.getIdLong();
             }
         }
-        leveling.text(event.getGuild().getIdLong(), event.getAuthor().getIdLong(), event.getChannel().getIdLong(),
+        var message = new TextEvent(event.getGuild().getIdLong(), event.getAuthor().getIdLong(), event.getChannel().getIdLong(),
                 parentId, roles(event.getMember()), event.getMessageIdLong(), event.getMessage().getTimeCreated().toInstant(),
                 event.getMessage().getContentRaw());
+        dispatch(() -> leveling.text(message.guildId(), message.userId(), message.channelId(), message.parentId(),
+                message.roles(), message.messageId(), message.at(), message.content()));
+    }
+
+    public void dispatchReady(JDA jda) {
+        dispatch(() -> ready(jda));
+    }
+
+    public void dispatchUnavailable(Long guildId) {
+        dispatch(() -> unavailable(guildId));
+    }
+
+    public void dispatchObserveGuild(JDA jda, long guildId) {
+        dispatch(() -> {
+            Guild guild = jda.getGuildById(guildId);
+            if (guild != null) {
+                observeGuild(guild);
+            }
+        });
+    }
+
+    public void dispatchVoiceChange(Guild guild, AudioChannel left, AudioChannel joined) {
+        long guildId = guild.getIdLong();
+        var settings = leveling.active(guildId);
+        if (settings == null) {
+            return;
+        }
+        Instant at = clock.instant();
+        var leftSnapshot = snapshotVoice(guild, left, settings.settings());
+        var joinedSnapshot = joined == left ? null : snapshotVoice(guild, joined, settings.settings());
+        JDA jda = guild.getJDA();
+        dispatch(() -> {
+            synchronized (leveling) {
+                var current = leveling.active(guildId);
+                if (connected != jda || current == null || current.revision() != settings.revision()) {
+                    return;
+                }
+                if (leftSnapshot != null) {
+                    voice.observe(guildId, leftSnapshot.channelId(), current, leftSnapshot.members(), at);
+                }
+                if (joinedSnapshot != null) {
+                    voice.observe(guildId, joinedSnapshot.channelId(), current, joinedSnapshot.members(), at);
+                }
+            }
+        });
+    }
+
+    public void dispatchVoiceState(Member member) {
+        GuildVoiceState state = member.getVoiceState();
+        if (state != null && state.getChannel() != null) {
+            dispatchVoiceChange(member.getGuild(), null, state.getChannel());
+        }
+    }
+
+    public void dispatchChannelDeletion(long guildId, long channelId, boolean audio) {
+        dispatch(() -> channelDeleted(guildId, channelId, audio));
+    }
+
+    private static VoiceEvent snapshotVoice(Guild guild, AudioChannel channel, LevelSettings settings) {
+        return channel == null ? null : new VoiceEvent(channel.getIdLong(), Map.copyOf(eligible(guild, channel, settings)));
+    }
+
+    private void dispatch(Runnable action) {
+        try {
+            events.execute(() -> {
+                try {
+                    action.run();
+                } catch (RuntimeException failure) {
+                    LOG.error("event=LEVELING_EVENT_FAILED rootCause={}", failure.getClass().getSimpleName());
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            long now = System.nanoTime();
+            long previous = nextRejectionLog.get();
+            if (!events.isShutdown() && now - previous >= 0
+                    && nextRejectionLog.compareAndSet(previous, now + TimeUnit.MINUTES.toNanos(1))) {
+                LOG.error("event=LEVELING_EVENT_QUEUE_FULL queueDepth={}", events.getQueue().size());
+            }
+        }
     }
 
     public void membership(Guild guild, long userId, boolean present) {
@@ -76,7 +164,7 @@ public final class DiscordLevelingEvents implements AutoCloseable {
 
     public void rolesRemoved(Member member, List<Role> roles) {
         roles.forEach(role -> leveling.observeRoleRemoval(member.getGuild().getIdLong(), member.getIdLong(), role.getIdLong()));
-        voiceStateChanged(member);
+        dispatchVoiceState(member);
     }
 
     public void ready(JDA jda) {
@@ -126,7 +214,10 @@ public final class DiscordLevelingEvents implements AutoCloseable {
     }
 
     public void channelDeleted(Guild guild, long channelId, boolean audio) {
-        long guildId = guild.getIdLong();
+        channelDeleted(guild.getIdLong(), channelId, audio);
+    }
+
+    private void channelDeleted(long guildId, long channelId, boolean audio) {
         if (audio) {
             synchronized (leveling) {
                 voice.observe(guildId, channelId, leveling.active(guildId), Map.of(), clock.instant());
@@ -226,6 +317,15 @@ public final class DiscordLevelingEvents implements AutoCloseable {
 
     @Override
     public void close() {
+        events.shutdown();
+        try {
+            if (!events.awaitTermination(6, TimeUnit.SECONDS)) {
+                LOG.error("event=LEVELING_EVENT_SHUTDOWN_TIMEOUT inMemoryPending={}", events.shutdownNow().size());
+            }
+        } catch (InterruptedException interrupted) {
+            events.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
         synchronized (leveling) {
             scheduler.shutdownNow();
             leveling.onVoiceSettingsChanged(null);
@@ -234,4 +334,9 @@ public final class DiscordLevelingEvents implements AutoCloseable {
         delivery.close();
         leveling.close();
     }
+
+    private record TextEvent(long guildId, long userId, long channelId, long parentId, Set<Long> roles,
+                             long messageId, Instant at, String content) {}
+
+    private record VoiceEvent(long channelId, Map<Long, Set<Long>> members) {}
 }

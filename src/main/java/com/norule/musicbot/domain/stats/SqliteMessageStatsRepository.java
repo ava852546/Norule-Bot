@@ -1,19 +1,29 @@
 package com.norule.musicbot.domain.stats;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.norule.musicbot.infra.stats.JdbcGuildActivityRepository;
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
+import com.norule.musicbot.storage.sqlite.SqliteWriteJournal;
 
-import java.nio.file.Files;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class SqliteMessageStatsRepository implements MessageStatsRepository {
+    private static final Logger LOG = LoggerFactory.getLogger(SqliteMessageStatsRepository.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SQL_CREATE_COUNTS = """
             CREATE TABLE IF NOT EXISTS guild_user_message_counts (
                 guild_id INTEGER NOT NULL,
@@ -53,26 +63,21 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     private static final String SQL_GET_VOICE_SECONDS = "SELECT voice_seconds FROM guild_user_message_counts WHERE guild_id = ? AND user_id = ?";
     private static final String SQL_GET_TOP_VOICE = "SELECT user_id, voice_seconds FROM guild_user_message_counts WHERE guild_id = ? ORDER BY voice_seconds DESC LIMIT ?";
 
-    private final String jdbcUrl;
+    private final SqliteDatabase database;
     private final JdbcGuildActivityRepository activity;
+    private final SqliteWriteJournal journal;
+    private final LongAdder deduplicated = new LongAdder();
+    private long nextReport;
 
     public SqliteMessageStatsRepository(Path dbFilePath) {
-        try {
-            Class.forName("org.sqlite.JDBC");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("SQLite JDBC driver not found (org.sqlite.JDBC)", e);
-        }
-        try {
-            Path parent = dbFilePath.toAbsolutePath().normalize().getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to prepare sqlite directory", e);
-        }
-        this.jdbcUrl = "jdbc:sqlite:" + dbFilePath.toAbsolutePath().normalize();
-        this.activity = new JdbcGuildActivityRepository(() -> DriverManager.getConnection(jdbcUrl), false);
+        this(dbFilePath, false);
+    }
+
+    public SqliteMessageStatsRepository(Path dbFilePath, boolean durableEvents) {
+        this.database = new SqliteDatabase(dbFilePath);
+        this.activity = new JdbcGuildActivityRepository(database);
         initializeSchema();
+        this.journal = durableEvents ? new SqliteWriteJournal(database.path(), "stats") : null;
     }
 
     public GuildActivityRepository activity() {
@@ -80,13 +85,24 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     }
 
     private void initializeSchema() {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             Statement statement = connection.createStatement()) {
-            statement.execute(SQL_CREATE_COUNTS);
-            statement.execute(SQL_CREATE_PROCESSED);
-            activity.initialize(statement);
+        try {
+            database.write("stats", "initializeSchema", Priority.CRITICAL, connection -> {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(SQL_CREATE_COUNTS);
+                    statement.execute(SQL_CREATE_PROCESSED);
+                    statement.execute("""
+                            CREATE TABLE IF NOT EXISTS processed_voice_intervals_v1 (
+                                kind INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                                channel_id INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                                PRIMARY KEY (kind, guild_id, user_id, channel_id, start_ms, end_ms)
+                            ) WITHOUT ROWID
+                            """);
+                    activity.initialize(statement);
+                }
+                return null;
+            });
         } catch (SQLException e) {
-            throw new IllegalStateException("Failed to initialize sqlite stats schema (jdbc=" + jdbcUrl + ")", e);
+            throw new IllegalStateException("Failed to initialize sqlite stats schema", e);
         }
     }
 
@@ -97,39 +113,142 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
 
     @Override
     public boolean incrementIfNewMessage(long guildId, long userId, long messageId, long channelId) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl)) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement insertProcessed = connection.prepareStatement(SQL_INSERT_PROCESSED);
-                 PreparedStatement incrementCount = connection.prepareStatement(SQL_INCREMENT_MESSAGE)) {
-                insertProcessed.setLong(1, messageId);
-                insertProcessed.setLong(2, guildId);
-                insertProcessed.setLong(3, userId);
-                int inserted = insertProcessed.executeUpdate();
-                if (inserted == 0) {
-                    connection.commit();
-                    return false;
+        try {
+            return database.write("stats", "incrementIfNewMessage", Priority.HIGH, connection -> {
+                try (PreparedStatement insertProcessed = connection.prepareStatement(SQL_INSERT_PROCESSED);
+                     PreparedStatement incrementCount = connection.prepareStatement(SQL_INCREMENT_MESSAGE)) {
+                    return addMessage(connection, insertProcessed, incrementCount,
+                            Update.message(guildId, userId, channelId, messageId));
                 }
-
-                incrementCount.setLong(1, guildId);
-                incrementCount.setLong(2, userId);
-                incrementCount.executeUpdate();
-                activity.recordMessageChannel(connection, guildId, channelId, messageId);
-                connection.commit();
-                return true;
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(true);
-            }
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to track message count", e);
         }
     }
 
+    private boolean addMessage(Connection connection, PreparedStatement insertProcessed,
+                               PreparedStatement incrementCount, Update event) throws SQLException {
+        insertProcessed.setLong(1, event.messageId());
+        insertProcessed.setLong(2, event.guildId());
+        insertProcessed.setLong(3, event.userId());
+        if (insertProcessed.executeUpdate() == 0) {
+            return false;
+        }
+        incrementCount.setLong(1, event.guildId());
+        incrementCount.setLong(2, event.userId());
+        incrementCount.executeUpdate();
+        activity.recordMessageChannel(connection, event.guildId(), event.channelId(), event.messageId());
+        return true;
+    }
+
+    @Override
+    public void recordEvents(List<Update> events) {
+        if (events.isEmpty()) {
+            return;
+        }
+        if (journal == null) {
+            applyEvents(events);
+            return;
+        }
+        try {
+            journal.append(JSON.writeValueAsBytes(events));
+        } catch (IOException failure) {
+            throw new IllegalStateException("Failed to persist stats write batch", failure);
+        }
+    }
+
+    @Override
+    public void replayEvents() {
+        if (journal == null) {
+            return;
+        }
+        journal.replay(6, payload -> {
+            List<Update> events;
+            try {
+                events = JSON.readerForListOf(Update.class).readValue(payload);
+            } catch (IOException invalid) {
+                throw new SqliteWriteJournal.InvalidBatch();
+            }
+            if (events == null || events.isEmpty() || events.stream().anyMatch(event -> event == null || event.kind() == null)) {
+                throw new SqliteWriteJournal.InvalidBatch();
+            }
+            applyEvents(events);
+        });
+        long now = System.nanoTime();
+        if (now - nextReport >= 0) {
+            nextReport = now + TimeUnit.MINUTES.toNanos(1);
+            journal.report("DB_STATS_JOURNAL");
+            LOG.info("event=DB_STATS_METRICS DB_DEDUPLICATED={}", deduplicated.sum());
+        }
+    }
+
+    private void applyEvents(List<Update> events) {
+        try {
+            int duplicates = database.write("stats", "applyEventBatch", Priority.HIGH, connection -> {
+                int skipped = 0;
+                try (var messageKey = connection.prepareStatement(SQL_INSERT_PROCESSED);
+                     var messages = connection.prepareStatement(SQL_INCREMENT_MESSAGE);
+                     var voiceKey = connection.prepareStatement("""
+                             INSERT INTO processed_voice_intervals_v1
+                                 (kind, guild_id, user_id, channel_id, start_ms, end_ms)
+                             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                             """);
+                     var voice = connection.prepareStatement(SQL_INCREMENT_VOICE)) {
+                    for (Update update : events) {
+                        switch (update.kind()) {
+                            case MESSAGE -> {
+                                if (!addMessage(connection, messageKey, messages, update)) {
+                                    skipped++;
+                                }
+                            }
+                            case VOICE -> {
+                                if (update.voiceSeconds() > 0) {
+                                    if (claimVoiceInterval(voiceKey, update, 1)) {
+                                        voice.setLong(1, update.guildId());
+                                        voice.setLong(2, update.userId());
+                                        voice.setLong(3, update.voiceSeconds());
+                                        voice.executeUpdate();
+                                    } else {
+                                        skipped++;
+                                    }
+                                }
+                            }
+                            case ACTIVITY_VOICE -> {
+                                if (update.endMillis() > update.startMillis()) {
+                                    if (claimVoiceInterval(voiceKey, update, 2)) {
+                                        activity.recordVoice(connection, update.guildId(), update.userId(), update.channelId(),
+                                                update.startMillis(), update.endMillis());
+                                    } else {
+                                        skipped++;
+                                    }
+                                }
+                            }
+                            case JOIN, LEAVE -> activity.recordMembership(connection, update.guildId(), update.userId(),
+                                    update.startMillis(), update.kind() == Kind.JOIN);
+                        }
+                    }
+                }
+                return skipped;
+            });
+            deduplicated.add(duplicates);
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed to commit stats events", failure);
+        }
+    }
+
+    private static boolean claimVoiceInterval(PreparedStatement key, Update update, int kind) throws SQLException {
+        key.setInt(1, kind);
+        key.setLong(2, update.guildId());
+        key.setLong(3, update.userId());
+        key.setLong(4, update.channelId());
+        key.setLong(5, update.startMillis());
+        key.setLong(6, update.endMillis());
+        return key.executeUpdate() == 1;
+    }
+
     @Override
     public long getMessageCount(long guildId, long userId) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SQL_GET_MESSAGE_COUNT)) {
             statement.setLong(1, guildId);
             statement.setLong(2, userId);
@@ -144,7 +263,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     @Override
     public List<UserMessageCount> getTopMessageCounts(long guildId, int limit) {
         List<UserMessageCount> rows = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SQL_GET_TOP_MESSAGE)) {
             statement.setLong(1, guildId);
             statement.setInt(2, Math.max(1, limit));
@@ -164,12 +283,16 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
         if (seconds <= 0) {
             return;
         }
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
-             PreparedStatement statement = connection.prepareStatement(SQL_INCREMENT_VOICE)) {
-            statement.setLong(1, guildId);
-            statement.setLong(2, userId);
-            statement.setLong(3, seconds);
-            statement.executeUpdate();
+        try {
+            database.write("stats", "incrementVoiceSeconds", Priority.HIGH, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement(SQL_INCREMENT_VOICE)) {
+                    statement.setLong(1, guildId);
+                    statement.setLong(2, userId);
+                    statement.setLong(3, seconds);
+                    statement.executeUpdate();
+                }
+                return null;
+            });
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to track voice seconds", e);
         }
@@ -177,7 +300,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
 
     @Override
     public long getVoiceSeconds(long guildId, long userId) {
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SQL_GET_VOICE_SECONDS)) {
             statement.setLong(1, guildId);
             statement.setLong(2, userId);
@@ -192,7 +315,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     @Override
     public List<UserVoiceTime> getTopVoiceSeconds(long guildId, int limit) {
         List<UserVoiceTime> rows = new ArrayList<>();
-        try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(SQL_GET_TOP_VOICE)) {
             statement.setLong(1, guildId);
             statement.setInt(2, Math.max(1, limit));

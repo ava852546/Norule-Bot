@@ -37,9 +37,15 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     public MessageStatsListener(MessageStatsService statsService, GuildActivityService activityService,
                                 DiscordLevelingEvents leveling) {
-        this.service = statsService == null ? null : new MessageStatsEventService(statsService);
+        this(statsService, activityService, leveling, false);
+    }
+
+    public MessageStatsListener(MessageStatsService statsService, GuildActivityService activityService,
+                                DiscordLevelingEvents leveling, boolean durableStats) {
+        this.service = statsService == null ? null : new MessageStatsEventService(statsService, durableStats);
         this.activityService = activityService;
-        this.activityTracker = activityService == null ? null : new GuildActivityEventTracker(activityService);
+        this.activityTracker = activityService == null || service == null
+                ? null : new GuildActivityEventTracker(activityService, service::offer);
         this.leveling = leveling;
     }
 
@@ -63,19 +69,19 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     @Override
     public void onGuildVoiceUpdate(GuildVoiceUpdateEvent event) {
-        if (leveling != null) leveling.voiceChanged(event.getGuild(), event.getChannelLeft(), event.getChannelJoined());
+        if (leveling != null) leveling.dispatchVoiceChange(event.getGuild(), event.getChannelLeft(), event.getChannelJoined());
         if (activityTracker != null) activityTracker.trackVoice(event);
         if (service != null) service.onGuildVoiceUpdate(event);
     }
 
     @Override
     public void onGenericGuildVoice(GenericGuildVoiceEvent event) {
-        if (leveling != null && !(event instanceof GuildVoiceUpdateEvent)) leveling.voiceStateChanged(event.getMember());
+        if (leveling != null && !(event instanceof GuildVoiceUpdateEvent)) leveling.dispatchVoiceState(event.getMember());
     }
 
     @Override
     public void onGuildMemberRoleAdd(GuildMemberRoleAddEvent event) {
-        if (leveling != null) leveling.voiceStateChanged(event.getMember());
+        if (leveling != null) leveling.dispatchVoiceState(event.getMember());
     }
 
     @Override
@@ -85,13 +91,14 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     @Override
     public void onGuildUpdateAfkChannel(GuildUpdateAfkChannelEvent event) {
-        if (leveling != null) leveling.voiceChanged(event.getGuild(), event.getOldValue(), event.getNewValue());
+        if (leveling != null) leveling.dispatchVoiceChange(event.getGuild(), event.getOldValue(), event.getNewValue());
     }
 
     @Override
     public void onChannelDelete(ChannelDeleteEvent event) {
         if (leveling != null && event.isFromGuild()) {
-            leveling.channelDeleted(event.getGuild(), event.getChannel().getIdLong(), event.getChannelType().isAudio());
+            leveling.dispatchChannelDeletion(event.getGuild().getIdLong(), event.getChannel().getIdLong(),
+                    event.getChannelType().isAudio());
         }
     }
 
@@ -110,54 +117,61 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
 
     @Override
     public void onReady(ReadyEvent event) {
-        if (leveling != null) leveling.ready(event.getJDA());
+        if (leveling != null) leveling.dispatchReady(event.getJDA());
     }
 
     @Override
     public void onGuildReady(GuildReadyEvent event) {
-        if (leveling != null) leveling.observeGuild(event.getGuild());
+        if (leveling != null) leveling.dispatchObserveGuild(event.getJDA(), event.getGuild().getIdLong());
         if (activityTracker != null) activityTracker.observeVoiceStates(event.getGuild());
     }
 
     @Override
     public void onGuildAvailable(GuildAvailableEvent event) {
-        if (leveling != null) leveling.observeGuild(event.getGuild());
+        if (leveling != null) {
+            leveling.dispatchObserveGuild(event.getJDA(), event.getGuild().getIdLong());
+        }
         if (activityTracker != null) activityTracker.observeVoiceStates(event.getGuild());
     }
 
     @Override
     public void onGuildJoin(GuildJoinEvent event) {
-        if (leveling != null) leveling.observeGuild(event.getGuild());
+        if (leveling != null) {
+            leveling.dispatchObserveGuild(event.getJDA(), event.getGuild().getIdLong());
+        }
         if (activityTracker != null) activityTracker.observeVoiceStates(event.getGuild());
     }
 
     @Override
     public void onGuildUnavailable(GuildUnavailableEvent event) {
-        if (leveling != null) leveling.unavailable(event.getGuild().getIdLong());
+        if (leveling != null) leveling.dispatchUnavailable(event.getGuild().getIdLong());
         if (activityTracker != null) activityTracker.endVoiceObservation(event.getGuild().getIdLong());
+        if (service != null) service.endVoiceObservation(event.getGuild().getIdLong());
     }
 
     @Override
     public void onGuildLeave(GuildLeaveEvent event) {
-        if (leveling != null) leveling.unavailable(event.getGuild().getIdLong());
+        if (leveling != null) leveling.dispatchUnavailable(event.getGuild().getIdLong());
         if (activityTracker != null) activityTracker.endVoiceObservation(event.getGuild().getIdLong());
+        if (service != null) service.endVoiceObservation(event.getGuild().getIdLong());
     }
 
     @Override
     public void onSessionDisconnect(SessionDisconnectEvent event) {
-        if (leveling != null) leveling.unavailable(null);
+        if (leveling != null) leveling.dispatchUnavailable(null);
         if (activityTracker != null) activityTracker.endVoiceObservation(null);
+        if (service != null) service.endVoiceObservation(null);
     }
 
     @Override
     public void onSessionResume(SessionResumeEvent event) {
-        if (leveling != null) leveling.ready(event.getJDA());
+        if (leveling != null) leveling.dispatchReady(event.getJDA());
         if (activityTracker != null) event.getJDA().getGuilds().forEach(activityTracker::observeVoiceStates);
     }
 
     @Override
     public void onSessionRecreate(SessionRecreateEvent event) {
-        if (leveling != null) leveling.ready(event.getJDA());
+        if (leveling != null) leveling.dispatchReady(event.getJDA());
         if (activityTracker != null) event.getJDA().getGuilds().forEach(activityTracker::observeVoiceStates);
     }
 
@@ -165,6 +179,7 @@ public class MessageStatsListener extends ListenerAdapter implements AutoCloseab
     public void close() {
         if (leveling != null) leveling.close();
         if (activityTracker != null) activityTracker.close();
+        if (service != null) service.close();
     }
 }
 

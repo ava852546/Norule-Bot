@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.Normalizer;
+import java.io.IOException;
 import java.time.Clock;
 import java.time.DayOfWeek;
 import java.time.Instant;
@@ -47,6 +48,7 @@ public final class LevelingService implements AutoCloseable {
     private static final int BATCH_SIZE = 64;
     private static final int MAX_TEXT_COOLDOWNS = 32_768;
     private final LevelRepository repository;
+    private final EventJournal journal;
     private final Clock clock;
     private final LongConsumer notificationDestinationChanged;
     private final ConcurrentHashMap<Long, SettingsVersion> enabled = new ConcurrentHashMap<>();
@@ -64,7 +66,13 @@ public final class LevelingService implements AutoCloseable {
     }
 
     public LevelingService(LevelRepository repository, Clock clock, LongConsumer notificationDestinationChanged) {
+        this(repository, clock, notificationDestinationChanged, null);
+    }
+
+    public LevelingService(LevelRepository repository, Clock clock, LongConsumer notificationDestinationChanged,
+                           EventJournal journal) {
         this.repository = repository;
+        this.journal = journal;
         this.clock = clock;
         this.notificationDestinationChanged = notificationDestinationChanged;
         for (long guildId : repository.configuredGuilds()) {
@@ -74,8 +82,12 @@ public final class LevelingService implements AutoCloseable {
                 enabled.put(guildId, settings);
             }
         }
+        if (journal != null) {
+            replayJournal(256);
+            journal.report("DB_LEVELING_RECOVERY");
+        }
         voiceTracker = new VoiceXpService(this);
-        writer = Thread.ofPlatform().name("leveling-sqlite-writer").daemon().start(this::writeLoop);
+        writer = Thread.ofPlatform().name("leveling-events-writer").daemon().start(this::writeLoop);
     }
 
     public SettingsVersion active(long guildId) {
@@ -381,6 +393,7 @@ public final class LevelingService implements AutoCloseable {
     }
 
     private void writeLoop() {
+        long nextReplay = System.nanoTime();
         try {
             while (accepting.get() || !writes.isEmpty()) {
                 Write work = writes.poll(100, TimeUnit.MILLISECONDS);
@@ -390,14 +403,22 @@ public final class LevelingService implements AutoCloseable {
                     while (batch.size() < BATCH_SIZE && writes.peek() instanceof AwardWrite) {
                         batch.add(((AwardWrite) writes.remove()).award());
                     }
-                    persist(() -> rememberTextAwards(repository.award(batch)));
+                    if (journal == null) {
+                        persist(() -> rememberTextAwards(repository.award(batch)));
+                    } else {
+                        appendUntilStored(batch, List.of());
+                    }
                 } else if (work instanceof VoiceWrite first) {
                     List<LevelRepository.VoiceCheckpoint> batch = new ArrayList<>(BATCH_SIZE);
                     batch.add(first.checkpoint());
                     while (batch.size() < BATCH_SIZE && writes.peek() instanceof VoiceWrite) {
                         batch.add(((VoiceWrite) writes.remove()).checkpoint());
                     }
-                    persist(() -> repository.checkpointVoice(batch, clock.instant().minusSeconds(VoiceXpService.REMAINDER_TTL_SECONDS)));
+                    if (journal == null) {
+                        persist(() -> repository.checkpointVoice(batch, checkpointExpiry()));
+                    } else {
+                        appendUntilStored(List.of(), batch);
+                    }
                 } else if (work instanceof MembershipWrite membership) {
                     persist(() -> repository.membership(membership.guildId(), membership.userId(),
                             membership.present(), membership.at()));
@@ -405,19 +426,70 @@ public final class LevelingService implements AutoCloseable {
                     persist(() -> repository.roleGrant(role.guildId(), role.userId(), role.roleId(), false));
                 } else if (work instanceof SettingsWrite settings) {
                     try {
+                        if (journal != null && journal.pending() != 0) {
+                            replayJournal(64);
+                            if (journal.pending() != 0) {
+                                throw new IllegalStateException("Leveling settings are waiting for earlier durable XP updates");
+                            }
+                        }
                         settings.completion().complete(repository.saveSettings(settings.guildId(), settings.actorId(),
                                 settings.revision(), settings.proposed(), settings.at(), settings.checkpoints()));
                     } catch (RuntimeException failure) {
                         settings.completion().completeExceptionally(failure);
                     }
                 }
+                if (journal != null && journal.pending() != 0 && System.nanoTime() - nextReplay >= 0) {
+                    replayJournal(8);
+                    long delay = journal.pending() == 0 ? 100 : 1_000;
+                    nextReplay = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
+                }
                 long dropped = overflow.getAndSet(0);
                 if (dropped > 0) {
-                    LOGGER.warn("Leveling queue dropped {} events while full", dropped);
+                    LOGGER.error("event=DB_LEVELING_ADMISSION_REJECTED DB_WRITE_QUEUE_REJECTED={} queueDepth={}",
+                            dropped, writes.size());
                 }
             }
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
+        } finally {
+            for (Write remaining : writes) {
+                if (remaining instanceof SettingsWrite settings) {
+                    settings.completion().completeExceptionally(new IllegalStateException("Leveling writer stopped"));
+                }
+            }
+            if (journal != null) {
+                journal.report("DB_LEVELING_SHUTDOWN");
+            }
+        }
+    }
+
+    private Instant checkpointExpiry() {
+        return clock.instant().minusSeconds(VoiceXpService.REMAINDER_TTL_SECONDS);
+    }
+
+    private void replayJournal(int limit) {
+        journal.replay(repository, this::rememberTextAwards, checkpointExpiry(), limit);
+    }
+
+    private void appendUntilStored(List<Award> awards, List<LevelRepository.VoiceCheckpoint> checkpoints)
+            throws InterruptedException {
+        long nextReport = System.nanoTime();
+        while (true) {
+            try {
+                journal.append(awards, checkpoints);
+                return;
+            } catch (IOException failure) {
+                long now = System.nanoTime();
+                if (now - nextReport >= 0) {
+                    nextReport = now + TimeUnit.MINUTES.toNanos(1);
+                    LOGGER.error("event=DB_LEVELING_JOURNAL_APPEND_FAILED inMemory={} queueDepth={} rootCause={}",
+                            awards.size() + checkpoints.size(), writes.size(), failure.getClass().getSimpleName());
+                }
+                if (journal.pending() != 0) {
+                    replayJournal(8);
+                }
+                TimeUnit.MILLISECONDS.sleep(500);
+            }
         }
     }
 
@@ -479,6 +551,16 @@ public final class LevelingService implements AutoCloseable {
     }
 
     public enum Period { ALL, DAY, WEEK, MONTH }
+
+    public interface EventJournal {
+        void append(List<Award> awards, List<LevelRepository.VoiceCheckpoint> checkpoints) throws IOException;
+
+        int replay(LevelRepository repository, Consumer<List<Award>> committed, Instant expireBefore, int limit);
+
+        int pending();
+
+        void report(String event);
+    }
 
     private sealed interface Write permits AwardWrite, VoiceWrite, MembershipWrite, RoleRemovalWrite, SettingsWrite {}
     private record AwardWrite(Award award) implements Write {}

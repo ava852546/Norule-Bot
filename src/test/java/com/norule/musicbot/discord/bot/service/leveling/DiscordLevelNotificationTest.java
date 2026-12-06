@@ -137,7 +137,7 @@ class DiscordLevelNotificationTest {
         Guild guild = discord.guild(21, 100, TextChannel.class, true);
         var notice = customNotice(101);
         var original = LevelSettings.DEFAULT.withEnabled(true).withNotification(notice);
-        var published = new java.util.ArrayList<Long>();
+        var published = new java.util.concurrent.CopyOnWriteArrayList<Long>();
         try (var leveling = new LevelingService(repository, CLOCK, published::add);
              var listener = new MessageStatsListener(null, null,
                      new DiscordLevelingEvents(leveling, CLOCK, () -> I18nService.load(temp, "en"), ignored -> "en"))) {
@@ -149,6 +149,7 @@ class DiscordLevelNotificationTest {
             listener.onChannelDelete(deletion(discord.jda, guild, 101, ChannelType.GUILD_PUBLIC_THREAD));
             listener.onChannelDelete(deletion(discord.jda, guild, 101, ChannelType.GUILD_PUBLIC_THREAD));
 
+            await(() -> published.size() == 1);
             var saved = leveling.active(21);
             assertEquals(previous.revision() + 1, saved.revision());
             assertEquals(original.withNotification(notice.withDestination(LevelSettings.Destination.ORIGINAL, 0)), saved.settings());
@@ -158,6 +159,7 @@ class DiscordLevelNotificationTest {
 
             var disabled = leveling.saveSettings(21, 500, saved.revision(), original.withEnabled(false));
             listener.onChannelDelete(deletion(discord.jda, guild, 101, ChannelType.TEXT));
+            await(() -> repository.settings(21).revision() == disabled.revision() + 1);
             assertNull(leveling.active(21));
             assertEquals(disabled.revision() + 1, repository.settings(21).revision());
             assertEquals(saved.settings().notification(), repository.settings(21).settings().notification());
