@@ -128,6 +128,9 @@ public class MusicCommandService extends ListenerAdapter {
     });
     private final DiscordBackgroundRestQueue backgroundRest =
             new DiscordBackgroundRestQueue(scheduler);
+    private final java.util.concurrent.ExecutorService interactionWorkers = new java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 0, TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64),
+            Thread.ofPlatform().daemon().name("NoRuleInteraction-", 1).factory());
 
     private final AtomicReference<JDA> jda = new AtomicReference<>();
     private final CommandRegistrar commandRegistrar;
@@ -284,6 +287,10 @@ public class MusicCommandService extends ListenerAdapter {
         return scheduler;
     }
 
+    public java.util.concurrent.Executor interactionWorkers() {
+        return interactionWorkers;
+    }
+
     public DiscordBackgroundRestQueue backgroundRest() {
         return backgroundRest;
     }
@@ -390,6 +397,7 @@ public class MusicCommandService extends ListenerAdapter {
     }
 
     public void shutdown() {
+        interactionWorkers.shutdownNow();
         ticketOps.close();
         if (selfRoleOps != null) selfRoleOps.close();
         musicService.shutdownLoads();

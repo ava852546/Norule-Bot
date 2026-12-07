@@ -119,32 +119,19 @@ public final class MusicPanelController {
     public void refreshPanel(long guildId) {
         panelRefresher.accept(guildId);
     }
-    public void handlePanelSlashCommand(SlashCommandInteractionEvent event, String lang) {
-        if (!event.isFromGuild() || event.getGuild() == null) {
-            event.reply(owner.musicText(lang, "panel_text_channel_only"))
-                    .setEphemeral(true)
-                    .queue();
+    public void handlePanelSlashCommand(SlashCommandInteractionEvent event, String lang, DeferredInteractionResponse response) {
+        GuildMessageChannel fallback = event.getChannel().asGuildMessageChannel();
+        Guild guild = event.getGuild();
+        var mode = modes.resolve(guild);
+        GuildMessageChannel panelChannel = mode.modern() ? mode.channel() : fallback;
+        if (panelChannel == null) {
+            response.text(owner.musicText(lang, "panel_text_channel_only"));
             return;
         }
-        GuildMessageChannel fallback = event.getChannel().asGuildMessageChannel();
-        event.deferReply(true).queue(hook -> resolveOrCreateCommandChannel(event.getGuild(), fallback)
-                .thenAccept(panelChannel -> {
-                    if (panelChannel == null) {
-                        hook.editOriginal(owner.musicText(lang, "panel_text_channel_only")).queue();
-                        return;
-                    }
-                    refreshService.createPanelMessageWithFeedback(event.getGuild(), panelChannel, lang,
-                            () -> hook.editOriginal(owner.musicText(
-                                    lang,
-                                    "panel_ready",
-                                    Map.of("channel", panelChannel.getAsMention())
-                            )).queue(),
-                            error -> hook.editOriginal(owner.musicText(
-                                    lang,
-                                    "panel_update_failed",
-                                    Map.of("error", error)
-                            )).queue());
-                }));
+        refreshService.createPanelMessageWithFeedback(guild, panelChannel, lang,
+                () -> response.text(owner.musicText(lang, "panel_ready",
+                        Map.of("channel", panelChannel.getAsMention()))),
+                error -> response.text(owner.musicText(lang, "panel_update_failed", Map.of("error", error))));
     }
     public boolean handlePanelButtonInteraction(ButtonInteractionEvent event, String lang) {
         String id = event.getComponentId();
@@ -180,12 +167,17 @@ public final class MusicPanelController {
             return true;
         }
 
-        if (MusicCommandService.PANEL_SHUFFLE.equals(id) && owner.musicService().getQueueSnapshot(guild).isEmpty()) {
-            event.reply(owner.i18nService().t(lang, "music.queue_empty")).setEphemeral(true).queue();
-            return true;
-        }
-        DeferredInteractionResponse.acknowledgeEdit(event, "music-panel",
+        DeferredInteractionResponse.acknowledgeEdit(event, "music-panel", owner.interactionWorkers(),
                 owner.i18nService().t(lang, "general.interaction_failed"), hook -> {
+            // The active panel and voice membership can change while ACK is in transit.
+            if (owner.panelRefs().get(guild.getIdLong()) != active) {
+                hook.sendMessage(owner.i18nService().t(lang, "music.panel_stale")).setEphemeral(true).queue();
+                return;
+            }
+            if (!owner.canControlPanel(guild, event.getMember())) {
+                hook.sendMessage(owner.i18nService().t(lang, "music.panel_same_voice_only")).setEphemeral(true).queue();
+                return;
+            }
             switch (id) {
                 case MusicCommandService.PANEL_PLAY_PAUSE -> {
                     owner.musicService().togglePause(guild);
@@ -224,6 +216,10 @@ public final class MusicPanelController {
                     owner.requestPanelRefresh(guild.getIdLong(), RefreshReason.BUTTON_INTERACTION);
                 }
                 case MusicCommandService.PANEL_SHUFFLE -> {
+                    if (owner.musicService().getQueueSnapshot(guild).isEmpty()) {
+                        hook.sendMessage(owner.i18nService().t(lang, "music.queue_empty")).setEphemeral(true).queue();
+                        return;
+                    }
                     owner.musicService().shuffleQueue(guild);
                     owner.requestPanelRefresh(guild.getIdLong(), RefreshReason.BUTTON_INTERACTION);
                 }

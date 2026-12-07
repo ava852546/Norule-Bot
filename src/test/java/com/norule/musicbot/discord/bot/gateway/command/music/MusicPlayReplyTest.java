@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.gateway.command.music;
 
 import com.norule.musicbot.discord.bot.gateway.panel.MusicPanelModeResolver;
+import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
 import com.norule.musicbot.domain.music.MusicPanelMode;
 import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
@@ -40,12 +41,12 @@ class MusicPlayReplyTest {
             var reply = discord.start(FALLBACK);
             assertNull(reply.get(), "Playback must wait for the ACK callback");
             assertEquals(1, discord.acknowledgements);
-            assertFalse(discord.deferred);
+            assertTrue(discord.deferred);
             discord.finishAck();
             reply.get().sendText(result);
             assertEquals(Map.of("original", WARNING, "followup-1", result), discord.messages);
             assertTrue(discord.ephemeral.values().stream().allMatch(Boolean::booleanValue));
-            assertEquals(0, discord.originalEdits);
+            assertEquals(1, discord.originalEdits);
             assertEquals(1, discord.acknowledgements);
         }
     }
@@ -60,7 +61,7 @@ class MusicPlayReplyTest {
         assertEquals(Map.of("original", WARNING, "followup-1", "Started", "followup-2", "Panel unavailable"),
                 discord.messages);
         assertTrue(discord.ephemeral.values().stream().allMatch(Boolean::booleanValue));
-        assertEquals(0, discord.originalEdits);
+        assertEquals(1, discord.originalEdits);
     }
 
     @Test
@@ -78,7 +79,7 @@ class MusicPlayReplyTest {
         reply.get().editSearch(messageId.get(), expired, menu.asDisabled());
         assertEquals(Map.of("original", WARNING, "followup-1", expired), discord.messages);
         assertTrue(discord.ephemeral.get(messageId.get()));
-        assertEquals(0, discord.originalEdits);
+        assertEquals(1, discord.originalEdits);
     }
 
     @Test
@@ -93,9 +94,9 @@ class MusicPlayReplyTest {
             discord.finishAck();
             reply.get().sendText("Result");
             assertEquals(mode.fallback() ? 2 : 1, discord.messages.size());
-            assertEquals(!mode.fallback(), discord.deferred);
+            assertTrue(discord.deferred);
             assertEquals(mode.fallback() ? WARNING : "Result", discord.messages.get("original"));
-            assertEquals(mode.fallback() ? 0 : 1, discord.originalEdits);
+            assertEquals(1, discord.originalEdits);
             assertEquals(1, discord.acknowledgements);
         }
     }
@@ -138,7 +139,6 @@ class MusicPlayReplyTest {
         boolean acknowledged;
         Consumer<InteractionHook> ackSuccess;
         Consumer<Throwable> ackFailure;
-        Object warning;
         boolean ackEphemeral;
         final InteractionHook hook = proxy(InteractionHook.class, (o, method, args) -> {
             assertTrue(acknowledged, "Unknown Interaction: hook used before ACK completed");
@@ -187,6 +187,7 @@ class MusicPlayReplyTest {
                     case "getIdLong": return id;
                     case "getTimeCreated": return createdAt;
                     case "getGuild": return null;
+                    case "getType": return net.dv8tion.jda.api.interactions.InteractionType.COMMAND;
                     case "isAcknowledged": return acknowledged;
                     default: break;
                 }
@@ -194,7 +195,6 @@ class MusicPlayReplyTest {
                 deferred = method.getName().equals("deferReply");
                 assertTrue(deferred || method.getName().equals("reply"));
                 if (deferred) ackEphemeral = (boolean) args[0];
-                else warning = args[0];
                 return proxy(ReplyCallbackAction.class, (action, m, a) -> {
                     if (m.getName().equals("deadline")) return action;
                     if (m.getName().equals("setEphemeral")) {
@@ -207,20 +207,17 @@ class MusicPlayReplyTest {
                     return null;
                 });
             });
-            MusicPlayReply.acknowledge(interaction, mode, () -> {
-                assertTrue(mode.fallback(), "Normal modes must not build a notice");
-                return WARNING;
-            }, TIMER, "Operation failed", result::set);
+            DeferredInteractionResponse.reply(interaction, true, "play", TIMER, "Operation failed",
+                    response -> MusicPlayReply.start(response, mode, () -> {
+                        assertTrue(mode.fallback(), "Normal modes must not build a notice");
+                        return WARNING;
+                    }, "Operation failed", Runnable::run, result::set));
             return result;
         }
 
         void finishAck() {
             assertTrue(ackEphemeral);
             acknowledged = true;
-            if (!deferred) {
-                messages.put("original", warning);
-                ephemeral.put("original", true);
-            }
             ackSuccess.accept(hook);
         }
     }

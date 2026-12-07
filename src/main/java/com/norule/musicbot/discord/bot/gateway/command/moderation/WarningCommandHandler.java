@@ -2,6 +2,7 @@ package com.norule.musicbot.discord.bot.gateway.command.moderation;
 
 import com.norule.musicbot.domain.discord.DiscordEmbedSanitizer;
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
 import com.norule.musicbot.discord.bot.gateway.command.CommandOptions;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import net.dv8tion.jda.api.EmbedBuilder;
@@ -70,10 +71,14 @@ public final class WarningCommandHandler {
             case "remove" -> openWarningReasonModal(event, sub, target, amount, lang);
             case "clear"  -> openWarningReasonModal(event, sub, target, amount, lang);
             case "view" -> {
-                int count = owner.moderationService().getWarnings(guildId, target.getIdLong());
-                event.replyEmbeds(warningsResultEmbed(owner.i18nService().t(lang, "warnings.result_view",
-                                Map.of("user", target.getAsMention(), "count", String.valueOf(count)))).build())
-                        .queue();
+                DeferredInteractionResponse.reply(event, false, "warnings.view", owner.scheduler(),
+                        owner.i18nService().t(lang, "general.interaction_failed"), response ->
+                        response.dispatch(owner.interactionWorkers(), () -> {
+                            int count = owner.moderationService().getWarnings(guildId, target.getIdLong());
+                            response.complete(hook -> hook.editOriginalEmbeds(warningsResultEmbed(
+                                    owner.i18nService().t(lang, "warnings.result_view",
+                                            Map.of("user", target.getAsMention(), "count", String.valueOf(count)))).build()));
+                        }));
             }
             default -> event.reply(owner.i18nService().t(lang, KEY_UNKNOWN_COMMAND)).setEphemeral(true).queue();
         }
@@ -81,7 +86,7 @@ public final class WarningCommandHandler {
 
     public void handleWarningReasonModal(ModalInteractionEvent event, String lang) {
         String token = event.getModalId().substring(WARNING_REASON_MODAL_PREFIX.length());
-        WarningActionRequest request = warningActionRequests.remove(token);
+        WarningActionRequest request = warningActionRequests.get(token);
         if (request == null || Instant.now().isAfter(request.expiresAt)) {
             event.reply(owner.i18nService().t(lang, KEY_UNKNOWN_COMMAND)).setEphemeral(true).queue();
             return;
@@ -89,6 +94,12 @@ public final class WarningCommandHandler {
         if (event.getGuild().getIdLong() != request.guildId
                 || event.getUser().getIdLong() != request.requestUserId) {
             event.reply(owner.i18nService().t(lang, KEY_DELETE_ONLY_REQUESTER)).setEphemeral(true).queue();
+            return;
+        }
+        if (!owner.has(event.getMember(), Permission.MODERATE_MEMBERS)) {
+            event.reply(owner.i18nService().t(lang, "general.missing_permissions",
+                            Map.of("permissions", Permission.MODERATE_MEMBERS.getName())))
+                    .setEphemeral(true).queue();
             return;
         }
 
@@ -100,6 +111,19 @@ public final class WarningCommandHandler {
             return;
         }
 
+        DeferredInteractionResponse.reply(event, false, "warnings.submit", owner.scheduler(),
+                owner.i18nService().t(lang, "general.interaction_failed"), response ->
+                response.dispatch(owner.interactionWorkers(), () -> {
+                    if (!warningActionRequests.remove(token, request)) {
+                        response.text(owner.i18nService().t(lang, KEY_UNKNOWN_COMMAND));
+                        return;
+                    }
+                    applyWarning(event, request, lang, reason, response);
+                }));
+    }
+
+    private void applyWarning(ModalInteractionEvent event, WarningActionRequest request, String lang, String reason,
+                              DeferredInteractionResponse response) {
         JDA currentJda = owner.currentJda();
         User target = currentJda == null ? null : currentJda.getUserById(request.targetUserId);
         String userText = target == null ? "<@" + request.targetUserId + ">" : target.getAsMention();
@@ -127,13 +151,13 @@ public final class WarningCommandHandler {
                 result = owner.i18nService().t(lang, "warnings.result_clear", Map.of("user", userText));
             }
             default -> {
-                event.reply(owner.i18nService().t(lang, KEY_UNKNOWN_COMMAND)).setEphemeral(true).queue();
+                response.text(owner.i18nService().t(lang, KEY_UNKNOWN_COMMAND));
                 return;
             }
         }
 
-        result = result + "\n" + owner.i18nService().t(lang, "warnings.reason_line", Map.of("reason", reason));
-        event.replyEmbeds(warningsResultEmbed(result).build()).queue();
+        String message = result + "\n" + owner.i18nService().t(lang, "warnings.reason_line", Map.of("reason", reason));
+        response.complete(hook -> hook.editOriginalEmbeds(warningsResultEmbed(message).build()));
     }
 
     private void openWarningReasonModal(SlashCommandInteractionEvent event, String action,

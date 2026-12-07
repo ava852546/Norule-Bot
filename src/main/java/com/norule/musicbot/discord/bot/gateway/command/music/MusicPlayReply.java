@@ -5,10 +5,7 @@ import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
-import java.time.Duration;
-import java.util.concurrent.ScheduledExecutorService;
-import net.dv8tion.jda.api.interactions.callbacks.IReplyCallback;
-
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -22,16 +19,15 @@ final class MusicPlayReply {
         this.followup = followup;
     }
 
-    static void acknowledge(IReplyCallback interaction, MusicPanelModeResolver.Selection mode,
-                            Supplier<String> notice, ScheduledExecutorService scheduler, String failureText,
-                            Consumer<MusicPlayReply> continuation) {
-        boolean fallback = mode.fallback();
-        // The warning is the original response; playback/search remain independent private results.
-        DeferredInteractionResponse.acknowledge(interaction,
-                () -> fallback ? interaction.reply(notice.get()).setEphemeral(true) : interaction.deferReply(true),
-                "EPHEMERAL", "play", scheduler, Duration.ofSeconds(60),
-                hook -> fallback ? hook.sendMessage(failureText).setEphemeral(true) : hook.editOriginal(failureText),
-                response -> continuation.accept(new MusicPlayReply(response, fallback)));
+    static void start(DeferredInteractionResponse response, MusicPanelModeResolver.Selection mode,
+                      Supplier<String> notice, String failureText, Executor worker, Consumer<MusicPlayReply> continuation) {
+        var reply = new MusicPlayReply(response, mode.fallback());
+        if (mode.fallback()) {
+            response.textBeforeFollowups(notice.get(), failureText,
+                    () -> response.dispatch(worker, () -> continuation.accept(reply)));
+        } else {
+            continuation.accept(reply);
+        }
     }
 
     void sendText(String text) {

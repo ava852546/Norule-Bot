@@ -47,9 +47,9 @@ class DeferredInteractionResponseTest {
                 assertNull(response.get());
                 assertEquals(1, discord.acks);
                 assertEquals(ephemeral, discord.ephemeral);
-                assertEquals(discord.createdAt + 2800, discord.ackDeadline);
+                assertEquals(discord.createdAt + 3_000, discord.ackDeadline);
                 discord.ackSuccess.accept(discord.hook);
-                discord.now += 5000;
+                discord.now += 10_000;
                 assertEquals(0, discord.edits);
                 future.complete("done");
                 response.get().text("duplicate callback");
@@ -59,6 +59,24 @@ class DeferredInteractionResponseTest {
                 assertEquals(1, discord.acks);
                 assertTrue(discord.timer.future.isCancelled());
             }
+        }
+    }
+
+    @Test
+    void admittedAckDoesNotWaitForTheQueuedDatabaseWork() {
+        try (var discord = new Discord()) {
+            var worker = new AtomicReference<Runnable>();
+            discord.start(true, reply -> reply.dispatch(worker::set, () -> reply.text("transaction complete")));
+            assertNull(worker.get());
+            assertEquals(1, discord.acks);
+            discord.now += 10;
+            discord.ackSuccess.accept(discord.hook);
+            assertNotNull(worker.get());
+            discord.now += 10_000;
+            assertEquals(0, discord.edits);
+            worker.get().run();
+            assertEquals("transaction complete", discord.content);
+            assertEquals(1, discord.edits);
         }
     }
 
@@ -123,6 +141,24 @@ class DeferredInteractionResponseTest {
             discord.acknowledged = true;
             discord.start(true, response -> fail("already acknowledged"));
             assertEquals(0, discord.acks);
+        }
+    }
+
+    @Test
+    void concurrentDuplicateDeliveriesClaimTheInitialAckOnlyOnce() throws Exception {
+        try (var discord = new Discord(); var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var start = new java.util.concurrent.CountDownLatch(1);
+            var executions = new java.util.concurrent.atomic.AtomicInteger();
+            var calls = java.util.stream.IntStream.range(0, 24).mapToObj(i -> workers.submit(() -> {
+                assertTrue(start.await(5, TimeUnit.SECONDS));
+                discord.start(true, response -> executions.incrementAndGet());
+                return null;
+            })).toList();
+            start.countDown();
+            for (var call : calls) call.get(5, TimeUnit.SECONDS);
+            assertEquals(1, discord.acks);
+            discord.ackSuccess.accept(discord.hook);
+            assertEquals(1, executions.get());
         }
     }
 
@@ -192,6 +228,7 @@ class DeferredInteractionResponseTest {
         var event = proxy(net.dv8tion.jda.api.interactions.callbacks.IMessageEditCallback.class, (o, method, args) -> switch (method.getName()) {
             case "getTimeCreated" -> OffsetDateTime.now();
             case "getIdLong" -> id;
+            case "getType" -> net.dv8tion.jda.api.interactions.InteractionType.COMPONENT;
             case "getGuild" -> null;
             case "isAcknowledged" -> false;
             case "deferEdit" -> proxy(net.dv8tion.jda.api.requests.restaction.interactions.MessageEditCallbackAction.class,
@@ -204,12 +241,12 @@ class DeferredInteractionResponseTest {
                     });
             default -> throw new AssertionError(method.getName());
         });
-        DeferredInteractionResponse.acknowledgeEdit(event, "panel", "error", hook -> calls.incrementAndGet());
+        DeferredInteractionResponse.acknowledgeEdit(event, "panel", Runnable::run, "error", hook -> calls.incrementAndGet());
         assertEquals(0, calls.get());
         var hook = proxy(InteractionHook.class, (o, m, a) -> { throw new AssertionError("Panel hook overwritten: " + m.getName()); });
         success.get().accept(hook);
         assertEquals(1, calls.get());
-        DeferredInteractionResponse.acknowledgeEdit(event, "panel", "error", ignored -> fail("duplicate panel operation"));
+        DeferredInteractionResponse.acknowledgeEdit(event, "panel", Runnable::run, "error", ignored -> fail("duplicate panel operation"));
         assertEquals(1, calls.get());
     }
 
@@ -323,6 +360,7 @@ class DeferredInteractionResponseTest {
         });
         final IReplyCallback event = proxy(IReplyCallback.class, (o, method, args) -> switch (method.getName()) {
             case "getTimeCreated" -> OffsetDateTime.ofInstant(Instant.ofEpochMilli(createdAt), ZoneOffset.UTC);
+            case "getType" -> net.dv8tion.jda.api.interactions.InteractionType.COMMAND;
             case "getIdLong" -> id;
             case "getGuild" -> null;
             case "isAcknowledged" -> acknowledged;

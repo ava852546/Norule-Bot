@@ -23,30 +23,32 @@ public final class SlashPolicyGate implements FlowStep<SlashCommandInteractionEv
         Intent intent = context.get("intent", Intent.class);
         String commandName = intent == null ? event.getName() : intent.key();
 
+        String rejection = rejection(event, lang, commandName);
+        if (rejection == null) return true;
+        event.reply(rejection).setEphemeral(true).queue();
+        return false;
+    }
+
+    public String rejection(SlashCommandInteractionEvent event, String lang) {
+        return rejection(event, lang, event.getName());
+    }
+
+    private String rejection(SlashCommandInteractionEvent event, String lang, String commandName) {
         if (!owner.isBotReadyForSlashCommands()) {
-            event.reply(owner.i18nService().t(lang, "general.bot_starting_up"))
-                    .setEphemeral(true)
-                    .queue();
-            return false;
+            return owner.i18nService().t(lang, "general.bot_starting_up");
         }
 
         long remaining = owner.acquireCooldown(event.getUser().getIdLong());
         if (remaining > 0) {
-            event.reply(owner.i18nService().t(lang, "general.command_cooldown",
-                            Map.of("seconds", String.valueOf(owner.toCooldownSeconds(remaining)))))
-                    .setEphemeral(true)
-                    .queue();
-            return false;
+            return owner.i18nService().t(lang, "general.command_cooldown",
+                    Map.of("seconds", String.valueOf(owner.toCooldownSeconds(remaining))));
         }
 
         if (routeMapper.isSlashMusicCommand(commandName)
                 && !owner.isMusicCommandChannelAllowed(event.getGuild(), event.getChannel().getIdLong())) {
-            event.reply(owner.i18nService().t(lang, "music.command_channel_restricted"))
-                    .setEphemeral(true)
-                    .queue();
-            return false;
+            return owner.i18nService().t(lang, "music.command_channel_restricted");
         }
-        return true;
+        return null;
     }
 }
 

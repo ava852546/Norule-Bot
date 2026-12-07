@@ -67,6 +67,10 @@ public class DiscordCommandRouteMapper {
                 || "music-panel".equals(name);
     }
 
+    public static boolean isDeferredMusicCommand(String name) {
+        return CommandNames.CMD_PLAY.equals(name) || CommandNames.CMD_MUSIC_PANEL.equals(name);
+    }
+
     public boolean isKnownSlashCommand(String name) {
         return isLevelingCommand(name)
                 || "help".equals(name)

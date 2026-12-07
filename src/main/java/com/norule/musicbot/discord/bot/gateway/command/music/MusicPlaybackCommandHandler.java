@@ -97,11 +97,11 @@ public final class MusicPlaybackCommandHandler {
                 owner.i18nService().t(owner.lang(event.getGuild().getIdLong()), "general.interaction_failed"),
                 response -> handleJoin(event.getGuild(), event.getMember(), response::text));
     }
-    public void handlePlaySlash(SlashCommandInteractionEvent event, String lang) {
+    public void handlePlaySlash(SlashCommandInteractionEvent event, String lang, DeferredInteractionResponse response) {
         var mode = panelController.panelMode(event.getGuild());
-        MusicPlayReply.acknowledge(event, mode,
-                () -> new MusicTextResolver(owner::i18nService).panelStatus(lang, mode), owner.scheduler(),
-                owner.i18nService().t(lang, "music.load_failed_generic"), reply -> {
+        MusicPlayReply.start(response, mode,
+                () -> new MusicTextResolver(owner::i18nService).panelStatus(lang, mode),
+                owner.i18nService().t(lang, "music.load_failed_generic"), owner.interactionWorkers(), reply -> {
             var diagnosticRequest = owner.musicService().recordDiagnosticRequest(event.getGuild().getIdLong(), event.getChannel().getIdLong(),
                     event.getUser().getIdLong(), "/play", "RECEIVED");
             GuildMessageChannel panelChannel = event.getChannel().asGuildMessageChannel();
@@ -247,7 +247,8 @@ public final class MusicPlaybackCommandHandler {
             return;
         }
         DeferredInteractionResponse.edit(event, "play.pick", owner.scheduler(),
-                owner.i18nService().t(lang, "music.load_failed_generic"), interactionResponse -> {
+                owner.i18nService().t(lang, "music.load_failed_generic"), interactionResponse ->
+                interactionResponse.dispatch(owner.interactionWorkers(), () -> {
             if (!searchRequests.remove(token, request)) {
                 interactionResponse.text(owner.i18nService().t(lang, "music.search_expired"));
                 return;
@@ -318,7 +319,7 @@ public final class MusicPlaybackCommandHandler {
                     event.getUser().getIdLong(),
                     event.getUser().getName()
             );
-        });
+        }));
     }
 
     private void handleTextVolume(MessageReceivedEvent event, Guild guild, String arg, String lang) {

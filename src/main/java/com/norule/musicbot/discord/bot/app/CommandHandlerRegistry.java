@@ -82,7 +82,8 @@ class CommandHandlerRegistry {
         this.selfRoleCommandHandler = new SelfRoleCommandHandler(service::selfRoleOps, service::i18nService, service.scheduler());
         this.helpCommandHandler = new HelpCommandHandler(service);
         this.pingCommandHandler = new PingCommandHandler(service::i18nService, service.scheduler());
-        this.welcomeCommandHandler = new WelcomeCommandHandler(service.settingsService(), service::i18nService, boolTextHelper, welcomeTextPreviewer);
+        this.welcomeCommandHandler = new WelcomeCommandHandler(service.settingsService(), service::i18nService, boolTextHelper,
+                welcomeTextPreviewer, service.scheduler(), service.interactionWorkers());
         this.historyCommandHandler = new HistoryCommandHandler(service);
         this.deleteMessagesCommandHandler = new DeleteMessagesCommandHandler(service);
         this.privateRoomSettingsCommandHandler = new PrivateRoomSettingsCommandHandler(service);

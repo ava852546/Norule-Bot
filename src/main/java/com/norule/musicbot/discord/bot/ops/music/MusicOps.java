@@ -1,6 +1,8 @@
 package com.norule.musicbot.discord.bot.ops.music;
 
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
+import com.norule.musicbot.discord.bot.gateway.command.CommandNames;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 
 public final class MusicOps {
@@ -24,10 +26,6 @@ public final class MusicOps {
                 owner.playbackCommandHandler().handleJoinSlash(event);
                 yield true;
             }
-            case "play" -> {
-                owner.playbackCommandHandler().handlePlaySlash(event, lang);
-                yield true;
-            }
             case "skip" -> {
                 owner.playbackCommandHandler().handleSkipSlash(event);
                 yield true;
@@ -44,10 +42,6 @@ public final class MusicOps {
                 owner.playbackCommandHandler().handleRepeatSlash(event, lang);
                 yield true;
             }
-            case "music-panel" -> {
-                owner.musicPanelController().handlePanelSlashCommand(event, lang);
-                yield true;
-            }
             case "music" -> {
                 owner.musicStatsCommandHandler().handleMusicSlash(event, lang);
                 yield true;
@@ -62,6 +56,15 @@ public final class MusicOps {
             }
             default -> false;
         };
+    }
+
+    public void handleDeferredSlash(String name, SlashCommandInteractionEvent event, String lang,
+                                    DeferredInteractionResponse response) {
+        switch (name) {
+            case CommandNames.CMD_PLAY -> owner.playbackCommandHandler().handlePlaySlash(event, lang, response);
+            case CommandNames.CMD_MUSIC_PANEL -> owner.musicPanelController().handlePanelSlashCommand(event, lang, response);
+            default -> throw new IllegalArgumentException("Unexpected deferred music command");
+        }
     }
 }
 

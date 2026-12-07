@@ -1,6 +1,7 @@
 package com.norule.musicbot.discord.bot.gateway;
 
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
+import com.norule.musicbot.discord.bot.flow.SlashPolicyGate;
 import com.norule.musicbot.discord.bot.ops.AutoCompleteOps;
 import com.norule.musicbot.discord.bot.ops.ButtonOps;
 import com.norule.musicbot.discord.bot.ops.ModalOps;
@@ -22,7 +23,7 @@ public final class InteractionRouter {
     private final SelectOps selectOps;
 
     public InteractionRouter(MusicCommandService owner, WordChainOps wordChainOps) {
-        this.slashOps = new SlashOps(owner, wordChainOps);
+        this.slashOps = new SlashOps(owner, wordChainOps, new SlashPolicyGate(owner)::rejection);
         this.autoCompleteOps = new AutoCompleteOps(owner);
         this.buttonOps = new ButtonOps(owner, wordChainOps);
         this.modalOps = new ModalOps(owner);

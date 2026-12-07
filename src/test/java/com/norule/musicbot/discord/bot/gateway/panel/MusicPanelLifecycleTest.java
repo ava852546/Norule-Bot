@@ -116,6 +116,9 @@ class MusicPanelLifecycleTest {
     com.norule.musicbot.discord.bot.gateway.DiscordBackgroundRestQueue progressQueue;
     Consumer<String> loaded;
     int loadCalls;
+    java.util.concurrent.Executor interactionExecutor = Runnable::run;
+    MusicPanelController routedPanel;
+    com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler routedPlayback;
     final com.sedmelluq.discord.lavaplayer.track.AudioTrack searchTrack = proxy(
             com.sedmelluq.discord.lavaplayer.track.AudioTrack.class, (o, m, a) -> switch (m.getName()) {
                 case "getInfo" -> new com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo(
@@ -173,6 +176,17 @@ class MusicPanelLifecycleTest {
             }
             @Override public JDA currentJda() { return discord.jda; }
             @Override public java.util.concurrent.ScheduledExecutorService scheduler() { return scheduler; }
+            @Override public java.util.concurrent.Executor interactionWorkers() { return interactionExecutor; }
+            @Override public boolean isBotReadyForSlashCommands() { return true; }
+            @Override public MusicPanelController musicPanelController() {
+                return routedPanel == null ? super.musicPanelController() : routedPanel;
+            }
+            @Override public boolean isMusicCommandChannelAllowed(Guild guild, long channelId) {
+                return musicPanelController().isCommandChannelAllowed(guild, channelId);
+            }
+            @Override public com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler playbackCommandHandler() {
+                return routedPlayback == null ? super.playbackCommandHandler() : routedPlayback;
+            }
             @Override public Map<Long, MusicPanelStateStore.PanelRef> panelRefs() { return store.panelRefs(); }
             @Override public void requestPanelRefresh(long guildId, RefreshReason reason) {
                 if (panels != null) panels.requestRefresh(guildId, reason);
@@ -208,6 +222,37 @@ class MusicPanelLifecycleTest {
     }
 
     void drain() { scheduler.advance(3_000); }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"play", "music-panel"})
+    void realSlashFlowAcknowledgesBeforeDispatchingPlaybackOrPanelRecovery(String command) {
+        simulatedLoads = true;
+        discord.connected = true;
+        routedPanel = new MusicPanelController(owner, null, panels::refreshPanel, panels, modes);
+        routedPlayback = new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler(
+                owner, routedPanel, new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText(owner::i18nService));
+        var work = new java.util.ArrayDeque<Runnable>();
+        interactionExecutor = work::add;
+        var interaction = new PlaybackInteraction("https://youtu.be/test-track1");
+        interaction.command = command;
+        interaction.incomingChannel = discord.channels.get(10L);
+        interaction.delayAcks = true;
+        var event = new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(discord.jda, 1, interaction.slash());
+        var flow = new com.norule.musicbot.discord.bot.flow.SlashFlow(owner, new com.norule.musicbot.discord.gateway.InMemorySignals());
+        flow.run(event);
+        assertNotNull(interaction.ackCompleted);
+        assertTrue(work.isEmpty());
+        flow.run(event);
+        interaction.ackCompleted.accept(interaction.hook);
+        assertEquals(1, work.size());
+        scheduler.advance(10_000);
+        assertEquals(0, loadCalls);
+        assertTrue(discord.creates.isEmpty());
+        work.remove().run();
+        drain();
+        assertEquals("play".equals(command) ? 1 : 0, loadCalls);
+        assertEquals("music-panel".equals(command) ? List.of(10L) : List.of(), discord.creates);
+    }
 
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 10, 11, 96, 500})
@@ -439,8 +484,7 @@ class MusicPanelLifecycleTest {
         var controller = new MusicPanelController(owner, null, panels::refreshPanel, panels, modes);
         var handler = new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler(
                 owner, controller, new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText(owner::i18nService));
-        handler.handlePlaySlash(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
-                discord.jda, 1, interaction.slash()), "en");
+        interaction.startPlay(handler);
         drain();
         assertEquals(0, loadCalls);
         assertTrue(discord.creates.isEmpty());
@@ -606,8 +650,7 @@ class MusicPanelLifecycleTest {
         var controller = new MusicPanelController(owner, null, panels::refreshPanel, panels, modes);
         var handler = new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler(
                 owner, controller, new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText(owner::i18nService));
-        handler.handlePlaySlash(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
-                discord.jda, 1, interaction.slash()), "en");
+        interaction.startPlay(handler);
         discord.channels.remove(10L); // MODERN was valid when /play started, before load/selection finishes.
         if (search) {
             assertNotNull(interaction.menuId);
@@ -636,8 +679,7 @@ class MusicPanelLifecycleTest {
         var controller = new MusicPanelController(owner, null, panels::refreshPanel, panels, modes);
         var handler = new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler(
                 owner, controller, new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText(owner::i18nService));
-        handler.handlePlaySlash(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
-                discord.jda, 1, interaction.slash()), "en");
+        interaction.startPlay(handler);
         discord.channels.remove(10L);
         if (search) handler.handlePlayPick(new net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent(
                 discord.jda, 2, interaction.selection()), "en");
@@ -1225,8 +1267,7 @@ class MusicPanelLifecycleTest {
         var controller = new MusicPanelController(owner, null, panels::refreshPanel, panels, modes);
         var handler = new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler(
                 owner, controller, new com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackText(owner::i18nService));
-        handler.handlePlaySlash(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
-                discord.jda, 1, interaction.slash()), "en");
+        interaction.startPlay(handler);
         if (scenario.equals("denied")) {
             assertEquals(0, loadCalls);
             assertTrue(discord.creates.isEmpty());
@@ -1687,6 +1728,7 @@ class MusicPanelLifecycleTest {
         String menuId;
         List<ActionRow> rows = List.of();
         String selectionValue = "0";
+        String command = "play";
         boolean delayAcks;
         Consumer<Object> ackCompleted;
         Consumer<Throwable> ackFailed;
@@ -1732,6 +1774,12 @@ class MusicPanelLifecycleTest {
                 });
 
         PlaybackInteraction(String query) { this.query = query; }
+
+        void startPlay(com.norule.musicbot.discord.bot.gateway.command.music.MusicPlaybackCommandHandler handler) {
+            var event = new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(discord.jda, 1, slash());
+            com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse.reply(event, true, "play", scheduler,
+                    "Playback failed", response -> handler.handlePlaySlash(event, "en", response));
+        }
 
         void openSettings() {
             owner.settingsCommandHandler().handleSettings(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(
@@ -1783,6 +1831,12 @@ class MusicPanelLifecycleTest {
                 case "getIdLong" -> proxy instanceof net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction ? slashId : currentSelectionId;
                 case "isAcknowledged" -> false;
                 case "getGuild" -> discord.guild;
+                case "getName" -> command;
+                case "getSubcommandName", "getSubcommandGroup" -> null;
+                case "getUserLocale" -> net.dv8tion.jda.api.interactions.DiscordLocale.ENGLISH_US;
+                case "getType" -> proxy instanceof net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction
+                        ? net.dv8tion.jda.api.interactions.InteractionType.COMMAND
+                        : net.dv8tion.jda.api.interactions.InteractionType.COMPONENT;
                 case "getChannel" -> channel;
                 case "getChannelType" -> incomingChannel.getType();
                 case "getUser" -> user;
