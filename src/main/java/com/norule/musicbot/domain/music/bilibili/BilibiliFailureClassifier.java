@@ -51,7 +51,7 @@ public final class BilibiliFailureClassifier {
                 ? BilibiliFailureCategory.BILIBILI_METADATA_FAILED
                 : BilibiliFailureCategory.BILIBILI_PLAYBACK_FAILED;
         boolean retryable = retryableNetworkFailure || httpStatus >= 500;
-        return new BilibiliFailureReport(category, stage, httpStatus, retryable, false);
+        return new BilibiliFailureReport(category, stage, httpStatus, retryable, breakerFailure(category, stage, httpStatus));
     }
 
     public boolean isBilibiliSourceFailure(Throwable failure) {
@@ -76,12 +76,18 @@ public final class BilibiliFailureClassifier {
     private BilibiliFailureReport report(BilibiliFailureCategory category,
                                          BilibiliFailureStage stage,
                                          int httpStatus) {
-        boolean breakerFailure = httpStatus == 412 || httpStatus == 429;
-        return new BilibiliFailureReport(category, stage, httpStatus, false, breakerFailure);
+        return new BilibiliFailureReport(category, stage, httpStatus, false, breakerFailure(category, stage, httpStatus));
+    }
+
+    private boolean breakerFailure(BilibiliFailureCategory category, BilibiliFailureStage stage, int status) {
+        return category != BilibiliFailureCategory.BILIBILI_CDN_UNAVAILABLE
+                && (status == 412 || status == 429 || (stage == BilibiliFailureStage.CDN && status >= 500));
     }
 
     private BilibiliFailureStage inferStage(String message, BilibiliFailureStage fallback) {
         if (message.contains("audio selection")) return BilibiliFailureStage.AUDIO_SELECTION;
+        if (message.contains("bilibili cdn")) return BilibiliFailureStage.CDN;
+        if (message.contains("bilibili playurl")) return BilibiliFailureStage.PLAY_URL;
         if (message.contains("metadata")) {
             return BilibiliFailureStage.METADATA;
         }

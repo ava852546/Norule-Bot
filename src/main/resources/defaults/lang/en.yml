@@ -105,6 +105,7 @@ music:
   bilibili_rate_limited: "Bilibili is receiving too many requests. Please try again later."
   bilibili_metadata_failed: "Bilibili video information could not be loaded. Please try again later."
   bilibili_playback_failed: "This Bilibili video could not be played. Please try again later."
+  bilibili_cdn_unavailable: "The Bilibili audio CDN is temporarily unavailable. Please try again later."
   bilibili_dash_audio_empty: "Bilibili did not provide an audio track for this video."
   bilibili_audio_format_unsupported: "This Bilibili video's audio format is not supported."
   bilibili_audio_url_missing: "Bilibili did not provide a usable audio URL for this video."

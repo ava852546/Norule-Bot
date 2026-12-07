@@ -216,6 +216,7 @@ public final class MusicPlaybackText {
             case "BILIBILI_RATE_LIMITED" -> "music.bilibili_rate_limited";
             case "BILIBILI_METADATA_FAILED" -> "music.bilibili_metadata_failed";
             case "BILIBILI_PLAYBACK_FAILED" -> "music.bilibili_playback_failed";
+            case "BILIBILI_CDN_UNAVAILABLE" -> "music.bilibili_cdn_unavailable";
             default -> "music.load_failed_generic";
         };
         return translatedOrFallback(

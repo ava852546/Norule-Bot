@@ -9,6 +9,8 @@ public interface BilibiliSourceLifecycle {
 
     String breakerState();
 
+    default String breakerState(BilibiliFailureStage stage) { return breakerState(); }
+
     void cleanupExpiredMetadata();
 
     default long nextMetadataDelayMillis() { return 0L; }

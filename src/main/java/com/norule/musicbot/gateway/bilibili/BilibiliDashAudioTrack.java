@@ -1,5 +1,6 @@
 package com.norule.musicbot.gateway.bilibili;
 
+import com.norule.musicbot.domain.music.bilibili.BilibiliCircuitBreaker;
 import com.norule.musicbot.domain.music.bilibili.BilibiliFailureCategory;
 import com.norule.musicbot.domain.music.bilibili.BilibiliFailureClassifier;
 import com.norule.musicbot.domain.music.bilibili.BilibiliFailureStage;
@@ -28,6 +29,7 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
     private final String id;
     private final Long cid;
     private final BilibiliAudioSourceAdapter source;
+    private final String correlationId = java.util.UUID.randomUUID().toString();
 
     BilibiliDashAudioTrack(AudioTrackInfo info, String id, Long cid, BilibiliAudioSourceAdapter source) {
         super(info);
@@ -41,14 +43,14 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
 
     @Override public void process(LocalAudioTrackExecutor executor) throws Exception {
         try (HttpInterface http = source.httpInterface()) {
+            source.cdnRequests().checkAvailable(id, correlationId);
             List<URI> urls = playbackUrls(http);
             try (var stream = new DashStream(http, urls)) {
                 processDelegate(new MpegAudioTrack(trackInfo, stream), executor);
             }
         } catch (BilibiliRequestException failure) {
-            if (failure.category().isAudioSelectionFailure()) {
-                // Expected deterministic selection failures are summarized by MusicPlayerService.
-                // COMMON keeps LavaPlayer from also printing a FAULT stack trace for this event.
+            if (failure.category().isAudioSelectionFailure() || failure.stage() == BilibiliFailureStage.CDN) {
+                // MusicPlayerService summarizes expected source rejections and CDN failures.
                 throw new FriendlyException(failure.getMessage(), FriendlyException.Severity.COMMON, failure);
             }
             throw failure;
@@ -90,8 +92,12 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
     }
 
     private static void backoff(int attempt) throws IOException {
+        waitForRetry(250L << attempt);
+    }
+
+    private static void waitForRetry(long millis) throws IOException {
         try {
-            Thread.sleep(250L << attempt);
+            Thread.sleep(millis);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Bilibili HTTP backoff interrupted", interrupted);
@@ -184,48 +190,87 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
 
         @Override protected void connect(boolean skipStatusCheck) throws IOException {
             if (getCurrentResponse() != null) return;
-            int serverRetries = 0;
             while (true) {
-                int status;
                 try {
-                    super.connect(true);
-                    status = getCurrentResponse().getStatusLine().getStatusCode();
-                } catch (IOException network) {
-                    releaseConnection();
-                    if (++candidate < urls.size()) continue;
-                    throw new BilibiliRequestException(BilibiliFailureCategory.BILIBILI_PLAYBACK_FAILED,
-                            BilibiliFailureStage.CDN, 0, "Bilibili CDN connection failed", true, id, network);
-                }
-                if (status == 200 || status == 206) {
-                    if (position > 0 && (status != 206 || !validRange())) {
-                        releaseConnection();
-                        throw failure(BilibiliFailureStage.CDN, status, "CDN ignored or returned an invalid byte Range");
-                    }
+                    connectCandidates();
                     return;
-                }
-                releaseConnection();
-                if (position == 0) contentLength = com.sedmelluq.discord.lavaplayer.tools.Units.CONTENT_LENGTH_UNKNOWN;
-                if (status == 412 || status == 429) throw failure(BilibiliFailureStage.CDN, status, "CDN HTTP " + status);
-                if (status >= 500 && serverRetries++ < 2) {
-                    backoff(serverRetries - 1);
-                    continue;
-                }
-                if (++candidate < urls.size()) continue;
-                // Refresh expired signed URLs once at the beginning of playback. During playback the
-                // track recovery budget controls reload/seek, avoiding mixing different byte layouts.
-                if (status == 403 && !refreshed && position == 0) {
+                } catch (BilibiliRequestException failure) {
+                    // Refresh a rejected signature once before decoding starts.
+                    if (failure.httpStatus() != 403 || refreshed || position != 0) throw failure;
                     refreshed = true;
                     urls = playbackUrls(httpInterface);
                     candidate = 0;
-                    continue;
                 }
-                if (status == 403 && position > 0) {
-                    throw new BilibiliRequestException(BilibiliFailureCategory.BILIBILI_ACCESS_DENIED,
-                            BilibiliFailureStage.CDN, status, "Bilibili CDN signed URL expired during playback",
-                            true, id, null);
-                }
-                throw failure(BilibiliFailureStage.CDN, status, "CDN HTTP " + status);
             }
+        }
+
+        private void connectCandidates() throws IOException {
+            var guard = source.cdnRequests();
+            var attempt = guard.acquire(id, correlationId);
+            boolean probe = attempt.state() == BilibiliCircuitBreaker.State.HALF_OPEN;
+            int status = 0;
+            int systemicStatus = 0;
+            long retryAfter = 0;
+            boolean success = false;
+            boolean systemic = false;
+            int retries = 0;
+            try {
+                while (true) {
+                    try {
+                        httpInterface.getContext().setAttribute(BilibiliAudioSourceAdapter.CDN_REQUEST, true);
+                        super.connect(true);
+                        status = getCurrentResponse().getStatusLine().getStatusCode();
+                    } catch (IOException network) {
+                        releaseConnection();
+                        status = 0;
+                        systemic = true;
+                        systemicStatus = 0;
+                    } finally {
+                        httpInterface.getContext().removeAttribute(BilibiliAudioSourceAdapter.CDN_REQUEST);
+                    }
+                    if (status == 200 || status == 206) {
+                        if (position > 0 && (status != 206 || !validRange())) {
+                            releaseConnection();
+                            throw failure(BilibiliFailureStage.CDN, status, "CDN ignored or returned an invalid byte Range");
+                        }
+                        success = true;
+                        return;
+                    }
+                    boolean transientStatus = status >= 500 || status == 412 || status == 429;
+                    if (transientStatus) {
+                        systemicStatus = status;
+                        retryAfter = BilibiliAudioSourceAdapter.retryAfterMillis(getCurrentResponse(),
+                                status == 429 ? 60_000L : 0L);
+                    }
+                    releaseConnection();
+                    if (position == 0) contentLength = com.sedmelluq.discord.lavaplayer.tools.Units.CONTENT_LENGTH_UNKNOWN;
+                    systemic |= transientStatus;
+                    if (status == 412 || status == 429 || retryAfter > 0 || Thread.currentThread().isInterrupted()
+                            || !guard.mayRetry(attempt)) {
+                        throw cdnFailure(status, false);
+                    }
+                    if (!probe && (status >= 500 || status == 0) && retries < 2) {
+                        waitForRetry(BilibiliCdnRequests.backoffMillis(retries++));
+                        if (!guard.mayRetry(attempt)) throw cdnFailure(status, false);
+                        continue;
+                    }
+                    if (candidate + 1 < urls.size() && candidate < 2) {
+                        candidate++;
+                        continue;
+                    }
+                    throw cdnFailure(status, status == 403 && position > 0);
+                }
+            } finally {
+                boolean exhausted = !success && systemic && !Thread.currentThread().isInterrupted();
+                guard.finish(attempt, success, exhausted ? systemicStatus : status, exhausted, retryAfter);
+            }
+        }
+
+        private BilibiliRequestException cdnFailure(int status, boolean retryable) {
+            var failure = failure(BilibiliFailureStage.CDN, status, status == 0
+                    ? "CDN connection failed" : "CDN HTTP " + status);
+            return new BilibiliRequestException(failure.category(), failure.stage(), status,
+                    failure.getMessage(), retryable, id, null);
         }
 
         private boolean validRange() {

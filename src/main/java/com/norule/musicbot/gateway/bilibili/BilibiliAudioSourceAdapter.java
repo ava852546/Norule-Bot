@@ -45,6 +45,7 @@ import java.util.Locale;
 import java.util.Optional;
 
 public final class BilibiliAudioSourceAdapter implements AudioSourceManager, BilibiliSourceLifecycle {
+    static final String CDN_REQUEST = BilibiliAudioSourceAdapter.class.getName() + ".cdnRequest";
     private static final Logger LOGGER = LoggerFactory.getLogger(BilibiliAudioSourceAdapter.class);
     private static final Duration SINGLE_FLIGHT_TIMEOUT = Duration.ofSeconds(10);
     private static final int CONNECT_TIMEOUT_MILLIS = 5_000;
@@ -55,6 +56,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
     private final BilibiliPagelistMetadataResolver pagelistMetadataResolver;
     private final BilibiliShortUrlResolver shortUrlResolver;
     private final BilibiliCircuitBreaker circuitBreaker;
+    private final BilibiliCdnRequests cdnRequests;
     private final BilibiliFailureClassifier failureClassifier = new BilibiliFailureClassifier();
     private final BilibiliRequestRateLimiter rateLimiter;
     private final BilibiliMetadataCache metadataCache;
@@ -98,6 +100,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                 ? MusicConfig.defaultValues().getBilibili()
                 : config;
         MusicConfig.Bilibili.CircuitBreaker breakerConfig = resolved.getCircuitBreaker();
+        this.cdnRequests = new BilibiliCdnRequests(breakerConfig, java.time.Clock.systemUTC());
         MusicConfig.Bilibili.RateLimit rateLimitConfig = resolved.getRateLimit();
         MusicConfig.Bilibili.MetadataCache cacheConfig = resolved.getMetadataCache();
         this.circuitBreaker = new BilibiliCircuitBreaker(
@@ -281,6 +284,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
         MusicConfig.Bilibili.RateLimit limit = resolved.getRateLimit();
         rateLimiter.updateConfig(limit.isEnabled(), limit.getRequestsPerSecond(), limit.getBurst());
         MusicConfig.Bilibili.CircuitBreaker breaker = resolved.getCircuitBreaker();
+        cdnRequests.update(breaker);
         this.failureWindowSeconds = breaker.getWindowSeconds();
         this.cooldownSeconds = breaker.getCooldownSeconds();
         circuitBreaker.updateConfig(
@@ -305,6 +309,11 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
     }
 
     @Override
+    public String breakerState(BilibiliFailureStage stage) {
+        return stage == BilibiliFailureStage.CDN ? cdnRequests.state().name() : breakerState();
+    }
+
+    @Override
     public void cleanupExpiredMetadata() {
         metadataCache.cleanupExpired();
         shortUrlResolver.cleanupExpired();
@@ -320,6 +329,10 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
     public long nextPlaybackDelayMillis() {
         return Math.max(rateLimiter.nextPermitDelayMillis(),
                 Math.max(0L, requestsPausedUntil.get() - System.currentTimeMillis()));
+    }
+
+    BilibiliCdnRequests cdnRequests() {
+        return cdnRequests;
     }
 
     @Override
@@ -705,10 +718,14 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
     }
 
     static long retryAfterMillis(HttpResponse response) {
+        return retryAfterMillis(response, 60_000L);
+    }
+
+    static long retryAfterMillis(HttpResponse response, long fallback) {
         var header = response.getFirstHeader("Retry-After");
-        if (header == null) return 60_000L;
+        if (header == null) return fallback;
         try {
-            long seconds = Math.max(0L, Long.parseLong(header.getValue()));
+            long seconds = Math.max(0L, Long.parseLong(header.getValue().trim()));
             return seconds > Long.MAX_VALUE / 1_000L ? Long.MAX_VALUE : seconds * 1_000L;
         } catch (NumberFormatException invalidSeconds) {
             try {
@@ -716,7 +733,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                         java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
                         - System.currentTimeMillis());
             } catch (java.time.format.DateTimeParseException invalidDate) {
-                return 60_000L;
+                return fallback;
             }
         }
     }
@@ -745,7 +762,8 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
         }
     }
 
-    private boolean isControlPlaneRequest(HttpUriRequest request) {
+    private boolean isControlPlaneRequest(HttpClientContext context, HttpUriRequest request) {
+        if (Boolean.TRUE.equals(context.getAttribute(CDN_REQUEST))) return false;
         URI uri = request == null ? null : request.getURI();
         String host = uri == null ? null : uri.getHost();
         if (host == null) {
@@ -771,11 +789,12 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
 
         @Override
         public void onRequest(HttpClientContext context, HttpUriRequest request, boolean isRepetition) {
-            checkRequestCooldown();
+            boolean controlPlane = isControlPlaneRequest(context, request);
+            if (controlPlane) checkRequestCooldown();
             vendorHttpFilter.onRequest(context, request, isRepetition);
             request.setHeader("Referer", "https://www.bilibili.com/");
             request.setHeader("Accept-Encoding", "identity");
-            if (!isControlPlaneRequest(request)) {
+            if (!controlPlane) {
                 return;
             }
             boolean playUrl = "/x/player/playurl".equals(request.getURI().getPath());
@@ -805,14 +824,12 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                                          HttpUriRequest request,
                                          HttpResponse response) {
             boolean repeat = vendorHttpFilter.onRequestResponse(context, request, response);
-            if (response != null && response.getStatusLine().getStatusCode() == 429) {
+            boolean controlPlane = isControlPlaneRequest(context, request);
+            if (controlPlane && response != null
+                    && response.getStatusLine().getStatusCode() == 429) {
                 pauseRequests(429, retryAfterMillis(response));
             }
-            if (!isControlPlaneRequest(request) && response != null
-                    && response.getStatusLine().getStatusCode() == 412) {
-                recordHttpResponse(412);
-            }
-            if (isControlPlaneRequest(request)
+            if (controlPlane
                     && !defersMetadataFailure(request)
                     && response != null
                     && response.getStatusLine() != null) {
@@ -831,7 +848,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                                           HttpUriRequest request,
                                           Throwable error) {
             boolean repeat = vendorHttpFilter.onRequestException(context, request, error);
-            if (isControlPlaneRequest(request)) {
+            if (isControlPlaneRequest(context, request)) {
                 circuitBreaker.releaseHalfOpenProbe();
             }
             return repeat;

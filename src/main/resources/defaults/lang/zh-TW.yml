@@ -105,6 +105,7 @@ music:
   bilibili_rate_limited: "Bilibili 目前收到過多請求，請稍後再試。"
   bilibili_metadata_failed: "無法取得 Bilibili 影片資訊，請稍後再試。"
   bilibili_playback_failed: "無法播放這部 Bilibili 影片，請稍後再試。"
+  bilibili_cdn_unavailable: "Bilibili 音訊 CDN 暫時無法使用，請稍後再試。"
   bilibili_dash_audio_empty: "Bilibili 未提供這部影片的音訊。"
   bilibili_audio_format_unsupported: "這部 Bilibili 影片的音訊格式尚不支援。"
   bilibili_audio_url_missing: "Bilibili 未提供這部影片可用的音訊網址。"

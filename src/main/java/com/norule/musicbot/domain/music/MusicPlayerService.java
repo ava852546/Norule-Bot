@@ -2710,7 +2710,7 @@ public class MusicPlayerService {
                 break;
             }
         }
-        String breakerState = bilibiliSourceLifecycle == null ? "UNKNOWN" : bilibiliSourceLifecycle.breakerState();
+        String breakerState = bilibiliSourceLifecycle == null ? "UNKNOWN" : bilibiliSourceLifecycle.breakerState(failure.stage());
         if (failure.category().isAudioSelectionFailure()) {
             LOGGER.warn("[Bilibili] PLAYBACK_FAILED guildId={} videoId={} stage={} category={} breakerState={} retryable={} diagnostics={}",
                     guildId, sanitizeInputForLog(videoId), failure.stage(), failure.category(), breakerState,

@@ -94,8 +94,9 @@ class BilibiliDashAudioTrackTest {
             assertEquals(status, failure.httpStatus());
             assertFalse(failure.retryable());
             assertEquals(1, requests.get());
-            assertThrows(BilibiliRequestException.class, () -> http.execute(new org.apache.http.client.methods.HttpGet(url)));
+            assertThrows(BilibiliRequestException.class, stream::read);
             assertEquals(1, requests.get());
+            assertEquals("CLOSED", adapter.breakerState(), "CDN feedback does not trip the API breaker");
         } finally { adapter.shutdown(); server.stop(0); }
     }
 
@@ -107,10 +108,45 @@ class BilibiliDashAudioTrackTest {
         assertEquals(0L, BilibiliAudioSourceAdapter.retryAfterMillis(response));
     }
 
-    @Test void serverErrorsUseBoundedBackoffBeforeBackup() throws Exception {
+    @Test
+    void repeatedTerminal567sTripOnlyTheCdnBreaker() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var requests = new AtomicInteger();
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(567, -1);
+            exchange.close();
+        });
+        server.start();
+        var adapter = new BilibiliAudioSourceAdapter(MusicConfig.defaultValues().getBilibili());
+        var track = new BilibiliDashAudioTrack(new AudioTrackInfo("t", "a", 1000, "BV1VqsQ6KEoy", false, "https://www.bilibili.com/"),
+                "BV1VqsQ6KEoy", 1L, adapter);
+        URI url = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/");
+        int threshold = MusicConfig.defaultValues().getBilibili().getCircuitBreaker().getFailureThreshold();
+        try (var http = adapter.httpInterface()) {
+            for (int i = 0; i < threshold; i++) {
+                try (var stream = track.new DashStream(http, List.of(url))) {
+                    assertEquals(567, assertThrows(BilibiliRequestException.class, stream::read).httpStatus());
+                }
+            }
+            assertEquals("OPEN", adapter.breakerState(com.norule.musicbot.domain.music.bilibili.BilibiliFailureStage.CDN));
+            assertEquals("CLOSED", adapter.breakerState());
+            try (var stream = track.new DashStream(http, List.of(url))) {
+                assertFalse(assertThrows(BilibiliRequestException.class, stream::read).retryable());
+            }
+            assertEquals(threshold * 3, requests.get());
+        } finally {
+            adapter.shutdown();
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {503, 567})
+    void serverErrorsUseBoundedBackoffBeforeBackup(int status) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         AtomicInteger requests = new AtomicInteger();
-        server.createContext("/bad", exchange -> { requests.incrementAndGet(); exchange.sendResponseHeaders(503, -1); exchange.close(); });
+        server.createContext("/bad", exchange -> { requests.incrementAndGet(); exchange.sendResponseHeaders(status, -1); exchange.close(); });
         server.createContext("/good", exchange -> {
             exchange.sendResponseHeaders(200, 1); exchange.getResponseBody().write(42); exchange.close();
         });
