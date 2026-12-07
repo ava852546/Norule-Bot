@@ -109,7 +109,7 @@ class MusicPanelRefreshCoordinatorTest {
         requestAndDrain(1);
         coordinator.patchSubmitted(1, 10, 100, "first");
         assertEquals(1L, coordinator.observeRateLimit(sharedLimit("first", retryAfter)));
-        for (int i = 1; i <= 41; i++) {
+        for (int i = 1; i <= 100; i++) {
             content = "queued=" + i;
             coordinator.requestRefresh(1, RefreshReason.QUEUE_CHANGED, true);
         }
@@ -119,7 +119,7 @@ class MusicPanelRefreshCoordinatorTest {
         flights.getFirst().complete(null); // JDA completes its own retry; application never resubmits it.
         coordinator.requestRefresh(1, RefreshReason.BATCH_COMPLETE);
         scheduler.advance(3_000);
-        assertEquals(List.of("1:volume 30", "1:queued=41"), sent);
+        assertEquals(List.of("1:volume 30", "1:queued=100"), sent);
         flights.getLast().complete(null);
         scheduler.advance(30_000);
         assertFalse(coordinator.hasPending(1));
@@ -422,6 +422,13 @@ class MusicPanelRefreshCoordinatorTest {
         scheduler.advance(750);
         assertEquals(1, sent.size());
         assertEquals(Set.copyOf(reasons), renderedReasons);
+        flights.getFirst().complete(null);
+        String diagnostics = coordinator.diagnostics(1);
+        assertTrue(diagnostics.contains("scheduledCount=1"));
+        assertTrue(diagnostics.contains("coalescedCount=99"));
+        assertTrue(diagnostics.contains("completedCount=1"));
+        assertTrue(diagnostics.contains("p95LatencyMs="));
+        assertTrue(diagnostics.contains("p99LatencyMs="));
     }
 
     @Test

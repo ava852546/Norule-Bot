@@ -131,6 +131,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 long taskVersion = ++state.taskVersion;
                 state.task = scheduler.schedule(() -> drain(guildId, state, taskVersion),
                         Math.max(ordinaryDelay, cooldown), TimeUnit.NANOSECONDS);
+                state.scheduledCount++;
             } catch (RejectedExecutionException failure) {
                 state.manual.forEach(work -> work.result().completeExceptionally(failure));
                 state.manual.clear();
@@ -388,10 +389,14 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
 
     public String diagnostics(long guildId) {
         RefreshState state = states.get(guildId);
-        if (state == null) return "pendingRefresh=false inFlight=false coalescedCount=0";
+        if (state == null) return "pendingRefresh=false inFlight=false scheduledCount=0 coalescedCount=0";
         synchronized (state) {
+            var completion = metrics(guildId);
             return "pendingRefresh=" + (!state.pending.isEmpty() || !state.manual.isEmpty())
                     + " inFlight=" + state.inFlight + " coalescedCount=" + state.coalescedCount
+                    + " scheduledCount=" + state.scheduledCount
+                    + " completedCount=" + (completion.succeeded() + completion.failed()
+                            + completion.cancelled() + completion.skipped())
                     + " sentCount=" + state.sentCount + " unchangedCount=" + state.unchangedCount
                     + " preparedCount=" + state.preparedCount
                     + " route429Count=" + state.rateLimitedCount + " reasons=" + state.activeReasons
@@ -399,7 +404,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                     + " cooldownMs=" + TimeUnit.NANOSECONDS.toMillis(cooldownRemaining(state, nanoTime.getAsLong()))
                     + " scheduleWaitMs=" + state.lastScheduleWaitMs + " admissionWaitMs=" + state.lastAdmissionWaitMs
                     + " restMs=" + state.lastRestMs + " totalMs=" + state.lastTotalMs
-                    + " completionMetrics=" + metrics(guildId);
+                    + " p95LatencyMs=" + completion.p95Ms() + " p99LatencyMs=" + completion.p99Ms()
+                    + " completionMetrics=" + completion;
         }
     }
 
@@ -588,6 +594,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         private long contentVersion;
         private long deliveryVersion;
         private long coalescedCount;
+        private long scheduledCount;
         private long requestedAt;
         private long activeRequestedAt;
         private long startedAt;
