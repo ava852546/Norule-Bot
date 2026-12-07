@@ -123,11 +123,15 @@ public class TrackScheduler extends AudioEventAdapter {
     }
 
     synchronized void close() {
+        trackEndListener = null;
+        quiesce();
+    }
+
+    synchronized void quiesce() {
         closed = true;
         stateListener = null;
         queueExhaustedListener = null;
         trackStartListener = null;
-        trackEndListener = null;
         trackExceptionListener = null;
         trackStuckListener = null;
         diagnosticFrameListener = null;
@@ -325,12 +329,12 @@ public class TrackScheduler extends AudioEventAdapter {
 
     @Override
     public synchronized void onTrackEnd(AudioPlayer player, AudioTrack track, AudioTrackEndReason endReason) {
-        if (closed) return;
         if (recoveryAwaitingFrame == track) recoveryAwaitingFrame = null;
         Consumer<AudioTrack> endListener = trackEndListener;
         if (endListener != null && track != null) {
             endListener.accept(track);
         }
+        if (closed) return;
         if (!endReason.mayStartNext) {
             notifyStateChanged(MusicStateChange.TRACK_END);
             return;
@@ -413,6 +417,7 @@ public class TrackScheduler extends AudioEventAdapter {
     }
 
     private void startReplacement(AudioTrack track) {
+        if (closed) return;
         cancelPendingPreparation();
         scheduledTrack = track;
         playbackGeneration++;

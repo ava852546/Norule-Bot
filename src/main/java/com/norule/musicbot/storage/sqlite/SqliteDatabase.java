@@ -96,6 +96,19 @@ public final class SqliteDatabase {
         CRITICAL, HIGH, NORMAL, LOW
     }
 
+    public static final class WriteAdmissionException extends SQLException {
+        private final boolean accepting;
+
+        WriteAdmissionException(boolean accepting) {
+            super("SQLite write admission rejected");
+            this.accepting = accepting;
+        }
+
+        public boolean queueFull() {
+            return accepting;
+        }
+    }
+
     @FunctionalInterface
     public interface Work<T> {
         T run(Connection connection) throws SQLException;

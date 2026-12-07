@@ -97,6 +97,14 @@ public final class PlaylistCommandHandler implements AutoCloseable {
         }
     }
     public void handlePlaylistPrefix(MessageReceivedEvent event, Guild guild, String arg, String lang) {
+        try {
+            interactionWork.command(() -> dispatchPlaylistPrefix(event, guild, arg, lang));
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
+            event.getChannel().sendMessage(owner.musicText(lang, "playlist_operation_failed")).queue();
+        }
+    }
+
+    private void dispatchPlaylistPrefix(MessageReceivedEvent event, Guild guild, String arg, String lang) {
         String[] parts = arg == null ? new String[0] : arg.trim().split("\\s+", 2);
         String action = parts.length == 0 ? "" : parts[0].toLowerCase(Locale.ROOT);
         String actionArg = parts.length > 1 ? parts[1].trim() : "";

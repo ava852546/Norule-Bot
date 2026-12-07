@@ -154,6 +154,9 @@ public class MusicPlayerService {
     private final Map<YoutubeFailureCategory, LongAdder> youtubePlaybackFailureCounters =
             createYoutubeFailureCounters();
     private final Map<Long, GuildMusicManager> musicManagers = new ConcurrentHashMap<>();
+    private final Object playerLifecycle = new Object();
+    private boolean stoppingPlayback;
+    private boolean loadsClosed;
     private final List<BiConsumer<Long, MusicStateChange>> stateChangeListeners = new CopyOnWriteArrayList<>();
     private final Map<Long, Set<Object>> pendingPlaybackLoads = new ConcurrentHashMap<>();
     private final Map<Long, Consumer<MusicStateChange>> guildStateListeners = new ConcurrentHashMap<>();
@@ -727,38 +730,46 @@ public class MusicPlayerService {
     }
 
     public GuildMusicManager getGuildMusicManager(Guild guild) {
-        return musicManagers.computeIfAbsent(guild.getIdLong(), id -> {
-            if (guild.isDetached()) throw new net.dv8tion.jda.api.exceptions.DetachedEntityException();
-            var audio = guild.getAudioManager();
-            GuildMusicManager manager = new GuildMusicManager(
-                    playerManager,
-                    () -> notifyStateChanged(id),
-                    endedTrack -> handleQueueExhausted(id, endedTrack),
-                    startedTrack -> handleTrackStarted(id, startedTrack),
-                    finishedTrack -> handleTrackFinished(id, finishedTrack),
-                    (track, exception) -> handleTrackException(id, track, exception),
-                    (track, thresholdMs) -> handleTrackStuck(id, track, thresholdMs),
-                    () -> audio.getConnectedChannel() != null,
-                    handler -> {
-                        if (audio.getSendingHandler() == handler) audio.setSendingHandler(null);
-                    }
-            );
-            manager.getScheduler().setGuildId(id);
-            manager.getScheduler().setStateChangeListener(reason -> notifyStateChanged(id, reason));
-            manager.getScheduler().setDiagnosticFrameListener(track -> confirmDiagnosticPlayback(id, track));
-            manager.getScheduler().setRecoveryFrameListener(track -> {
-                TrackLoadContext context = readContext(track);
-                LOGGER.info("[NoRule] Recovery audio frame observed: guildId={} videoId={} correlationId={} attempt={} stage=AUDIO_FRAME",
-                        id, youtubeVideoId(track), context == null ? "-" : context.correlationId(),
-                        context == null ? 0 : context.recoveryAttempts());
-                clearAutoplayNotice(id);
-                notifyStateChanged(id, MusicStateChange.RECOVERY);
-            });
-            manager.getPlayer().setVolume(musicDataService.getVolume(id));
-            applyPlaybackSpeedFilter(manager, musicDataService.getPlaybackSpeed(id));
-            audio.setSendingHandler(manager.getSendHandler());
-            return manager;
+        long guildId = guild.getIdLong();
+        GuildMusicManager existing = musicManagers.get(guildId);
+        if (existing != null) return existing;
+        synchronized (playerLifecycle) {
+            if (stoppingPlayback) throw new IllegalStateException("Music playback is shutting down");
+            return musicManagers.computeIfAbsent(guildId, id -> createGuildMusicManager(guild, id));
+        }
+    }
+
+    private GuildMusicManager createGuildMusicManager(Guild guild, long id) {
+        if (guild.isDetached()) throw new net.dv8tion.jda.api.exceptions.DetachedEntityException();
+        var audio = guild.getAudioManager();
+        GuildMusicManager manager = new GuildMusicManager(
+                playerManager,
+                () -> notifyStateChanged(id),
+                endedTrack -> handleQueueExhausted(id, endedTrack),
+                startedTrack -> handleTrackStarted(id, startedTrack),
+                finishedTrack -> handleTrackFinished(id, finishedTrack),
+                (track, exception) -> handleTrackException(id, track, exception),
+                (track, thresholdMs) -> handleTrackStuck(id, track, thresholdMs),
+                () -> audio.getConnectedChannel() != null,
+                handler -> {
+                    if (audio.getSendingHandler() == handler) audio.setSendingHandler(null);
+                }
+        );
+        manager.getScheduler().setGuildId(id);
+        manager.getScheduler().setStateChangeListener(reason -> notifyStateChanged(id, reason));
+        manager.getScheduler().setDiagnosticFrameListener(track -> confirmDiagnosticPlayback(id, track));
+        manager.getScheduler().setRecoveryFrameListener(track -> {
+            TrackLoadContext context = readContext(track);
+            LOGGER.info("[NoRule] Recovery audio frame observed: guildId={} videoId={} correlationId={} attempt={} stage=AUDIO_FRAME",
+                    id, youtubeVideoId(track), context == null ? "-" : context.correlationId(),
+                    context == null ? 0 : context.recoveryAttempts());
+            clearAutoplayNotice(id);
+            notifyStateChanged(id, MusicStateChange.RECOVERY);
         });
+        manager.getPlayer().setVolume(musicDataService.getVolume(id));
+        applyPlaybackSpeedFilter(manager, musicDataService.getPlaybackSpeed(id));
+        audio.setSendingHandler(manager.getSendHandler());
+        return manager;
     }
 
     public void setAutoplayEnabledChecker(LongPredicate autoplayEnabledChecker) {
@@ -1806,16 +1817,42 @@ public class MusicPlayerService {
         lastCommandChannelByGuild.remove(guildId);
         autoplayNoticeByGuild.remove(guildId);
         diagnosticErrors.remove(guildId);
-        musicDataService.reload(guildId);
+        musicDataService.release(guildId);
     }
 
     public void shutdownLoads() {
+        synchronized (playerLifecycle) {
+            if (loadsClosed) return;
+            loadsClosed = true;
+        }
         deferredAutoplaySeeds.clear();
         playlistLoads.close();
         for (Long guildId : musicManagers.keySet()) cancelLoads(guildId);
         bilibiliLoads.close();
         var youtube = playerManager.source(YoutubeAudioSourceManager.class);
         if (youtube instanceof SourceLoadTracing tracing) tracing.closeLoads();
+    }
+
+    public void shutdown() {
+        List<GuildMusicManager> managers;
+        synchronized (playerLifecycle) {
+            if (stoppingPlayback) return;
+            stoppingPlayback = true;
+            managers = List.copyOf(musicManagers.values());
+        }
+        try {
+            shutdownLoads();
+            for (GuildMusicManager manager : managers) {
+                try {
+                    manager.stopAndClose();
+                } catch (RuntimeException failure) {
+                    LOGGER.warn("event=MUSIC_PLAYER_SHUTDOWN_FAILED exception={}", failure.getClass().getSimpleName());
+                }
+            }
+        } finally {
+            musicDataService.stopPersistence(Duration.ofSeconds(15));
+            playerManager.shutdown();
+        }
     }
 
     public void stop(Guild guild) {

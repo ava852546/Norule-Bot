@@ -373,6 +373,7 @@ public final class RuntimeBootstrap {
             }, config.getDiscord().getLoginRetry());
         } catch (InterruptedException interrupted) {
             musicCommandListener.shutdown();
+            playerService.shutdown();
             closeStatsRepositories();
             monitoring.close();
             Thread.currentThread().interrupt();
@@ -380,11 +381,13 @@ public final class RuntimeBootstrap {
             return;
         } catch (RuntimeException | Error failure) {
             musicCommandListener.shutdown();
+            playerService.shutdown();
             closeStatsRepositories();
             monitoring.close();
             throw failure;
         }
         shortUrlService.updateAccessPublisher(new DiscordShortUrlAccessPublisher(jda));
+        installShutdownHook(jda, i18nService, config.getDefaultLanguage(), musicCommandListener, playerService);
         installConsoleShutdownListener(new ConsoleRuntimeContext(
                 jda,
                 i18nService,
@@ -398,7 +401,6 @@ public final class RuntimeBootstrap {
                 honeypotService,
                 ticketService
         ));
-        installShutdownHook(jda, i18nService, config.getDefaultLanguage(), musicCommandListener);
         monitoring.watch(jda);
 
         try {
@@ -569,13 +571,7 @@ public final class RuntimeBootstrap {
         logInfo("[NoRule] Console command received: " + command);
         if (SHUTDOWN_COMMANDS.contains(command)) {
             logInfo("[NoRule] Shutdown command received: " + command);
-            requestShutdown(
-                    context.jda(),
-                    context.i18nService(),
-                    context.language(),
-                    context.musicCommandListener(),
-                    true
-            );
+            System.exit(0);
             return;
         }
         if (RELOAD_COMMANDS.contains(command)) {
@@ -810,9 +806,10 @@ public final class RuntimeBootstrap {
     private static void installShutdownHook(JDA jda,
                                             I18nService i18nService,
                                             String language,
-                                            MusicCommandListener musicCommandListener) {
+                                            MusicCommandListener musicCommandListener,
+                                            MusicPlayerService playerService) {
         Runtime.getRuntime().addShutdownHook(new Thread(
-                () -> requestShutdown(jda, i18nService, language, musicCommandListener, false),
+                () -> requestShutdown(jda, i18nService, language, musicCommandListener, playerService),
                 "NoRuleShutdownHook"
         ));
     }
@@ -821,7 +818,7 @@ public final class RuntimeBootstrap {
                                         I18nService i18nService,
                                         String language,
                                         MusicCommandListener musicCommandListener,
-                                        boolean exitProcess) {
+                                        MusicPlayerService playerService) {
         if (!SHUTDOWN_STARTED.compareAndSet(false, true)) {
             return;
         }
@@ -833,7 +830,6 @@ public final class RuntimeBootstrap {
             monitoring.close();
         }
         logLifecycleMessage(i18nService, language, false);
-        musicCommandListener.shutdown();
         WebControlServer webServer = WEB_SERVER.getAndSet(null);
         if (webServer != null) {
             webServer.shutdown();
@@ -842,6 +838,8 @@ public final class RuntimeBootstrap {
         if (shortUrlGatewayServer != null) {
             shortUrlGatewayServer.shutdown();
         }
+        musicCommandListener.shutdown();
+        playerService.shutdown();
         ScheduledExecutorService rotation = PRESENCE_ROTATION.getAndSet(null);
         if (rotation != null) {
             rotation.shutdownNow();
@@ -859,9 +857,6 @@ public final class RuntimeBootstrap {
         long deadline = System.currentTimeMillis() + 15_000L;
         while (System.currentTimeMillis() < deadline) {
             if (jda.getStatus() == JDA.Status.SHUTDOWN) {
-                if (exitProcess) {
-                    System.exit(0);
-                }
                 return;
             }
             try {
@@ -872,9 +867,6 @@ public final class RuntimeBootstrap {
             }
         }
         jda.shutdownNow();
-        if (exitProcess) {
-            System.exit(0);
-        }
     }
 
     private static void syncWebServer(JDA jda,

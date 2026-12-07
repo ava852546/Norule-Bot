@@ -194,7 +194,7 @@ class MusicPlayerServiceAutoplayTest {
 
     @AfterEach
     void tearDown() {
-        if (service != null) service.shutdownLoads();
+        if (service != null) service.shutdown();
         if (realManager != null) realManager.shutdown();
     }
 

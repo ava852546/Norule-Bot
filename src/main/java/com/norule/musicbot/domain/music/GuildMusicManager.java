@@ -47,6 +47,15 @@ public class GuildMusicManager {
         player.addListener(scheduler);
     }
 
+    void stopAndClose() {
+        scheduler.quiesce();
+        try {
+            player.stopTrack();
+        } finally {
+            close();
+        }
+    }
+
     void close() {
         try {
             detachHandler.accept(sendHandler);

@@ -131,7 +131,7 @@ final class SqliteWriteCoordinator {
                             priority == Priority.LOW ? "DB_WRITE_DROPPED" : "DB_WRITE_QUEUE_REJECTED",
                             feature, operation, priority, accepting, depth, rejected.sum(), dropped.sum());
                 }
-                return CompletableFuture.failedFuture(new SQLException("SQLite write admission rejected"));
+                return CompletableFuture.failedFuture(new SqliteDatabase.WriteAdmissionException(accepting));
             }
             var job = new Job<>(feature, operation, priority, work);
             lanes.computeIfAbsent(feature, ignored -> new ArrayDeque<>()).add(job);

@@ -4,6 +4,8 @@ import com.norule.musicbot.storage.sqlite.SqliteDatabase.Priority;
 
 import com.norule.musicbot.storage.sqlite.SqliteDatabase;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
@@ -12,14 +14,17 @@ import java.io.InputStream;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
@@ -28,9 +33,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.LongToIntFunction;
 
 public class MusicDataService {
+    private static final Logger LOG = LoggerFactory.getLogger(MusicDataService.class);
     public record PlaybackEntry(
             long playedAtEpochMillis,
             String title,
@@ -172,9 +182,18 @@ public class MusicDataService {
         String todayDate = LocalDate.now().toString();
         long todayPlaybackMillis = 0L;
         Map<String, PlaylistData> playlists = new LinkedHashMap<>();
+
+        final Object playlistWrites = new Object();
+        long revision;
+        long attemptedRevision;
+        long persistedRevision;
+        long executingRevision;
+        boolean released;
     }
 
     private static final long PLAYLIST_SHARE_TTL_MILLIS = 180_000L;
+    private static final Duration PLAYLIST_SAVE_TIMEOUT = Duration.ofSeconds(30);
+    private static final long[] ADMISSION_BACKOFF_MS = {100, 250, 500, 1_000, 2_000};
 
     private final Path dir;
     private volatile LongToIntFunction historyLimitProvider;
@@ -183,6 +202,11 @@ public class MusicDataService {
     private final Map<Long, GuildMusicData> cache = new ConcurrentHashMap<>();
     private final Map<String, SharedPlaylistData> playlistShares = new ConcurrentHashMap<>();
     private final SqliteMusicStore sqliteStore;
+    private final Object persistenceSignal = new Object();
+    private final Object persistenceIo = new Object();
+    private boolean persistenceOpen = true;
+    private boolean persistenceRequested;
+    private Thread persistenceWorker;
 
     public MusicDataService(Path dir,
                             LongToIntFunction historyLimitProvider,
@@ -231,12 +255,47 @@ public class MusicDataService {
     }
 
     public void reloadAll() {
-        cache.clear();
+        cache.keySet().forEach(this::reload);
         playlistShares.clear();
     }
 
     public void reload(long guildId) {
-        cache.remove(guildId);
+        GuildMusicData data = cache.get(guildId);
+        if (data == null) return;
+        synchronized (data) {
+            if (data.revision != data.persistedRevision) return;
+        }
+        synchronized (persistenceIo) {
+            long revision;
+            synchronized (data) {
+                if (data.revision != data.persistedRevision) return;
+                revision = data.revision;
+            }
+            GuildMusicData loaded = loadGuildData(guildId);
+            synchronized (data) {
+                if (data.revision != revision) return;
+                data.volume = loaded.volume;
+                data.playbackSpeed = loaded.playbackSpeed;
+                data.history = loaded.history;
+                data.songPlayCounts = loaded.songPlayCounts;
+                data.songLabels = loaded.songLabels;
+                data.songLastPlayedAt = loaded.songLastPlayedAt;
+                data.requesterCounts = loaded.requesterCounts;
+                data.requesterLastPlayedAt = loaded.requesterLastPlayedAt;
+                data.todayDate = loaded.todayDate;
+                data.todayPlaybackMillis = loaded.todayPlaybackMillis;
+                data.playlists = loaded.playlists;
+            }
+        }
+    }
+
+    void release(long guildId) {
+        GuildMusicData data = cache.get(guildId);
+        if (data == null) return;
+        synchronized (data) {
+            data.released = true;
+            if (data.revision == data.persistedRevision) cache.remove(guildId, data);
+        }
     }
 
     public void cleanupTransientCaches() {
@@ -244,6 +303,12 @@ public class MusicDataService {
     }
 
     public int clearPlayHistoryByRetentionMillis(long retentionMillis) {
+        synchronized (persistenceIo) {
+            return prunePlayHistory(retentionMillis);
+        }
+    }
+
+    private int prunePlayHistory(long retentionMillis) {
         long safeRetention = Math.max(0L, retentionMillis);
         long cutoffMillis = System.currentTimeMillis() - safeRetention;
         int removed = 0;
@@ -252,8 +317,9 @@ public class MusicDataService {
         if (sqliteBacked) {
             try {
                 removed += sqliteStore.deletePlayHistoryOlderThan(cutoffMillis);
-            } catch (Exception e) {
-                System.out.println("[NoRule] Failed to prune sqlite play history: " + e.getMessage());
+            } catch (CompletionException e) {
+                LOG.error("event=MUSIC_HISTORY_PRUNE_FAILED failureCategory={}", failureCategory(e.getCause()));
+                return 0;
             }
         }
 
@@ -287,12 +353,11 @@ public class MusicDataService {
     }
 
     public int setVolume(long guildId, int volume) {
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updateGuild(guildId, data -> {
             data.volume = clampVolume(volume);
             save(guildId, data);
             return data.volume;
-        }
+        });
     }
 
     public double getPlaybackSpeed(long guildId) {
@@ -303,12 +368,11 @@ public class MusicDataService {
     }
 
     public double setPlaybackSpeed(long guildId, double speed) {
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updateGuild(guildId, data -> {
             data.playbackSpeed = clampPlaybackSpeed(speed);
             save(guildId, data);
             return data.playbackSpeed;
-        }
+        });
     }
 
     public void resetPlaybackSpeed(long guildId) {
@@ -319,8 +383,7 @@ public class MusicDataService {
         if (entry == null) {
             return;
         }
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        updateGuild(guildId, data -> {
             rolloverDailyStats(data);
             data.history.addFirst(entry);
             trimHistory(guildId, data);
@@ -338,16 +401,17 @@ public class MusicDataService {
             }
             pruneExpiredStats(guildId, data, now);
             save(guildId, data);
-        }
+            return null;
+        });
     }
 
     public void recordTrackFinished(long guildId, long playedMillis) {
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        updateGuild(guildId, data -> {
             rolloverDailyStats(data);
             data.todayPlaybackMillis += Math.max(0L, playedMillis);
             save(guildId, data);
-        }
+            return null;
+        });
     }
 
     public List<PlaybackEntry> getRecentHistory(long guildId, int limit) {
@@ -422,8 +486,7 @@ public class MusicDataService {
         if (normalized.isBlank() || tracks == null || tracks.isEmpty()) {
             return new PlaylistSaveResult(PlaylistMutationStatus.EMPTY, safePlaylistDisplayName(name), 0, null, "");
         }
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updatePlaylist(guildId, data -> {
             PlaylistData existing = data.playlists.get(normalized);
             if (existing != null) {
                 if (existing.ownerId != null && !existing.ownerId.equals(requesterId)) {
@@ -497,7 +560,7 @@ public class MusicDataService {
                     playlist.ownerId,
                     playlist.ownerName
             );
-        }
+        });
     }
 
     public PlaylistDeleteResult deletePlaylist(long guildId, String name, Long requesterId) {
@@ -509,8 +572,7 @@ public class MusicDataService {
         if (normalized.isBlank()) {
             return new PlaylistDeleteResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), null, "");
         }
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updatePlaylist(guildId, data -> {
             PlaylistData existing = data.playlists.get(normalized);
             if (existing == null) {
                 return new PlaylistDeleteResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), null, "");
@@ -531,7 +593,7 @@ public class MusicDataService {
                     existing.ownerId,
                     safePlaylistOwnerName(existing.ownerName)
             );
-        }
+        });
     }
 
     public PlaylistTrackRemoveResult removePlaylistTrack(long guildId, String name, int index, Long requesterId) {
@@ -540,8 +602,7 @@ public class MusicDataService {
             return new PlaylistTrackRemoveResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), index, "", 0, null, "");
         }
         int safeIndex = Math.max(1, index);
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updatePlaylist(guildId, data -> {
             PlaylistData existing = data.playlists.get(normalized);
             if (existing == null || existing.tracks == null || existing.tracks.isEmpty()) {
                 return new PlaylistTrackRemoveResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), safeIndex, "", 0, null, "");
@@ -581,7 +642,7 @@ public class MusicDataService {
                     existing.ownerId,
                     safePlaylistOwnerName(existing.ownerName)
             );
-        }
+        });
     }
 
     public PlaylistTrackAddResult addPlaylistTrack(long guildId, String name, PlaybackEntry track, Long requesterId) {
@@ -592,8 +653,7 @@ public class MusicDataService {
         if (track == null) {
             return new PlaylistTrackAddResult(PlaylistMutationStatus.EMPTY, safePlaylistDisplayName(name), "", 0, null, "");
         }
-        GuildMusicData data = get(guildId);
-        synchronized (data) {
+        return updatePlaylist(guildId, data -> {
             PlaylistData existing = data.playlists.get(normalized);
             if (existing == null) {
                 return new PlaylistTrackAddResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), "", 0, null, "");
@@ -642,7 +702,7 @@ public class MusicDataService {
                     existing.ownerId,
                     safePlaylistOwnerName(existing.ownerName)
             );
-        }
+        });
     }
 
     public List<PlaylistSummary> listPlaylists(long guildId) {
@@ -770,7 +830,66 @@ public class MusicDataService {
     }
 
     private GuildMusicData get(long guildId) {
-        return cache.computeIfAbsent(guildId, this::loadGuildData);
+        while (true) {
+            GuildMusicData data = cache.computeIfAbsent(guildId, this::loadGuildData);
+            synchronized (data) {
+                if (cache.get(guildId) != data) continue;
+                data.released = false;
+                return data;
+            }
+        }
+    }
+
+    private <T> T updateGuild(long guildId, Function<GuildMusicData, T> update) {
+        while (true) {
+            GuildMusicData data = get(guildId);
+            synchronized (data) {
+                if (cache.get(guildId) != data) continue;
+                data.released = false;
+                return update.apply(data);
+            }
+        }
+    }
+
+    private <T> T updatePlaylist(long guildId, Function<GuildMusicData, T> update) {
+        while (true) {
+            GuildMusicData data = get(guildId);
+            synchronized (data.playlistWrites) {
+                T result;
+                long revision;
+                synchronized (data) {
+                    if (cache.get(guildId) != data) continue;
+                    data.released = false;
+                    long previous = data.revision;
+                    result = update.apply(data);
+                    revision = data.revision;
+                    if (revision == previous) return result;
+                }
+                awaitPlaylistSave(guildId, data, revision);
+                return result;
+            }
+        }
+    }
+
+    private void awaitPlaylistSave(long guildId, GuildMusicData data, long revision) {
+        long deadline = System.nanoTime() + PLAYLIST_SAVE_TIMEOUT.toNanos();
+        synchronized (data) {
+            while (data.attemptedRevision < revision) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    LOG.warn("event=MUSIC_PERSISTENCE_WAIT_TIMEOUT guildId={} revision={}", guildId, revision);
+                    return;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(data, remaining);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    LOG.warn("event=MUSIC_PERSISTENCE_WAIT_INTERRUPTED guildId={} revision={} callerInterrupted=true",
+                            guildId, revision);
+                    return;
+                }
+            }
+        }
     }
 
     private GuildMusicData loadGuildData(long guildId) {
@@ -942,16 +1061,224 @@ public class MusicDataService {
         return map;
     }
 
-    private void save(long guildId, GuildMusicData data) {
-        if (sqliteStore != null) {
-            try {
-                sqliteStore.replaceGuildData(guildId, data.history, data.playlists, data.requesterCounts, data.requesterLastPlayedAt);
-            } catch (Exception e) {
-                System.out.println("[NoRule] Failed to save music sqlite data for guild " + guildId + ": " + e.getMessage());
-            }
+    private record PlaylistSnapshot(String name, long updatedAtEpochMillis, Long ownerId, String ownerName,
+                                    List<PlaybackEntry> tracks) {
+        private PlaylistSnapshot(PlaylistData data) {
+            this(data.name, data.updatedAtEpochMillis, data.ownerId, data.ownerName, List.copyOf(data.tracks));
+        }
+    }
+
+    private record GuildSnapshot(long revision, int volume, double playbackSpeed, List<PlaybackEntry> history,
+                                 Map<String, Integer> songPlayCounts, Map<String, String> songLabels,
+                                 Map<String, Long> songLastPlayedAt, Map<Long, Integer> requesterCounts,
+                                 Map<Long, Long> requesterLastPlayedAt, String todayDate, long todayPlaybackMillis,
+                                 Map<String, PlaylistSnapshot> playlists) {
+        private GuildSnapshot(GuildMusicData data) {
+            this(data.revision, data.volume, data.playbackSpeed, List.copyOf(data.history),
+                    orderedCopy(data.songPlayCounts), orderedCopy(data.songLabels), orderedCopy(data.songLastPlayedAt),
+                    orderedCopy(data.requesterCounts), orderedCopy(data.requesterLastPlayedAt),
+                    data.todayDate, data.todayPlaybackMillis, snapshotPlaylists(data.playlists));
         }
 
-        Path file = file(guildId);
+        private static <K, V> Map<K, V> orderedCopy(Map<K, V> values) {
+            return Collections.unmodifiableMap(new LinkedHashMap<>(values));
+        }
+
+        private static Map<String, PlaylistSnapshot> snapshotPlaylists(Map<String, PlaylistData> playlists) {
+            Map<String, PlaylistSnapshot> snapshots = new LinkedHashMap<>();
+            playlists.forEach((name, playlist) -> {
+                if (playlist != null && playlist.tracks != null && !playlist.tracks.isEmpty()) {
+                    snapshots.put(name, new PlaylistSnapshot(playlist));
+                }
+            });
+            return Collections.unmodifiableMap(snapshots);
+        }
+    }
+
+    // Called under the guild monitor after folding the mutation into the full history and counters.
+    private void save(long guildId, GuildMusicData data) {
+        if (sqliteStore == null) {
+            long revision = ++data.revision;
+            if (persistSnapshot(guildId, new GuildSnapshot(data))) data.persistedRevision = revision;
+            data.attemptedRevision = revision;
+            return;
+        }
+        synchronized (persistenceSignal) {
+            if (!persistenceOpen) {
+                LOG.warn("event=MUSIC_PERSISTENCE_REJECTED guildId={} transactionStatus=NOT_ADMITTED failureCategory=SHUTDOWN", guildId);
+                return;
+            }
+            data.revision++;
+            // The cache holds one dirty revision per guild. Wake-ups coalesce into a single flag.
+            persistenceRequested = true;
+            if (persistenceWorker == null) {
+                persistenceWorker = Thread.ofPlatform().daemon().name("music-data-persistence").start(this::persistPending);
+            }
+            persistenceSignal.notifyAll();
+        }
+    }
+
+    private void persistPending() {
+        try {
+            while (awaitPersistenceRequest()) {
+                cache.forEach(this::persistGuild);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            LOG.error("event=MUSIC_PERSISTENCE_WORKER_INTERRUPTED");
+        } finally {
+            synchronized (persistenceSignal) {
+                if (Thread.currentThread() == persistenceWorker) persistenceWorker = null;
+            }
+        }
+    }
+
+    private boolean awaitPersistenceRequest() throws InterruptedException {
+        synchronized (persistenceSignal) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (persistenceOpen && !persistenceRequested) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    persistenceWorker = null;
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(persistenceSignal, remaining);
+            }
+            boolean requested = persistenceRequested;
+            persistenceRequested = false;
+            return requested;
+        }
+    }
+
+    private void persistGuild(long guildId, GuildMusicData data) {
+        synchronized (persistenceIo) {
+            GuildSnapshot snapshot;
+            synchronized (data) {
+                if (data.revision == data.attemptedRevision) return;
+                snapshot = new GuildSnapshot(data);
+                data.executingRevision = snapshot.revision();
+            }
+            boolean persisted = persistSnapshot(guildId, snapshot);
+            synchronized (data) {
+                data.attemptedRevision = snapshot.revision();
+                data.executingRevision = 0;
+                if (persisted) data.persistedRevision = snapshot.revision();
+                data.notifyAll();
+                if (data.released && data.revision == data.persistedRevision) cache.remove(guildId, data);
+            }
+        }
+    }
+
+    public boolean stopPersistence(Duration timeout) {
+        Thread worker;
+        synchronized (persistenceSignal) {
+            persistenceOpen = false;
+            worker = persistenceWorker;
+            persistenceSignal.notifyAll();
+        }
+        boolean stopped = worker == null;
+        if (worker != null) {
+            try {
+                stopped = worker.join(timeout);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        int pending = 0;
+        int executing = 0;
+        int failed = 0;
+        for (GuildMusicData data : cache.values()) {
+            synchronized (data) {
+                if (data.executingRevision != 0) executing++;
+                if (data.revision > Math.max(data.executingRevision, data.attemptedRevision)) pending++;
+                if (data.attemptedRevision > data.persistedRevision) failed++;
+            }
+        }
+        if (!stopped || pending + executing + failed != 0) {
+            LOG.error("event=MUSIC_PERSISTENCE_SHUTDOWN_INCOMPLETE pendingGuilds={} executingGuilds={} failedGuilds={}",
+                    pending, executing, failed);
+            return false;
+        }
+        return true;
+    }
+
+    private boolean persistSnapshot(long guildId, GuildSnapshot snapshot) {
+        long started = System.nanoTime();
+        Path staged = null;
+        boolean committed = false;
+        try {
+            staged = Files.createTempFile(dir, guildId + "-", ".yml.tmp");
+            writeYaml(guildId, snapshot, staged);
+            if (sqliteStore != null) {
+                writeSqliteSnapshot(guildId, snapshot);
+                committed = true;
+            }
+            Files.move(staged, file(guildId), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            LOG.debug("event=MUSIC_PERSISTENCE_COMPLETED guildId={} revision={} transactionStatus={} totalMs={}",
+                    guildId, snapshot.revision(), committed ? "COMMITTED" : "NOT_APPLICABLE",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
+            String status = committed ? "COMMITTED" : failure instanceof CompletionException
+                    ? transactionStatus(cause) : "NOT_ADMITTED";
+            LOG.error("event=MUSIC_PERSISTENCE_FAILED guildId={} revision={} transactionStatus={} failureCategory={} exception={}",
+                    guildId, snapshot.revision(), status, failureCategory(cause), cause.getClass().getSimpleName());
+            return false;
+        } finally {
+            if (staged != null) {
+                try {
+                    Files.deleteIfExists(staged);
+                } catch (IOException failure) {
+                    LOG.warn("event=MUSIC_PERSISTENCE_TEMP_CLEANUP_FAILED guildId={} revision={}", guildId, snapshot.revision());
+                }
+            }
+        }
+    }
+
+    private void writeSqliteSnapshot(long guildId, GuildSnapshot snapshot) {
+        for (int retry = 0; ; retry++) {
+            try {
+                sqliteStore.replaceGuildData(guildId, snapshot).join();
+                return;
+            } catch (CompletionException failure) {
+                if (!(failure.getCause() instanceof SqliteDatabase.WriteAdmissionException rejection)
+                        || !rejection.queueFull() || retry == ADMISSION_BACKOFF_MS.length) throw failure;
+                LOG.warn("event=MUSIC_PERSISTENCE_BACKPRESSURE guildId={} revision={} retryCount={}",
+                        guildId, snapshot.revision(), retry + 1);
+                try {
+                    Thread.sleep(ADMISSION_BACKOFF_MS[retry]);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    private static String transactionStatus(Throwable failure) {
+        if (failure instanceof SqliteDatabase.WriteAdmissionException) return "NOT_ADMITTED";
+        return failure.getSuppressed().length == 0 ? "FAILED" : "UNKNOWN";
+    }
+
+    private static String failureCategory(Throwable failure) {
+        if (failure instanceof SqliteDatabase.WriteAdmissionException rejected) {
+            return rejected.queueFull() ? "QUEUE_FULL" : "DATABASE_CLOSED";
+        }
+        if (failure instanceof SQLException sql) {
+            return switch (sql.getErrorCode() & 0xff) {
+                case 5 -> "SQLITE_BUSY";
+                case 6 -> "SQLITE_LOCKED";
+                case 9 -> "SQLITE_INTERRUPT";
+                case 10 -> "SQLITE_IOERR";
+                case 13 -> "SQLITE_FULL";
+                default -> sql.getSuppressed().length == 0 ? "SQLITE_TRANSACTION" : "ROLLBACK_UNCONFIRMED";
+            };
+        }
+        return failure instanceof IOException ? "YAML_IO" : "SNAPSHOT_WRITE";
+    }
+
+    private void writeYaml(long guildId, GuildSnapshot data, Path staged) throws IOException {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("guildId", String.valueOf(guildId));
         root.put("volume", clampVolume(data.volume));
@@ -985,7 +1312,7 @@ public class MusicDataService {
 
         if (sqliteStore == null) {
             List<Map<String, Object>> playlists = new ArrayList<>();
-            for (PlaylistData playlist : data.playlists.values()) {
+            for (PlaylistSnapshot playlist : data.playlists.values()) {
                 if (playlist == null || playlist.name == null || playlist.name.isBlank()
                         || playlist.tracks == null || playlist.tracks.isEmpty()) {
                     continue;
@@ -1010,9 +1337,8 @@ public class MusicDataService {
         options.setPrettyFlow(true);
         options.setIndent(2);
         Yaml yaml = new Yaml(options);
-        try (Writer writer = Files.newBufferedWriter(file)) {
+        try (Writer writer = Files.newBufferedWriter(staged)) {
             yaml.dump(root, writer);
-        } catch (Exception ignored) {
         }
     }
 
@@ -1460,14 +1786,8 @@ public class MusicDataService {
             return new GuildPayload(history, playlists, requesterCounts, requesterLastPlayedAt);
         }
 
-        private void replaceGuildData(long guildId,
-                                      List<PlaybackEntry> history,
-                                      Map<String, PlaylistData> playlists,
-                                      Map<Long, Integer> requesterCounts,
-                                      Map<Long, Long> requesterLastPlayedAt) throws SQLException {
-            Map<Long, Integer> safeRequesterCounts = requesterCounts == null ? Map.of() : requesterCounts;
-            Map<Long, Long> safeRequesterLastPlayedAt = requesterLastPlayedAt == null ? Map.of() : requesterLastPlayedAt;
-            database.write("music-data", "replaceGuildData", Priority.NORMAL, connection -> {
+        private CompletableFuture<Void> replaceGuildData(long guildId, GuildSnapshot snapshot) {
+            return database.submit("music-data", "replaceGuildData", Priority.NORMAL, connection -> {
                 try (PreparedStatement deleteHistory = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_BY_GUILD);
                      PreparedStatement deletePlaylists = connection.prepareStatement(SQL_DELETE_USER_PLAYLISTS_BY_GUILD);
                      PreparedStatement deleteRequester = connection.prepareStatement(SQL_DELETE_REQUESTER_STATS_BY_GUILD)) {
@@ -1481,7 +1801,7 @@ public class MusicDataService {
 
                 try (PreparedStatement insertHistory = connection.prepareStatement(SQL_INSERT_PLAY_HISTORY)) {
                     int index = 0;
-                    for (PlaybackEntry entry : history) {
+                    for (PlaybackEntry entry : snapshot.history()) {
                         if (entry == null) {
                             continue;
                         }
@@ -1502,9 +1822,9 @@ public class MusicDataService {
                 }
 
                 try (PreparedStatement insertPlaylists = connection.prepareStatement(SQL_INSERT_USER_PLAYLISTS)) {
-                    for (Map.Entry<String, PlaylistData> entry : playlists.entrySet()) {
+                    for (Map.Entry<String, PlaylistSnapshot> entry : snapshot.playlists().entrySet()) {
                         String normalized = normalizePlaylistName(entry.getKey());
-                        PlaylistData playlist = entry.getValue();
+                        PlaylistSnapshot playlist = entry.getValue();
                         if (normalized.isBlank() || playlist == null || playlist.tracks == null || playlist.tracks.isEmpty()) {
                             continue;
                         }
@@ -1521,13 +1841,13 @@ public class MusicDataService {
                 }
 
                 try (PreparedStatement insertRequester = connection.prepareStatement(SQL_INSERT_REQUESTER_STATS)) {
-                    for (Map.Entry<Long, Integer> entry : safeRequesterCounts.entrySet()) {
+                    for (Map.Entry<Long, Integer> entry : snapshot.requesterCounts().entrySet()) {
                         Long requesterId = entry.getKey();
                         Integer playCount = entry.getValue();
                         if (requesterId == null || requesterId <= 0L || playCount == null || playCount <= 0) {
                             continue;
                         }
-                        long lastPlayedAt = Math.max(0L, safeRequesterLastPlayedAt.getOrDefault(requesterId, 0L));
+                        long lastPlayedAt = Math.max(0L, snapshot.requesterLastPlayedAt().getOrDefault(requesterId, 0L));
                         insertRequester.setLong(1, guildId);
                         insertRequester.setLong(2, requesterId);
                         insertRequester.setInt(3, playCount);
@@ -1541,13 +1861,13 @@ public class MusicDataService {
             });
         }
 
-        private int deletePlayHistoryOlderThan(long cutoffMillis) throws SQLException {
-            return database.write("music-data", "deletePlayHistoryOlderThan", Priority.NORMAL, connection -> {
+        private int deletePlayHistoryOlderThan(long cutoffMillis) {
+            return database.submit("music-data", "deletePlayHistoryOlderThan", Priority.NORMAL, connection -> {
                 try (PreparedStatement statement = connection.prepareStatement(SQL_DELETE_PLAY_HISTORY_OLDER_THAN)) {
                     statement.setLong(1, cutoffMillis);
                     return statement.executeUpdate();
                 }
-            });
+            }).join();
         }
 
         private String buildTracksYaml(List<PlaybackEntry> tracks) {
