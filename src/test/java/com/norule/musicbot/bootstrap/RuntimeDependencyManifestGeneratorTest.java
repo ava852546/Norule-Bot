@@ -21,14 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RuntimeDependencyManifestGeneratorTest {
     private static final List<LibdaveChecksum> LIBDAVE_CHECKSUMS = List.of(
             new LibdaveChecksum("adapter-jda",
-                    "f38dbec72772e95cdf5043bb521525c934a132db9fb7fbbba049a23d6475ae66",
-                    "96453b0fac28e42e1d85b95e46156525854f838476472afed31e10b49626ae20"),
+                    "d4396348142f75f8a6043d077c130ffa587d6224ef6d947572a9aadf6773b42b",
+                    "f38dbec72772e95cdf5043bb521525c934a132db9fb7fbbba049a23d6475ae66"),
             new LibdaveChecksum("api",
-                    "7e50019da94dbb8e03a0089c45afc47af99b740c1a768a1a8fe1e25bb2ffe75e",
-                    "656b2ccf72d433f84242a5ed55436d6724247daf29e4cd306c612cde0fdbea91"),
+                    "50c46b31527378837da11f0d017dabf6abbde9ac6e427cec40a39cba0cdaf78d",
+                    "7e50019da94dbb8e03a0089c45afc47af99b740c1a768a1a8fe1e25bb2ffe75e"),
             new LibdaveChecksum("impl-jni",
-                    "3218f7474f5b770ce03c53f6d17d44ebdecd3073dbac693e2b2142b46d561af1",
-                    "09262cd11096e874023a130f2de41abb915508d6c483e687c0f18859b5642c2e"));
+                    "3db8d9a63fc25cf5612a8e0250df3765049867f11853a7ea6aa6e1adaa2c0ce2",
+                    "3218f7474f5b770ce03c53f6d17d44ebdecd3073dbac693e2b2142b46d561af1"));
 
     @TempDir
     Path tempDir;
@@ -135,7 +135,7 @@ class RuntimeDependencyManifestGeneratorTest {
                             new HashSet<>()));
             IOException wrongContent = assertThrows(IOException.class,
                     () -> RuntimeDependencyManifestGenerator.validateCentralLibdaveArtifact(
-                            artifact(checksum.artifactId(), RuntimeRepository.MAVEN_CENTRAL, checksum.lavalink()),
+                            artifact(checksum.artifactId(), RuntimeRepository.MAVEN_CENTRAL, checksum.previousCentral()),
                             new HashSet<>()));
 
             assertTrue(wrongRepository.getMessage().contains("does not match the Maven Central release"));
@@ -150,7 +150,7 @@ class RuntimeDependencyManifestGeneratorTest {
             RuntimeDependencyBootstrap.DependencyArtifact artifact = artifact(
                     checksum.artifactId(), RuntimeRepository.MAVEN_CENTRAL, checksum.central());
             String expected = "https://repo.maven.apache.org/maven2/moe/kyokobot/libdave/"
-                    + checksum.artifactId() + "/0.1.2/" + checksum.artifactId() + "-0.1.2.jar";
+                    + checksum.artifactId() + "/0.2.0/" + checksum.artifactId() + "-0.2.0.jar";
 
             assertEquals(expected, artifact.repository().baseUrl() + "/"
                     + RuntimeDependencyBootstrap.toRelativeArtifactPath(artifact));
@@ -168,9 +168,9 @@ class RuntimeDependencyManifestGeneratorTest {
     private static RuntimeDependencyBootstrap.DependencyArtifact artifact(
             String artifactId, RuntimeRepository repository, String checksum) {
         return new RuntimeDependencyBootstrap.DependencyArtifact(
-                "moe.kyokobot.libdave", artifactId, "0.1.2", "", "jar", repository, checksum);
+                "moe.kyokobot.libdave", artifactId, "0.2.0", "", "jar", repository, checksum);
     }
 
-    private record LibdaveChecksum(String artifactId, String central, String lavalink) {
+    private record LibdaveChecksum(String artifactId, String central, String previousCentral) {
     }
 }

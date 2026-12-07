@@ -26,12 +26,12 @@
         <lavaplayer.version>2.2.7</lavaplayer.version>
         <youtube.source.version>1.18.2</youtube.source.version>
         <lavasrc.version>4.8.3</lavasrc.version>
-        <bilibili.source.version>1.0.6</bilibili.source.version>
-        <libdave.java.version>0.1.2</libdave.java.version>
-        <libdave.natives.version>0.1.3</libdave.natives.version>
+        <bilibili.source.version>1.0.7</bilibili.source.version>
+        <libdave.java.version>0.2.0</libdave.java.version>
+        <libdave.natives.version>0.2.0</libdave.natives.version>
         <snakeyaml.version>2.7</snakeyaml.version>
-        <slf4j.version>2.0.17</slf4j.version>
-        <logback.version>1.6.6</logback.version>
+        <slf4j.version>2.0.20</slf4j.version>
+        <logback.version>1.6.8</logback.version>
     </properties>
 
     <repositories>
@@ -73,6 +73,16 @@
             </snapshots>
         </repository>
     </repositories>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>${slf4j.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
