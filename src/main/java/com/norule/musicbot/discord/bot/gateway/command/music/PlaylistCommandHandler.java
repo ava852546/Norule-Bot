@@ -49,7 +49,7 @@ public final class PlaylistCommandHandler implements AutoCloseable {
     private final Map<String, PlaylistViewRequest> playlistViewRequests = new ConcurrentHashMap<>();
     private final Map<String, PlaylistTrackRemoveRequest> playlistTrackRemoveRequests = new ConcurrentHashMap<>();
     public PlaylistCommandHandler(MusicCommandService owner, MusicPanelController panelController) {
-        this(owner, panelController, new PlaylistInteractionWork(owner.scheduler(), java.time.Clock.systemUTC()));
+        this(owner, panelController, new PlaylistInteractionWork(owner.scheduler()));
     }
 
     PlaylistCommandHandler(MusicCommandService owner, MusicPanelController panelController, PlaylistInteractionWork interactionWork) {
@@ -689,31 +689,67 @@ public final class PlaylistCommandHandler implements AutoCloseable {
     }
     public void handlePlaylistAutocomplete(CommandAutoCompleteInteractionEvent event) {
         long createdAt = event.getTimeCreated().toInstant().toEpochMilli();
+        var timing = com.norule.musicbot.discord.bot.gateway.InteractionTiming.current(event, System.currentTimeMillis());
+        if (timing.eventAgeNowMs() >= 2500) {
+            logAutocomplete(timing, timing.localDeadlineStage(), 0, false);
+            return;
+        }
         if (!interactionWork.claim(event.getIdLong(), createdAt, event.isAcknowledged())) return;
         String sub = event.getSubcommandName();
         String focused = event.getFocusedOption().getValue().toLowerCase(Locale.ROOT).trim();
         long guildId = event.getGuild() == null ? 0L : event.getGuild().getIdLong();
-        long startedAt = System.currentTimeMillis();
-        long budget = Math.min(1200, createdAt + 1800 - startedAt);
+        var member = event.getMember();
+        if (guildId == 0 || member == null || "import".equals(sub) || timing.eventAgeNowMs() >= 2000) {
+            replyAutocomplete(event, timing, List.of());
+            return;
+        }
+        Long ownerFilter = autocompleteOwnerFilter(sub, event.getUser().getIdLong(),
+                "delete".equals(sub) && member.hasPermission(Permission.MANAGE_SERVER));
+        var cached = owner.musicService().cachedPlaylists(guildId);
+        long budget = Math.min(cached == null ? 200 : 5, 2000 - timing.eventAgeNowMs());
+        long searchDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0, budget));
+        if (cached != null) {
+            timing.started();
+            var choices = playlistChoices(cached, focused, ownerFilter, searchDeadline);
+            timing.completed();
+            replyAutocomplete(event, timing, choices);
+            return;
+        }
+        timing.queued();
         interactionWork.autocomplete(() -> {
-            if (guildId == 0 || "import".equals(sub)) return List.<Command.Choice>of();
-            return playlistChoices(owner.musicService().listPlaylists(guildId), focused);
-        }, budget).whenComplete((choices, failure) -> {
-            long submittedAt = System.currentTimeMillis();
-            if (failure != null || submittedAt - startedAt >= Math.max(0, budget)) {
-                LOGGER.warn("event=DISCORD_AUTOCOMPLETE_DEGRADED command=playlist processingMs={} reason={}",
-                        submittedAt - startedAt, failure == null ? "QUERY_BUDGET_EXHAUSTED" : "QUERY_FAILED");
+            timing.started();
+            try {
+                return playlistChoices(owner.musicService().listPlaylists(guildId), focused, ownerFilter, searchDeadline);
+            } finally {
+                timing.completed();
             }
-            if (submittedAt >= createdAt + 2500 || event.isAcknowledged()) return;
-            event.replyChoices(failure == null ? choices : List.of()).deadline(createdAt + 2800)
-                    .queue(ignored -> logAck("AUTOCOMPLETE", createdAt, startedAt, submittedAt, null),
-                            error -> logAck("AUTOCOMPLETE", createdAt, startedAt, submittedAt, error));
+        }, budget).whenComplete((choices, failure) -> {
+            String degraded = failure != null ? "QUERY_FAILED" : null;
+            if (degraded == null && System.nanoTime() - searchDeadline >= 0 && !timing.handlerCompleted()) {
+                degraded = timing.handlerStarted() ? "DATABASE_TIMEOUT" : "EXECUTOR_QUEUE_TIMEOUT";
+            }
+            if (degraded != null) LOGGER.debug("event=DISCORD_AUTOCOMPLETE_DEGRADED command=playlist failureStage={}{}",
+                    degraded, timing.fields());
+            replyAutocomplete(event, timing, failure == null ? choices : List.of());
         });
     }
 
+    static Long autocompleteOwnerFilter(String subcommand, long userId, boolean canManage) {
+        boolean ownOnly = "remove-track".equals(subcommand) || "add".equals(subcommand)
+                || ("delete".equals(subcommand) && !canManage);
+        return ownOnly ? userId : null;
+    }
+
     static List<Command.Choice> playlistChoices(List<MusicDataService.PlaylistSummary> playlists, String focused) {
+        return playlistChoices(playlists, focused, null, 0);
+    }
+
+    static List<Command.Choice> playlistChoices(List<MusicDataService.PlaylistSummary> playlists, String focused,
+                                                Long ownerFilter, long deadlineNanos) {
         List<Command.Choice> choices = new ArrayList<>();
         for (MusicDataService.PlaylistSummary playlist : playlists) {
+            if (deadlineNanos != 0 && System.nanoTime() - deadlineNanos >= 0) break;
+            if (ownerFilter != null && playlist.ownerId() != null && !ownerFilter.equals(playlist.ownerId())) continue;
             String label = playlist.name() + " (" + playlist.trackCount() + ")";
             if (!focused.isBlank() && !label.toLowerCase(Locale.ROOT).contains(focused)) continue;
             choices.add(new Command.Choice(DiscordEmbedSanitizer.truncate(label, 100), playlist.name()));
@@ -722,21 +758,46 @@ public final class PlaylistCommandHandler implements AutoCloseable {
         return choices;
     }
 
-    private static void logAck(String type, long createdAt, long receivedAt, long submittedAt, Throwable failure) {
-        long now = System.currentTimeMillis();
-        if (failure == null) {
-            LOGGER.debug("event=DISCORD_INTERACTION_ACK command=playlist interactionType={} processingMs={} gatewayDelayMs={} queueWaitMs=-1 restRoundTripMs={} ackLatencyMs={} result=SUCCESS",
-                    type, submittedAt - receivedAt, receivedAt - createdAt, now - submittedAt, now - createdAt);
-        } else {
-            int code = failure instanceof net.dv8tion.jda.api.exceptions.ErrorResponseException response
-                    ? response.getErrorCode() : 0;
-            // Callback arrival time does not prove when Discord received the request.
-            String reason = submittedAt - createdAt >= 3000 ? "ACK_TIMEOUT"
-                    : code == 40060 ? "ALREADY_ACKNOWLEDGED"
-                    : failure instanceof java.util.concurrent.TimeoutException ? "LOCAL_ACK_DEADLINE_EXCEEDED" : "UNKNOWN";
-            LOGGER.warn("event=DISCORD_INTERACTION_FAILED command=playlist interactionType={} errorCode={} reason={} processingMs={} queueWaitMs=-1 ackLatencyMs={}",
-                    type, code, reason, submittedAt - receivedAt, now - createdAt);
+    private static final com.norule.musicbot.domain.monitoring.LatencyHistogram AUTOCOMPLETE_ACK =
+            new com.norule.musicbot.domain.monitoring.LatencyHistogram();
+
+    public static com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample autocompleteAckLatency() {
+        return AUTOCOMPLETE_ACK.sample();
+    }
+
+    private static void replyAutocomplete(CommandAutoCompleteInteractionEvent event,
+                                          com.norule.musicbot.discord.bot.gateway.InteractionTiming timing, List<Command.Choice> choices) {
+        long age = timing.eventAgeNowMs();
+        if (event.isAcknowledged()) return;
+        if (age >= 2500) {
+            logAutocomplete(timing, timing.localDeadlineStage(), 0, false);
+            return;
         }
+        try {
+            var reply = event.replyChoices(age >= 2000 ? List.of() : choices);
+            timing.submitted();
+            reply.deadline(System.currentTimeMillis() + Math.min(2800, 2800 - age))
+                    .queue(ignored -> {
+                        timing.ackCompleted();
+                        logAutocomplete(timing, "NONE", 0, true);
+                    }, failure -> {
+                        timing.ackCompleted();
+                        int code = DeferredInteractionResponse.discordErrorCode(failure);
+                        logAutocomplete(timing, DeferredInteractionResponse.ackFailureStage(failure, timing), code, false);
+                    });
+        } catch (RuntimeException failure) {
+            timing.release();
+            logAutocomplete(timing, "ACK_SUBMISSION_FAILED", 0, false);
+        }
+    }
+
+    private static void logAutocomplete(com.norule.musicbot.discord.bot.gateway.InteractionTiming timing,
+                                         String stage, int code, boolean success) {
+        if (success) AUTOCOMPLETE_ACK.record(timing.eventAgeNowMs());
+        var log = success ? LOGGER.atDebug() : LOGGER.atWarn();
+        log.addArgument(success ? "DISCORD_INTERACTION_ACK" : "DISCORD_INTERACTION_FAILED")
+                .addArgument(code).addArgument(stage).addArgument(timing::fields)
+                .log("event={} command=playlist interactionType=AUTOCOMPLETE errorCode={} failureStage={}{}");
     }
 
     @Override

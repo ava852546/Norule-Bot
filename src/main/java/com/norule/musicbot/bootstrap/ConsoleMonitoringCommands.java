@@ -1,12 +1,10 @@
 package com.norule.musicbot.bootstrap;
 
-import com.norule.musicbot.discord.bot.gateway.listener.MusicCommandListener;
 import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Counts;
 import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Counter;
 import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Period;
 import com.norule.musicbot.domain.music.MusicPlayerService;
 import com.norule.musicbot.i18n.I18nService;
-import net.dv8tion.jda.api.JDA;
 
 import java.lang.management.ManagementFactory;
 import java.util.Comparator;
@@ -18,12 +16,13 @@ import java.util.function.Consumer;
 final class ConsoleMonitoringCommands {
     private ConsoleMonitoringCommands() { }
 
-    static boolean handle(String command, GatewayMonitoringRuntime runtime, MusicPlayerService player, JDA jda,
-                          MusicCommandListener discord, I18nService i18n, String lang, Consumer<String> print) {
+    static boolean handle(String command, GatewayMonitoringRuntime runtime, MusicPlayerService player,
+                          I18nService i18n, String lang, Consumer<String> print) {
         String[] parts = command.split(" ");
         if ("health".equals(command)) {
             print.accept(i18n.t(lang, "monitoring.health"));
             var health = runtime.lastHealth();
+            print.accept(runtime.healthStatus());
             if (health.isEmpty()) print.accept(i18n.t(lang, "monitoring.no_data"));
             health.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
                 var value = entry.getValue();
@@ -50,29 +49,26 @@ final class ConsoleMonitoringCommands {
                     print.accept(entry.getKey() + " " + summarize(entry.getValue(), noData)));
             snapshot.backends().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry ->
                     print.accept(entry.getKey() + " " + entry.getValue()));
-            print.accept("droppedEvents=" + snapshot.droppedEvents());
+            print.accept("droppedEvents=" + snapshot.droppedEvents() + " recentWindowTruncated=" + snapshot.recentWindowTruncated());
             return true;
         }
         return switch (command) {
             case "stats system" -> {
                 print.accept(i18n.t(lang, "monitoring.system"));
                 print.accept("uptimeMs=" + ManagementFactory.getRuntimeMXBean().getUptime());
-                print.accept(runtime.lastJvm() == null ? i18n.t(lang, "monitoring.no_data") : runtime.lastJvm().toString());
-                print.accept(player.musicResources().toString());
+                print.accept(runtime.jvmStatus());
+                print.accept(runtime.musicStatus());
                 print.accept(runtime.musicThreads().toString());
                 yield true;
             }
             case "stats discord" -> {
                 print.accept(i18n.t(lang, "monitoring.discord"));
-                print.accept(runtime.discord(jda, discord).toString());
-                print.accept(discord.panelRuntimeMetrics().toString());
+                runtime.discordStatus().forEach(print);
                 yield true;
             }
             case "stats sqlite" -> {
                 print.accept(i18n.t(lang, "monitoring.sqlite"));
-                var databases = runtime.lastSqlite();
-                if (databases.isEmpty()) print.accept(i18n.t(lang, "monitoring.no_data"));
-                databases.forEach(database -> print.accept(database.toString()));
+                print.accept(runtime.sqliteStatus());
                 yield true;
             }
             default -> false;
@@ -87,12 +83,16 @@ final class ConsoleMonitoringCommands {
                 .sorted(Map.Entry.<String, Long>comparingByValue(Comparator.reverseOrder()).thenComparing(Map.Entry.comparingByKey()))
                 .limit(5).toList();
         return "counts=" + counts.counters() + " playback=" + percentage(counts.finalRate(), noData)
+                + " startupDecisions=" + decided
                 + " firstPlayback=" + percentage(rate(counts.count(Counter.FIRST_PLAYED), decided), noData)
                 + " metadata=" + percentage(rate(counts.count(Counter.METADATA_READY), metadata), noData)
                 + " stream=" + percentage(rate(counts.count(Counter.STREAM_READY), streams), noData)
                 + " fallback=" + percentage(counts.rate(Counter.FALLBACK_PLAYED, Counter.FALLBACK), noData)
                 + " retry=" + percentage(counts.rate(Counter.RETRY_PLAYED, Counter.RETRY), noData)
                 + " averageStartupMs=" + counts.averageStartupMs() + " p95StartupMs=" + counts.p95StartupMs()
+                + " p50StartupMs=" + counts.p50StartupMs() + " p99StartupMs=" + counts.p99StartupMs()
+                + " startupSamples=" + counts.startupSamples() + " smallSample=" + counts.smallSample()
+                + " percentileMethod=" + counts.percentileMethod()
                 + " errors=" + topErrors + " affectedGuildsAtLeast=" + counts.affectedGuildsLowerBound();
     }
 

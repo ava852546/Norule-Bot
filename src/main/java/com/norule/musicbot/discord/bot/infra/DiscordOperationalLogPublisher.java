@@ -207,16 +207,17 @@ public final class DiscordOperationalLogPublisher implements AutoCloseable {
                 .addField("CPU", "Process CPU: " + cpu(s.processCpu()) + "\nSystem CPU: " + cpu(s.systemCpu()), true)
                 .addField("Memory", "Heap Used: " + mib(s.heapUsed()) + "\nHeap Committed: " + mib(s.heapCommitted())
                         + "\nHeap Max: " + mib(s.heapMax()) + "\nNon-Heap Used: " + mib(s.nonHeapUsed()), false)
-                .addField("Garbage Collection", "GC Collections: " + s.gcCollections() + "\nCollection Time: "
-                        + s.gcCollectionMillis() + " ms\nPause Count: " + (s.pauseAvailable() ? s.pauseCount() : "N/A")
+                .addField("Garbage Collection", "GC Collections: " + (s.gcCollections() == null ? "N/A" : s.gcCollections())
+                        + "\nCollection Time: " + (s.gcCollectionMillis() == null ? "N/A" : s.gcCollectionMillis() + " ms")
+                        + "\nPause Count: " + (s.pauseAvailable() ? s.pauseCount() : "N/A")
                         + "\nTotal Pause: " + pause(s.pauseAvailable(), s.pauseTotalMillis())
                         + "\nMax Pause: " + pause(s.pauseAvailable(), s.pauseMaxMillis()), true)
                 .addField("Threads", "Live: " + s.liveThreads() + "\nDaemon: " + s.daemonThreads()
                         + "\nPeak: " + s.peakThreads() + states, true).build();
     }
 
-    private static String cpu(double value) { return value < 0 || !Double.isFinite(value) ? "N/A" : String.format(Locale.ROOT, "%.2f%%", value * 100); }
-    private static String mib(long value) { return value < 0 ? "N/A" : String.format(Locale.ROOT, "%.2f MiB", value / 1048576.0); }
+    private static String cpu(Double value) { return value == null || value < 0 || !Double.isFinite(value) ? "N/A" : String.format(Locale.ROOT, "%.2f%%", value * 100); }
+    private static String mib(Long value) { return value == null || value < 0 ? "N/A" : String.format(Locale.ROOT, "%.2f MiB", value / 1048576.0); }
     private static String pause(boolean available, double millis) { return available ? String.format(Locale.ROOT, "%.2f ms", millis) : "N/A"; }
 
     static MessageEmbed voiceEmbed(VoiceAutoLeaveEvent e) {

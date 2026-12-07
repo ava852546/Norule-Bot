@@ -1,7 +1,10 @@
 package com.norule.musicbot.domain.music;
 
+import com.norule.musicbot.domain.monitoring.LatencyHistogram;
+
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.EnumMap;
@@ -20,10 +23,12 @@ public final class MusicPlaybackMetrics {
         SOUNDCLOUD, BANDCAMP, VIMEO, TWITCH, BEAM, NICO, LOCAL, SPOTIFY_PREVIEW, GETYARN, YANDEX_MUSIC }
 
     public enum Stage { HTTP, AUTHENTICATION, METADATA, STREAM, CIPHER, CDN, PLAYBACK }
+    public enum RequestOrigin { SLASH_COMMAND, MUSIC_PANEL, PREFIX_COMMAND, PLAYLIST_LOAD, AUTOPLAY, OTHER }
 
     public enum Counter {
         REQUESTED, METADATA_READY, METADATA_FAILED, STREAM_READY, STREAM_FAILED, FIRST_PLAYED, PLAYED, FAILED,
-        INTERRUPTED, CANCELLED, SKIPPED, FALLBACK, FALLBACK_PLAYED, RETRY, RETRY_PLAYED, BACKEND_OK, BACKEND_FAILED
+        INTERRUPTED, CANCELLED, SKIPPED, FALLBACK, FALLBACK_PLAYED, RETRY, RETRY_PLAYED, BACKEND_OK, BACKEND_FAILED,
+        QUEUED, COMPLETED, ENTRY_REQUESTED, TERMINATED_FAILED
     }
 
     public enum Period {
@@ -48,6 +53,8 @@ public final class MusicPlaybackMetrics {
     private static final long[] LATENCY_MS = {25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000, 120_000};
     private static final int MAX_ERROR_CATEGORIES = 96;
     private static final int GUILD_BITS = 256;
+    private static final long ONE_HOUR_MILLIS = 3_600_000;
+    private static final int RECENT_EVENT_LIMIT = 32_768;
     private final Clock clock;
     private final ArrayBlockingQueue<Event> pending;
     private final LongAdder dropped = new LongAdder();
@@ -55,6 +62,8 @@ public final class MusicPlaybackMetrics {
     private final EnumMap<Backend, Series> backends = new EnumMap<>(Backend.class);
     private final EnumMap<Backend, HealthHistory> health = new EnumMap<>(Backend.class);
     private final EnumMap<Backend, java.util.function.BooleanSupplier> configured = new EnumMap<>(Backend.class);
+    private final ArrayDeque<Event> recent = new ArrayDeque<>();
+    private long lastRecentEvictionAt = Long.MIN_VALUE;
 
     public MusicPlaybackMetrics() { this(Clock.systemUTC(), 16_384); }
 
@@ -71,10 +80,12 @@ public final class MusicPlaybackMetrics {
     }
 
     public record Outcome(Instant at, String requestId, long guildId, Source source, Backend backend,
-                          Counter result, int retries, int fallbacks, long durationMs) { }
+                          Counter result, int retries, int fallbacks, long durationMs, RequestOrigin requestOrigin,
+                          Source resolvedSource, String batchId, String trackId, String correlationId) { }
 
     public record Counts(Map<Counter, Long> counters, Map<String, Long> errors, Long averageStartupMs,
-                         Long p95StartupMs, int affectedGuildsLowerBound, long startupSamples) {
+                         Long p95StartupMs, int affectedGuildsLowerBound, long startupSamples, Long p50StartupMs,
+                         Long p99StartupMs, boolean smallSample, String percentileMethod) {
         public long count(Counter counter) { return counters.getOrDefault(counter, 0L); }
         public Double rate(Counter numerator, Counter denominator) {
             long total = count(denominator);
@@ -86,7 +97,8 @@ public final class MusicPlaybackMetrics {
         }
     }
 
-    public record Snapshot(Map<Source, Counts> sources, Map<Backend, Counts> backends, long droppedEvents) { }
+    public record Snapshot(Map<Source, Counts> sources, Map<Backend, Counts> backends, long droppedEvents,
+                           boolean recentWindowTruncated) { }
 
     public record StageHealth(long successes, long failures, Instant lastSuccess, Instant lastFailure, String lastCategory) { }
 
@@ -114,7 +126,8 @@ public final class MusicPlaybackMetrics {
     public synchronized void restoreHours(java.util.List<Hour> rows) {
         long now = Math.floorDiv(clock.millis(), 3_600_000);
         for (Hour row : rows) {
-            if (row.tick > now || row.tick <= now - 720 || row.counters.length != Counter.values().length
+            if (row.tick > now || row.tick <= now - 720 || row.counters.length < Counter.QUEUED.ordinal()
+                    || row.counters.length > Counter.values().length
                     || row.histogram.length != LATENCY_MS.length + 1 || row.guildSketch.length > GUILD_BITS / Long.SIZE
                     || row.errors.size() > MAX_ERROR_CATEGORIES + 1) continue;
             String key = row.dimension;
@@ -132,21 +145,30 @@ public final class MusicPlaybackMetrics {
     }
 
     public Request begin(Source source, long guild, String requestId) {
-        return new Request(source, guild, requestId == null ? UUID.randomUUID().toString() : requestId);
+        return begin(source, guild, requestId, RequestOrigin.OTHER, null, null);
+    }
+
+    public Request begin(Source source, long guild, String requestId, RequestOrigin origin, String batchId, String correlationId) {
+        String id = requestId == null ? UUID.randomUUID().toString() : requestId;
+        return new Request(source, guild, id, origin, batchId, correlationId == null ? id : correlationId,
+                origin == RequestOrigin.PLAYLIST_LOAD ? Counter.ENTRY_REQUESTED : Counter.REQUESTED);
     }
 
     public final class Request {
         private final Source source;
         private final long guild;
         private final String requestId;
+        private final RequestOrigin origin;
+        private final String batchId;
+        private final String correlationId;
+        private final String trackId = UUID.randomUUID().toString();
         private final long requestedAt = clock.millis();
         private boolean attached;
         private boolean metadataResolved;
         private boolean streamResolved;
         private boolean played;
-        private boolean failed;
-        private boolean cancelled;
-        private boolean skipped;
+        private boolean queued;
+        private Counter terminal;
         private boolean interrupted;
         private int retries;
         private int metadataRetries;
@@ -154,38 +176,58 @@ public final class MusicPlaybackMetrics {
         private int fallbacks;
         private long startupAt = -1;
         private Backend backend;
+        private Source resolvedSource;
+        private Backend frameBackend;
+        private String lastError;
 
-        private Request(Source source, long guild, String requestId) {
+        private Request(Source source, long guild, String requestId, RequestOrigin origin, String batchId,
+                        String correlationId, Counter initialCounter) {
             this.source = source;
             this.guild = guild;
             this.requestId = requestId;
-            count(Counter.REQUESTED);
+            this.origin = origin;
+            this.batchId = batchId;
+            this.correlationId = correlationId;
+            if (initialCounter != null) count(initialCounter);
         }
 
         public String id() { return requestId; }
+        public String correlationId() { return correlationId; }
+        public String trackId() { return trackId; }
         public Source source() { return source; }
         public long durationMillis() { return Math.max(0, clock.millis() - requestedAt); }
         public synchronized Backend backend() { return backend; }
         public synchronized int retries() { return retries; }
         public synchronized boolean hadFallback() { return fallbacks > 0; }
-        public synchronized boolean fallbackPending() { return !done() && fallbacks > fallbackFrame; }
+        public synchronized boolean fallbackPending() { return terminal == null && fallbacks > fallbackFrame; }
 
-        /** A multi-track URL is one submission. Its first accepted track supplies the playback outcome. */
         public synchronized boolean attach() {
             if (attached || done()) return false;
             attached = true;
             return true;
         }
 
+        /** Extra tracks and repeats retain their origin without incrementing the user's request. */
+        public Request nextTrack() {
+            return new Request(source, guild, requestId, origin, batchId, correlationId, null);
+        }
+
+        public synchronized void queued() {
+            if (!queued && terminal == null) {
+                queued = true;
+                count(Counter.QUEUED);
+            }
+        }
+
         public synchronized void metadata(Backend service, boolean success) {
-            if (metadataResolved || cancelled) return;
+            if (metadataResolved || terminal != null) return;
             metadataResolved = true;
             count(success ? Counter.METADATA_READY : Counter.METADATA_FAILED);
             if (success) observe(service, Stage.METADATA, null, guild);
         }
 
         public synchronized void attempt(Backend actualBackend) {
-            if (cancelled || skipped || failed) return;
+            if (terminal != null) return;
             if (startupAt < 0) startupAt = clock.millis();
             backend = actualBackend;
         }
@@ -198,11 +240,21 @@ public final class MusicPlaybackMetrics {
         }
 
         public synchronized void stagePassed(Backend service, Stage stage) {
-            if (!cancelled && !skipped && !failed) observe(service, stage, null, guild);
+            if (terminal == null) observe(service, stage, null, guild);
         }
 
         public synchronized void audioFrame(Backend actualBackend) {
-            if (cancelled || skipped || failed) return;
+            if (terminal != null || (played && frameBackend == actualBackend
+                    && retryFrame == retries && fallbackFrame == fallbacks)) return;
+            frameBackend = actualBackend;
+            resolvedSource = switch (actualBackend) {
+                case COMPANION, YOUTUBE_SOURCE -> Source.YOUTUBE;
+                case BILIBILI_CDN -> Source.BILIBILI;
+                case SPOTIFY_PREVIEW -> Source.SPOTIFY;
+                case DIRECT_HTTP -> Source.DIRECT_HTTP;
+                case null, default -> source;
+            };
+            attempt(actualBackend);
             observe(actualBackend, Stage.PLAYBACK, null, guild);
             if (actualBackend == Backend.YOUTUBE_SOURCE) observe(actualBackend, Stage.STREAM, null, guild);
             if (played) {
@@ -217,7 +269,7 @@ public final class MusicPlaybackMetrics {
             if (retries == 0 && fallbacks == 0) count(Counter.FIRST_PLAYED);
             long now = clock.millis();
             long latency = Math.max(0, now - startupAt);
-            enqueue(new Event(requestedAt, source, null, Counter.PLAYED, null, null, 0, latency,
+            enqueue(new Event(now, source, null, Counter.PLAYED, null, null, 0, latency,
                     outcome(Counter.PLAYED, now), 0));
             enqueue(new Event(now, null, actualBackend, Counter.PLAYED, null, null, 0, latency));
         }
@@ -229,21 +281,21 @@ public final class MusicPlaybackMetrics {
         private void finishFallback() { fallbackFrame = fallbacks; count(Counter.FALLBACK_PLAYED); }
 
         public synchronized void retry(int attempt) {
-            if (cancelled || skipped || failed || attempt <= metadataRetries) return;
+            if (terminal != null || attempt <= metadataRetries) return;
             metadataRetries = attempt;
             retries++;
             count(Counter.RETRY);
         }
 
         public synchronized void playbackRetry(int attempt) {
-            if (cancelled || skipped || failed || attempt <= playbackRetries) return;
+            if (terminal != null || attempt <= playbackRetries) return;
             playbackRetries = attempt;
             retries++;
             count(Counter.RETRY);
         }
 
         public synchronized void fallback() {
-            if (cancelled || skipped || failed) return;
+            if (terminal != null) return;
             fallbacks++;
             count(Counter.FALLBACK);
         }
@@ -253,7 +305,11 @@ public final class MusicPlaybackMetrics {
         }
 
         public synchronized void error(Backend service, Stage stage, String category, boolean affectsHealth, String itemId) {
-            if (cancelled || skipped) return;
+            if (terminal == Counter.CANCELLED || terminal == Counter.SKIPPED || terminal == Counter.COMPLETED
+                    || service == null) return;
+            String identity = service + ":" + stage + ":" + category + ":" + fingerprint(itemId) + ":" + retries + ":" + fallbacks;
+            if (identity.equals(lastError)) return;
+            lastError = identity;
             enqueue(new Event(clock.millis(), source, null, null, null, category, guild, -1));
             enqueue(new Event(clock.millis(), null, service, Counter.BACKEND_FAILED, affectsHealth ? stage : null,
                     category, guild, -1, null, fingerprint(itemId)));
@@ -264,36 +320,40 @@ public final class MusicPlaybackMetrics {
         }
 
         public synchronized void failure() {
-            if (done()) return;
-            failed = true;
+            if (terminal != null) return;
+            if (played) {
+                terminate(Counter.TERMINATED_FAILED);
+                return;
+            }
             if (attached && !streamResolved) count(Counter.STREAM_FAILED);
-            countOutcome(Counter.FAILED);
+            terminate(Counter.FAILED);
         }
 
         public synchronized void cancel(boolean skip) {
-            if (failed || cancelled || skipped) return;
-            if (skip) {
-                skipped = true;
-                countOutcome(Counter.SKIPPED);
-            } else {
-                cancelled = true;
-                countOutcome(Counter.CANCELLED);
-            }
+            terminate(skip ? Counter.SKIPPED : Counter.CANCELLED);
         }
 
-        private boolean done() { return played || failed || cancelled || skipped; }
+        public synchronized void completed() {
+            if (played) terminate(Counter.COMPLETED);
+            else failure();
+        }
+
+        private boolean done() { return played || terminal != null; }
 
         private void count(Counter counter) {
-            enqueue(new Event(requestedAt, source, null, counter, null, null, 0, -1));
+            enqueue(new Event(clock.millis(), source, null, counter, null, null, 0, -1));
         }
 
-        private void countOutcome(Counter counter) {
-            enqueue(new Event(requestedAt, source, null, counter, null, null, 0, -1, outcome(counter, clock.millis()), 0));
+        private void terminate(Counter counter) {
+            if (terminal != null) return;
+            terminal = counter;
+            long now = clock.millis();
+            enqueue(new Event(now, source, null, counter, null, null, 0, -1, outcome(counter, now), 0));
         }
 
         private Outcome outcome(Counter result, long now) {
             return new Outcome(Instant.ofEpochMilli(now), requestId, guild, source, backend, result, retries,
-                    fallbacks, Math.max(0, now - requestedAt));
+                    fallbacks, Math.max(0, now - requestedAt), origin, resolvedSource, batchId, trackId, correlationId);
         }
     }
 
@@ -315,6 +375,7 @@ public final class MusicPlaybackMetrics {
 
     public synchronized java.util.List<Outcome> collect() {
         long now = clock.millis();
+        while (!recent.isEmpty() && recent.getFirst().at < now - ONE_HOUR_MILLIS) recent.removeFirst();
         int batchSize = pending.size();
         var outcomes = new java.util.ArrayList<Outcome>();
         for (int i = 0; i < batchSize; i++) {
@@ -324,6 +385,13 @@ public final class MusicPlaybackMetrics {
             if (event.backend != null) backends.computeIfAbsent(event.backend, ignored -> new Series()).add(event, now);
             if (event.stage != null) health.computeIfAbsent(event.backend, ignored -> new HealthHistory()).add(event);
             if (event.outcome != null) outcomes.add(event.outcome);
+            if (event.at >= now - ONE_HOUR_MILLIS) {
+                if (recent.size() == RECENT_EVENT_LIMIT) {
+                    lastRecentEvictionAt = Math.max(lastRecentEvictionAt, recent.removeFirst().at);
+                }
+                recent.addLast(new Event(event.at, event.source, event.backend, event.counter, null, event.category,
+                        event.guild, event.latency));
+            }
         }
         return outcomes;
     }
@@ -332,9 +400,22 @@ public final class MusicPlaybackMetrics {
         long now = clock.millis();
         var sourceCounts = new EnumMap<Source, Counts>(Source.class);
         var backendCounts = new EnumMap<Backend, Counts>(Backend.class);
+        if (period == Period.MINUTES_5 || period == Period.HOUR_1) {
+            long cutoff = now - (period == Period.MINUTES_5 ? 300_000 : ONE_HOUR_MILLIS);
+            var sourceWindow = new EnumMap<Source, Aggregate>(Source.class);
+            var backendWindow = new EnumMap<Backend, Aggregate>(Backend.class);
+            for (Event event : recent) {
+                if (event.at < cutoff || event.at > now) continue;
+                if (event.source != null) sourceWindow.computeIfAbsent(event.source, ignored -> new Aggregate()).add(event);
+                if (event.backend != null) backendWindow.computeIfAbsent(event.backend, ignored -> new Aggregate()).add(event);
+            }
+            sourceWindow.forEach((source, aggregate) -> sourceCounts.put(source, aggregate.freeze()));
+            backendWindow.forEach((backend, aggregate) -> backendCounts.put(backend, aggregate.freeze()));
+            return new Snapshot(Map.copyOf(sourceCounts), Map.copyOf(backendCounts), dropped.sum(), lastRecentEvictionAt >= cutoff);
+        }
         sources.forEach((source, series) -> sourceCounts.put(source, series.read(period, now)));
         backends.forEach((backend, series) -> backendCounts.put(backend, series.read(period, now)));
-        return new Snapshot(Map.copyOf(sourceCounts), Map.copyOf(backendCounts), dropped.sum());
+        return new Snapshot(Map.copyOf(sourceCounts), Map.copyOf(backendCounts), dropped.sum(), false);
     }
 
     public synchronized Map<Backend, Health> evaluateHealth(Map<Backend, Boolean> enabled) {
@@ -355,12 +436,10 @@ public final class MusicPlaybackMetrics {
 
     private static final class Series {
         private final Aggregate lifetime = new Aggregate();
-        private final Bucket[] minutes = new Bucket[60];
         private final Bucket[] hours = new Bucket[30 * 24];
 
         private void add(Event event, long now) {
             lifetime.add(event);
-            add(minutes, event, now, 60_000);
             add(hours, event, now, 3_600_000);
         }
 
@@ -376,12 +455,10 @@ public final class MusicPlaybackMetrics {
         private Counts read(Period period, long now) {
             if (period == Period.SINCE_START) return lifetime.freeze();
             return switch (period) {
-                case MINUTES_5 -> merge(minutes, now, 60_000, 5);
-                case HOUR_1 -> merge(minutes, now, 60_000, 60);
                 case HOURS_24 -> merge(hours, now, 3_600_000, 24);
                 case DAYS_7 -> merge(hours, now, 3_600_000, 7 * 24);
                 case DAYS_30 -> merge(hours, now, 3_600_000, 30 * 24);
-                case SINCE_START -> throw new IllegalStateException();
+                case MINUTES_5, HOUR_1, SINCE_START -> throw new IllegalStateException();
             };
         }
 
@@ -417,7 +494,7 @@ public final class MusicPlaybackMetrics {
         private Aggregate() { }
 
         private Aggregate(Hour row) {
-            System.arraycopy(row.counters, 0, counts, 0, counts.length);
+            System.arraycopy(row.counters, 0, counts, 0, row.counters.length);
             System.arraycopy(row.histogram, 0, latencyHistogram, 0, latencyHistogram.length);
             errors.putAll(row.errors);
             guilds.or(BitSet.valueOf(row.guildSketch));
@@ -460,17 +537,12 @@ public final class MusicPlaybackMetrics {
                 if (value > 0) counters.put(counter, value);
             }
             return new Counts(Map.copyOf(counters), Map.copyOf(errors),
-                    latencySamples == 0 ? null : latencyTotal / latencySamples, p95(), guilds.cardinality(), latencySamples);
+                    latencySamples == 0 ? null : latencyTotal / latencySamples, percentile(95), guilds.cardinality(),
+                    latencySamples, percentile(50), percentile(99), latencySamples > 0 && latencySamples < 20, "BUCKET_UPPER_BOUND");
         }
 
-        private Long p95() {
-            if (latencySamples == 0) return null;
-            long rank = latencySamples - latencySamples / 20;
-            for (int i = 0; i < LATENCY_MS.length; i++) {
-                rank -= latencyHistogram[i];
-                if (rank <= 0) return LATENCY_MS[i];
-            }
-            return Long.MAX_VALUE;
+        private Long percentile(int percent) {
+            return LatencyHistogram.bucketUpperBound(LATENCY_MS, latencyHistogram, latencySamples, percent);
         }
     }
 

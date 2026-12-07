@@ -31,26 +31,32 @@ public final class InteractionRouter {
     }
 
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
+        InteractionTiming.routed();
         slashOps.handle(event);
     }
 
     public void onCommandAutoCompleteInteraction(CommandAutoCompleteInteractionEvent event) {
+        InteractionTiming.routed();
         autoCompleteOps.handle(event);
     }
 
     public void onStringSelectInteraction(StringSelectInteractionEvent event) {
+        InteractionTiming.routed();
         selectOps.handleString(event);
     }
 
     public void onModalInteraction(ModalInteractionEvent event) {
+        InteractionTiming.routed();
         modalOps.handle(event);
     }
 
     public void onButtonInteraction(ButtonInteractionEvent event) {
+        InteractionTiming.routed();
         buttonOps.handle(event);
     }
 
     public void onEntitySelectInteraction(EntitySelectInteractionEvent event) {
+        InteractionTiming.routed();
         selectOps.handleEntity(event);
     }
 }

@@ -39,6 +39,26 @@ class MusicDataServiceHistoryTest {
         assertFalse(service.wasRecentlyPlayed(1L, entry("Unplayed song"), 10));
     }
 
+    @Test
+    void playlistLookupCacheReflectsSqliteMutationsAndGuildRelease() {
+        var service = new MusicDataService(tempDir, null, null, null, tempDir.resolve("cache-test.db"));
+        try {
+            assertEquals(null, service.cachedPlaylists(1));
+            service.savePlaylist(1, "One", List.of(entry("A"), entry("B")), 5L, "owner");
+            assertEquals(2, service.cachedPlaylists(1).getFirst().trackCount());
+            assertEquals(null, service.cachedPlaylists(2));
+            service.removePlaylistTrack(1, "One", 1, 5L);
+            assertEquals(1, service.cachedPlaylists(1).getFirst().trackCount());
+            service.deletePlaylist(1, "One", 5L);
+            assertTrue(service.cachedPlaylists(1).isEmpty());
+            service.release(1);
+            assertEquals(null, service.cachedPlaylists(1));
+            assertTrue(service.listPlaylists(1).isEmpty());
+        } finally {
+            assertTrue(service.stopPersistence(java.time.Duration.ofSeconds(5)));
+        }
+    }
+
     private MusicDataService.PlaybackEntry entry(String title) {
         return new MusicDataService.PlaybackEntry(System.currentTimeMillis(), title, "Fixture Artist",
                 "youtube", "", "", 180_000L, null, "");

@@ -156,7 +156,8 @@ class MusicPanelLifecycleTest {
                 if (!simulatedLoads) throw new AssertionError("Unexpected network search");
                 success.accept(List.of(searchTrack));
             }
-            @Override public void loadAndPlay(Guild guild, Consumer<String> reply, String input, Long userId, String userName) {
+            @Override public void loadAndPlay(Guild guild, Consumer<String> reply, String input, Long userId, String userName,
+                                              String requestSource) {
                 if (!simulatedLoads) throw new AssertionError("Unexpected network load");
                 loadCalls++; loaded = reply;
             }

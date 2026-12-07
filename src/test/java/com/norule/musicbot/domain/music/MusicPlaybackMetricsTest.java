@@ -22,6 +22,63 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class MusicPlaybackMetricsTest {
     @Test
+    void reportsOneTerminalOutcomePerTrackAndPreservesBatchAttribution() {
+        var metrics = new MusicPlaybackMetrics(new TestClock(), 128);
+        var first = metrics.begin(Source.SPOTIFY, 1, "request", MusicPlaybackMetrics.RequestOrigin.PLAYLIST_LOAD,
+                "batch", "batch:0");
+        var next = first.nextTrack();
+        first.attach();
+        first.queued();
+        first.queued();
+        first.audioFrame(Backend.COMPANION);
+        first.audioFrame(Backend.COMPANION);
+        first.completed();
+        first.cancel(false);
+        next.attach();
+        next.queued();
+        next.cancel(true);
+        next.failure();
+        var outcomes = metrics.collect();
+        assertEquals(java.util.List.of(Counter.PLAYED, Counter.COMPLETED, Counter.SKIPPED),
+                outcomes.stream().map(MusicPlaybackMetrics.Outcome::result).toList());
+        assertEquals("batch", outcomes.getFirst().batchId());
+        assertEquals("request", outcomes.getFirst().requestId());
+        assertEquals(Source.SPOTIFY, outcomes.getFirst().source());
+        assertEquals(Source.YOUTUBE, outcomes.getFirst().resolvedSource());
+        assertEquals(Backend.COMPANION, outcomes.getFirst().backend());
+        assertEquals(outcomes.get(0).trackId(), outcomes.get(1).trackId());
+        assertNotEquals(outcomes.get(0).trackId(), outcomes.get(2).trackId());
+        var counts = metrics.snapshot(Period.HOUR_1).sources().get(Source.SPOTIFY);
+        assertEquals(1, counts.count(Counter.ENTRY_REQUESTED));
+        assertEquals(0, counts.count(Counter.REQUESTED));
+        assertEquals(2, counts.count(Counter.QUEUED));
+        assertEquals(1, counts.count(Counter.COMPLETED));
+        assertEquals(0, counts.count(Counter.FAILED));
+    }
+
+    @Test
+    void hourWindowUsesEventTimeAndKeepsTheCutoffMillisecond() {
+        var clock = new TestClock();
+        var metrics = new MusicPlaybackMetrics(clock, 128);
+        var request = metrics.begin(Source.YOUTUBE, 12, null);
+        request.attach();
+        request.queued();
+        metrics.collect();
+        clock.advance(Duration.ofHours(1));
+        assertEquals(1, metrics.snapshot(Period.HOUR_1).sources().get(Source.YOUTUBE).count(Counter.QUEUED));
+        clock.advance(Duration.ofMillis(1));
+        assertTrue(metrics.snapshot(Period.HOUR_1).sources().isEmpty());
+        request.audioFrame(Backend.YOUTUBE_SOURCE);
+        metrics.collect();
+        var counts = metrics.snapshot(Period.HOUR_1).sources().get(Source.YOUTUBE);
+        assertEquals(1, counts.count(Counter.PLAYED));
+        assertEquals(0, counts.count(Counter.QUEUED));
+        assertTrue(counts.smallSample());
+        assertEquals(counts.p95StartupMs(), counts.p99StartupMs());
+        assertEquals("BUCKET_UPPER_BOUND", counts.percentileMethod());
+    }
+
+    @Test
     void separatesRequestSourceFromBackendAndRequiresAFrameForFinalSuccess() {
         var clock = new TestClock();
         var metrics = new MusicPlaybackMetrics(clock, 128);

@@ -20,14 +20,22 @@ public final class LatencyHistogram {
     public Sample sample() {
         long[] buckets = Arrays.stream(counts).mapToLong(LongAdder::sum).toArray();
         long total = Arrays.stream(buckets).sum();
-        if (total == 0) return new Sample(0, null, null);
-        long rank = total - total / 20;
-        for (int i = 0; i < BOUNDS.length; i++) {
-            rank -= buckets[i];
-            if (rank <= 0) return new Sample(total, millis.sum() / total, BOUNDS[i]);
-        }
-        return new Sample(total, millis.sum() / total, Long.MAX_VALUE);
+        return new Sample(total, total == 0 ? null : millis.sum() / total,
+                bucketUpperBound(BOUNDS, buckets, total, 95), bucketUpperBound(BOUNDS, buckets, total, 50),
+                bucketUpperBound(BOUNDS, buckets, total, 99), total > 0 && total < 20, "BUCKET_UPPER_BOUND");
     }
 
-    public record Sample(long count, Long averageMs, Long p95Ms) { }
+    public static Long bucketUpperBound(long[] bounds, long[] buckets, long total, int percentile) {
+        if (total == 0) return null;
+        int complement = 100 - percentile;
+        long rank = total - ((total / 100) * complement + (total % 100) * complement / 100);
+        for (int i = 0; i < bounds.length; i++) {
+            rank -= buckets[i];
+            if (rank <= 0) return bounds[i];
+        }
+        return null; // Open-ended last bucket.
+    }
+
+    public record Sample(long count, Long averageMs, Long p95Ms, Long p50Ms, Long p99Ms,
+                         boolean smallSample, String percentileMethod) { }
 }

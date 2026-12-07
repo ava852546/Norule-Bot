@@ -32,27 +32,27 @@ public final class InteractionGateway {
     }
 
     public void onSlash(SlashCommandInteractionEvent event) {
-        slashFlow.run(event);
+        InteractionTiming.receive(event, () -> slashFlow.run(event));
     }
 
     public void onButton(ButtonInteractionEvent event) {
-        buttonFlow.run(event);
+        InteractionTiming.receive(event, () -> buttonFlow.run(event));
     }
 
     public void onModal(ModalInteractionEvent event) {
-        modalFlow.run(event);
+        InteractionTiming.receive(event, () -> modalFlow.run(event));
     }
 
     public void onStringSelect(StringSelectInteractionEvent event) {
-        selectFlow.runString(event);
+        InteractionTiming.receive(event, () -> selectFlow.runString(event));
     }
 
     public void onEntitySelect(EntitySelectInteractionEvent event) {
-        selectFlow.runEntity(event);
+        InteractionTiming.receive(event, () -> selectFlow.runEntity(event));
     }
 
     public void onAutoComplete(CommandAutoCompleteInteractionEvent event) {
-        autoCompleteFlow.run(event);
+        InteractionTiming.receive(event, () -> autoCompleteFlow.run(event));
     }
 }
 

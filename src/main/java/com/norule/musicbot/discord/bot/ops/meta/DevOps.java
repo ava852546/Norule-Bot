@@ -17,6 +17,10 @@ public final class DevOps {
         devService.reloadRuntimeConfig(newConfig);
     }
 
+    public void bindResourceMonitoring(java.util.function.Supplier<com.norule.musicbot.domain.monitoring.JvmResourceSample> sample) {
+        devService.bindResourceMonitoring(sample);
+    }
+
     public boolean handleMessage(MessageReceivedEvent event) {
         String raw = event.getMessage().getContentRaw();
         if (!devService.isDeveloperCommand(raw)) {

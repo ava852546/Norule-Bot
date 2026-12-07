@@ -250,6 +250,10 @@ public class MusicCommandListener extends ListenerAdapter {
         gateway.onSlash(event);
     }
 
+    public void bindResourceMonitoring(java.util.function.Supplier<com.norule.musicbot.domain.monitoring.JvmResourceSample> sample) {
+        devOps.bindResourceMonitoring(sample);
+    }
+
     @Override
     public void onCommandAutoCompleteInteraction(CommandAutoCompleteInteractionEvent event) {
         gateway.onAutoComplete(event);

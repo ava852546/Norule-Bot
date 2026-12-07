@@ -316,6 +316,7 @@ public final class RuntimeBootstrap {
 
         GatewayMonitoringRuntime monitoring = new GatewayMonitoringRuntime(config.getDiscord().getMonitoring(), baseDir, config.getDiscord().getLogging());
         GATEWAY_MONITORING.set(monitoring);
+        musicCommandListener.bindResourceMonitoring(monitoring::currentJvmSample);
         JDA jda;
         try {
             jda = new DiscordLoginRetryExecutor().execute(() -> {
@@ -547,26 +548,34 @@ public final class RuntimeBootstrap {
 
     private static void installConsoleShutdownListener(ConsoleRuntimeContext context) {
         Thread listener = new Thread(() -> {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8))) {
                 logInfo("[NoRule] Console commands ready: help | reload | stop | health | stats music | stats system | stats discord | stats sqlite");
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    String command = normalizeConsoleCommand(line);
-                    if (!command.isBlank()) {
-                        boolean shutdownRequested = SHUTDOWN_COMMANDS.contains(command);
-                        handleConsoleCommand(command, context);
-                        if (shutdownRequested) {
-                            break;
-                        }
-                    }
-                }
-                logInfo("[NoRule] Console command listener stopped (stdin closed).");
-            } catch (Exception exception) {
-                logWarn("[NoRule] Console command listener failed: " + exception.getMessage(), exception);
+                readConsoleCommands(reader, command -> handleConsoleCommand(command, context));
+                logInfo("[NoRule] Console command listener stopped.");
+            } catch (java.io.InterruptedIOException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (IOException failure) {
+                logWarn("[NoRule] Console input failed", failure);
             }
         }, "ConsoleShutdownListener");
         listener.setDaemon(true);
         listener.start();
+    }
+
+    static void readConsoleCommands(BufferedReader reader, java.util.function.Consumer<String> dispatch) throws IOException {
+        while (!Thread.currentThread().isInterrupted()) {
+            String line = reader.readLine();
+            if (line == null) return;
+            String command = normalizeConsoleCommand(line);
+            if (command.isBlank()) continue;
+            try {
+                dispatch.accept(command);
+            } catch (RuntimeException failure) {
+                logWarn("[NoRule] Console command failed (" + failure.getClass().getSimpleName() + ")", failure);
+                continue;
+            }
+            if (SHUTDOWN_COMMANDS.contains(command)) return;
+        }
     }
 
     private static void handleConsoleCommand(String command, ConsoleRuntimeContext context) {
@@ -585,7 +594,7 @@ public final class RuntimeBootstrap {
         }
         var monitoring = GATEWAY_MONITORING.get();
         if (monitoring != null && ConsoleMonitoringCommands.handle(command, monitoring, context.playerService(),
-                context.jda(), context.musicCommandListener(), I18N_SERVICE.get(), context.language(), RuntimeBootstrap::logInfo)) return;
+                I18N_SERVICE.get(), context.language(), RuntimeBootstrap::logInfo)) return;
         if (handleClearCommand(command, context)) {
             return;
         }
@@ -1410,7 +1419,7 @@ public final class RuntimeBootstrap {
         }
     }
 
-    private static final class TeeOutputStream extends OutputStream {
+    static final class TeeOutputStream extends OutputStream {
         private final OutputStream primary;
         private final Charset charset;
         private final boolean prettyStackTraces;
@@ -1423,7 +1432,7 @@ public final class RuntimeBootstrap {
         private int keptStackFrames = 0;
         private int suppressedStackFrames = 0;
 
-        private TeeOutputStream(OutputStream primary, Charset charset) {
+        TeeOutputStream(OutputStream primary, Charset charset) {
             this.primary = primary;
             this.charset = charset == null ? StandardCharsets.UTF_8 : charset;
             this.prettyStackTraces = !"false".equalsIgnoreCase(System.getProperty("norule.prettyStackTraces", "true"));

@@ -40,7 +40,7 @@ public record TrackLoadContext(
 
     public TrackLoadContext withObservation(Request request) {
         return new TrackLoadContext(originalInput, resolvedIdentifier, sourceName, requesterId, requesterName,
-                recoveryAttempts, recoveryResumePosition, request.id(), failures, guildId, request.id(), batchId, requestSource, request);
+                recoveryAttempts, recoveryResumePosition, request.correlationId(), failures, guildId, request.id(), batchId, requestSource, request);
     }
     public TrackLoadContext(String originalInput, String resolvedIdentifier, String sourceName,
                             Long requesterId, String requesterName, int recoveryAttempts,

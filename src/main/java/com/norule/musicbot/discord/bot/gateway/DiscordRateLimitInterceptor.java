@@ -173,7 +173,13 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
             attempt = source == null ? 0 : confirmed ? ++source.attempts : ++source.routeAttempts;
         }
         long startedAt = System.nanoTime();
-        Response response = chain.proceed(request);
+        var interaction = InteractionTiming.httpStarted(path);
+        Response response;
+        try {
+            response = chain.proceed(request);
+        } finally {
+            if (interaction != null) interaction.httpCompleted();
+        }
         long httpMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
         if (source != null && "MUSIC_PANEL_REFRESH".equals(source.feature)) {
             LOGGER.debug("[NoRule] panel.http attempt={} queueWaitMs={} httpMs={} status={}", attemptId,
@@ -218,7 +224,8 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     private synchronized void log(Response response, String path, Source source, int attempt, long attemptId, long retryMs,
                                   boolean confirmed) {
         long now = System.nanoTime();
-        String warningKey = response.request().method() + " " + path + " " + (source == null ? "UNKNOWN" : source.feature)
+        String resource = path.startsWith("/interactions/") ? routeTemplate(path) : path;
+        String warningKey = response.request().method() + " " + resource + " " + (source == null ? "UNKNOWN" : source.feature)
                 + " " + confirmed;
         if (now < nextWarnings.getOrDefault(warningKey, now)) {
             suppressed.merge(warningKey, 1, Integer::sum);

@@ -7,6 +7,7 @@ import com.norule.musicbot.ShortUrlService;
 import com.norule.musicbot.config.domain.RuntimeConfigSnapshot;
 import com.norule.musicbot.discord.bot.gateway.component.ComponentIds;
 import com.norule.musicbot.domain.discord.DiscordEmbedSanitizer;
+import com.norule.musicbot.domain.monitoring.JvmResourceSample;
 import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
@@ -26,28 +27,25 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.management.OperatingSystemMXBean;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.function.IntSupplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.function.Supplier;
 
 public final class DevService {
     public static final String DEV_COMMAND_PREFIX = "&dev";
     public static final String DEV_GUILDS_BUTTON_PREFIX = "dev:guilds:";
     public static final String DEV_INFO_REFRESH_BUTTON_PREFIX = "dev:info:refresh:";
     private static final int DEV_GUILDS_PAGE_SIZE = 10;
-    private static final Pattern PROC_STATUS_KB_PATTERN = Pattern.compile("^(\\d+)\\s*kB$");
 
     private final IntSupplier activePlaybackGuildCountSupplier;
     private final ShortUrlService shortUrlService;
     private Function<String, CompletableFuture<String>> musicPanelCommand;
     private volatile RuntimeConfigSnapshot runtimeConfig;
+    private volatile Supplier<JvmResourceSample> resourceSample = () -> null;
     private Function<String, CompletableFuture<EmbedBuilder>> musicInfoCommand;
     public void setMusicInfoCommand(Function<String, CompletableFuture<EmbedBuilder>> command) { musicInfoCommand = command; }
     private final Instant startedAt = Instant.now();
@@ -69,6 +67,10 @@ public final class DevService {
             return;
         }
         this.runtimeConfig = newConfig;
+    }
+
+    public void bindResourceMonitoring(Supplier<JvmResourceSample> sample) {
+        resourceSample = sample;
     }
 
     public void setMusicPanelCommand(Function<String, CompletableFuture<String>> command) {
@@ -218,7 +220,7 @@ public final class DevService {
                 .addField("Guilds", "`" + guildCount + "`", true)
                 .addField("Members", "`" + totalMembers + "`", true)
                 .addField("Playing Guilds", "`" + activePlaybackGuildCountSupplier.getAsInt() + "`", true)
-                .addField("Memory", "`RSS " + memory.rssUsedMb + " MB / Limit " + memory.limitLabel() + "`", false)
+                .addField("Memory", "`RSS " + memory.rss() + " / Container Limit " + memory.limit() + "`", false)
                 .addField("Heap", "`" + memory.heapUsedMb + " / " + memory.heapMaxMb + " MB`", true)
                 .addField("CPU", "`" + developerCpuInfo() + "`", false);
     }
@@ -228,107 +230,21 @@ public final class DevService {
         long heapUsedBytes = runtime.totalMemory() - runtime.freeMemory();
         long heapMaxBytes = runtime.maxMemory();
 
-        Long cgroupLimitBytes = readFirstCgroupBytes(List.of(
-                "/sys/fs/cgroup/memory.max",
-                "/sys/fs/cgroup/memory/memory.limit_in_bytes"
-        ));
-        Long cgroupUsageBytes = readFirstCgroupBytes(List.of(
-                "/sys/fs/cgroup/memory.current",
-                "/sys/fs/cgroup/memory/memory.usage_in_bytes"
-        ));
-        Long processRssBytes = readProcessRssBytes();
-        long rssBytes = processRssBytes != null
-                ? processRssBytes
-                : (cgroupUsageBytes != null ? cgroupUsageBytes : heapUsedBytes);
-
-        if (cgroupLimitBytes != null) {
-            return new MemoryView(
-                    bytesToMb(rssBytes),
-                    bytesToMb(cgroupLimitBytes),
-                    bytesToMb(heapUsedBytes),
-                    bytesToMb(heapMaxBytes)
-            );
-        }
-        return new MemoryView(
-                bytesToMb(rssBytes),
-                -1L,
-                bytesToMb(heapUsedBytes),
-                bytesToMb(heapMaxBytes)
-        );
+        var sample = resourceSample.get();
+        return new MemoryView(memoryLabel(sample == null ? null : sample.processRssBytes()),
+                memoryLabel(sample == null ? null : sample.containerMemoryLimitBytes()),
+                bytesToMb(heapUsedBytes), bytesToMb(heapMaxBytes));
     }
 
-    private Long readFirstCgroupBytes(List<String> paths) {
-        for (String rawPath : paths) {
-            Long value = readCgroupBytes(rawPath);
-            if (value != null) {
-                return value;
-            }
-        }
-        return null;
-    }
-
-    private Long readCgroupBytes(String rawPath) {
-        try {
-            String value = Files.readString(Path.of(rawPath)).trim();
-            if (value.isBlank() || "max".equalsIgnoreCase(value)) {
-                return null;
-            }
-            long bytes = Long.parseLong(value);
-            if (bytes <= 0L) {
-                return null;
-            }
-            // cgroup v1 often uses near-LONG_MAX for "unlimited"
-            if (bytes >= 0x7fff_ffff_fff0_0000L) {
-                return null;
-            }
-            return bytes;
-        } catch (IOException | RuntimeException ignored) {
-            return null;
-        }
+    private String memoryLabel(Long value) {
+        return value == null ? "n/a" : bytesToMb(value) + " MB";
     }
 
     private long bytesToMb(long bytes) {
         return Math.max(0L, bytes / 1024L / 1024L);
     }
 
-    private Long readProcessRssBytes() {
-        Path status = Path.of("/proc/self/status");
-        try {
-            for (String line : Files.readAllLines(status)) {
-                if (!line.startsWith("VmRSS:")) {
-                    continue;
-                }
-                String raw = line.substring("VmRSS:".length()).trim();
-                Matcher matcher = PROC_STATUS_KB_PATTERN.matcher(raw);
-                if (!matcher.matches()) {
-                    return null;
-                }
-                long kb = Long.parseLong(matcher.group(1));
-                return kb * 1024L;
-            }
-            return null;
-        } catch (IOException | RuntimeException ignored) {
-            return null;
-        }
-    }
-
-    private static final class MemoryView {
-        private final long rssUsedMb;
-        private final long limitMb;
-        private final long heapUsedMb;
-        private final long heapMaxMb;
-
-        private MemoryView(long rssUsedMb, long limitMb, long heapUsedMb, long heapMaxMb) {
-            this.rssUsedMb = rssUsedMb;
-            this.limitMb = limitMb;
-            this.heapUsedMb = heapUsedMb;
-            this.heapMaxMb = heapMaxMb;
-        }
-
-        private String limitLabel() {
-            return limitMb < 0 ? "n/a" : limitMb + " MB";
-        }
-    }
+    private record MemoryView(String rss, String limit, long heapUsedMb, long heapMaxMb) { }
 
     private void sendDeveloperInfoMessage(MessageReceivedEvent event) {
         event.getChannel().sendMessageEmbeds(developerInfoEmbed(event.getJDA()).build())

@@ -27,6 +27,20 @@ class PlaylistAcknowledgementTest {
         assertEquals("Playlist 39", choices.getFirst().getAsString());
         assertTrue(PlaylistCommandHandler.playlistChoices(summaries, "missing").isEmpty());
     }
+
+    @Test
+    void mutationAutocompleteMatchesOwnerAndModeratorPermissions() {
+        var summaries = java.util.List.of(
+                new com.norule.musicbot.domain.music.MusicDataService.PlaylistSummary("Mine", 1, 0, 1L, ""),
+                new com.norule.musicbot.domain.music.MusicDataService.PlaylistSummary("Theirs", 1, 0, 2L, ""),
+                new com.norule.musicbot.domain.music.MusicDataService.PlaylistSummary("Legacy", 1, 0, null, ""));
+        assertEquals(java.util.List.of("Mine", "Legacy"), PlaylistCommandHandler.playlistChoices(summaries, "",
+                PlaylistCommandHandler.autocompleteOwnerFilter("remove-track", 1, true), 0).stream()
+                .map(choice -> choice.getAsString()).toList());
+        assertEquals(3, PlaylistCommandHandler.playlistChoices(summaries, "",
+                PlaylistCommandHandler.autocompleteOwnerFilter("delete", 1, true), 0).size());
+        assertTrue(PlaylistCommandHandler.playlistChoices(summaries, "", null, System.nanoTime() - 1).isEmpty());
+    }
     @Test
     void slashDefersPrivatelyBeforeAnyOwnerOrDatabaseWorkAndNeverQueuesTwoAcks() {
         try (var timer = Executors.newSingleThreadScheduledExecutor();

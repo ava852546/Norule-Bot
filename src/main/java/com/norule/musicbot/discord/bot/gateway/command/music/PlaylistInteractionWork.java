@@ -15,10 +15,24 @@ final class PlaylistInteractionWork implements AutoCloseable {
     private final ScheduledExecutorService deadlines;
     private final Clock clock;
     private final Map<Long, Long> claimed = new HashMap<>();
+    private final ScheduledExecutorService autocompleteDeadlines;
+
+    PlaylistInteractionWork(ScheduledExecutorService deadlines) {
+        this.deadlines = deadlines;
+        this.clock = Clock.systemUTC();
+        var timer = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "playlist-autocomplete-deadline");
+            thread.setDaemon(true);
+            return thread;
+        });
+        timer.setRemoveOnCancelPolicy(true);
+        autocompleteDeadlines = timer;
+    }
 
     PlaylistInteractionWork(ScheduledExecutorService deadlines, Clock clock) {
         this.deadlines = deadlines;
         this.clock = clock;
+        autocompleteDeadlines = deadlines;
     }
 
     synchronized boolean claim(long id, long createdAt, boolean acknowledged) {
@@ -39,8 +53,12 @@ final class PlaylistInteractionWork implements AutoCloseable {
             result.complete(List.of());
             return result;
         }
-        ScheduledFuture<?> timeout = deadlines.schedule(
-                () -> { result.complete(List.of()); }, budgetMillis, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> timeout;
+        try {
+            timeout = autocompleteDeadlines.schedule(() -> { result.complete(List.of()); }, budgetMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closing) {
+            return CompletableFuture.completedFuture(List.of());
+        }
         FutureTask<Void> task = new FutureTask<>(() -> {
             if (!result.isDone()) {
                 try {
@@ -61,7 +79,7 @@ final class PlaylistInteractionWork implements AutoCloseable {
         try {
             queries.execute(task);
         } catch (RejectedExecutionException overloaded) {
-            LOGGER.warn("event=DISCORD_AUTOCOMPLETE_DEGRADED command=playlist reason=QUERY_POOL_SATURATED");
+            LOGGER.debug("event=DISCORD_AUTOCOMPLETE_DEGRADED command=playlist reason=QUERY_POOL_SATURATED");
             result.complete(List.of());
         }
         return result;
@@ -88,5 +106,6 @@ final class PlaylistInteractionWork implements AutoCloseable {
     public void close() {
         queries.shutdownNow();
         commands.shutdownNow();
+        if (autocompleteDeadlines != deadlines) autocompleteDeadlines.shutdownNow();
     }
 }

@@ -404,7 +404,7 @@ public final class MusicPlaybackCommandHandler {
                 panelController.playQueuedInChannel(guild, panelChannel, mode, diagnosticRequest.source(), panelError);
             }
             panelController.refreshPanel(guild.getIdLong());
-        }, query, member.getIdLong(), member.getEffectiveName());
+        }, query, member.getIdLong(), member.getEffectiveName(), diagnosticRequest.source());
     }
 
     private boolean validatePlayTarget(Guild guild, GuildMessageChannel channel, String source, Event diagnostic,

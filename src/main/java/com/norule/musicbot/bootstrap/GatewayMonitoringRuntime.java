@@ -36,9 +36,16 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     private final DiscordOperationalLogPublisher operationalLogs;
     private final MusicMetricsHistoryStore musicHistory;
     private final JvmResourceMonitor jvm = new JvmResourceMonitor();
-    private volatile JvmResourceSample lastJvm;
-    private volatile List<SqliteDatabase.Metrics> lastSqlite = List.of();
-    private volatile Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> lastHealth = Map.of();
+    private final MonitoringCollector<JvmResourceSample> jvmSamples;
+    private final MonitoringCollector<List<SqliteDatabase.Metrics>> sqliteSamples;
+    private final MonitoringCollector<MusicPlayerService.Resources> music = new MonitoringCollector<>("music.players", 120);
+    private final MonitoringCollector<GatewaySnapshot> gateway = new MonitoringCollector<>("discord.gateway", 120);
+    private final MonitoringCollector<RestSnapshot> rest = new MonitoringCollector<>("discord.rest", 120);
+    private final MonitoringCollector<String> panels = new MonitoringCollector<>("discord.panels", 120);
+    private final MonitoringCollector<Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health>> health =
+            new MonitoringCollector<>("music.backends", 10);
+    private final MonitoringCollector<MusicPlaybackMetrics.Snapshot> musicMetrics = new MonitoringCollector<>("music.sources", 120);
+    private final MonitoringCollector<Boolean> playbackEvents = new MonitoringCollector<>("music.events", 10);
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task, "NoRuleMonitoring");
         // Keep terminal JDA shutdown observable until cleanup or controlled recovery completes.
@@ -55,8 +62,11 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
         recoveryBudget = new GatewayRecoveryBudget(baseDir.resolve("data/monitoring/gateway-recovery.count"),
                 config.maxRecoveryRestarts());
         cooldownSeconds = config.restartCooldownSeconds();
+        long staleAfter = 2L * config.resourceIntervalSeconds();
+        jvmSamples = new MonitoringCollector<>("jvm", staleAfter);
+        sqliteSamples = new MonitoringCollector<>("sqlite", staleAfter);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> sampleResources()),
-                config.resourceIntervalSeconds(), config.resourceIntervalSeconds(), TimeUnit.SECONDS);
+                0, config.resourceIntervalSeconds(), TimeUnit.SECONDS);
     }
 
     GatewayLifecycleListener listener() {
@@ -71,16 +81,27 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
         operationalLogs.connected(jda);
         musicHistory.restore(player.playbackMetrics());
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
-            player.collectPlaybackObservations(false);
-            lastHealth = player.playbackMetrics().evaluateHealth(player.installedMusicBackends());
+            playbackEvents.collect(() -> {
+                player.collectPlaybackObservations(false);
+                return true;
+            }, ignored -> false);
+            health.collect(() -> player.playbackMetrics().evaluateHealth(player.installedMusicBackends()), Map::isEmpty);
         }), 0, 1, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
-            var metrics = player.playbackMetrics().snapshot(MusicPlaybackMetrics.Period.HOUR_1);
-            LOGGER.info("event=MUSIC_METRICS_SAMPLE period=1h sources={} backends={} droppedEvents={}",
-                    metrics.sources(), metrics.backends(), metrics.droppedEvents());
-            LOGGER.info("event=DISCORD_METRICS_SAMPLE gateway={} music={} panels={}",
-                    discord(jda, commands), player.musicResources(), commands.panelRuntimeMetrics());
-        }), 60, 60, TimeUnit.SECONDS);
+            musicMetrics.collect(() -> player.playbackMetrics().snapshot(MusicPlaybackMetrics.Period.HOUR_1),
+                    value -> value.sources().isEmpty() && value.backends().isEmpty());
+            music.collect(player::musicResources, value -> value.players() == 0, value -> {
+                var failure = value.firstFailure();
+                return failure == null ? null : new MonitoringCollector.PartialFailure(value.failedGuilds(),
+                        Long.toString(failure.guildId()), failure.cause());
+            });
+            gateway.collect(() -> gatewaySnapshot(jda), ignored -> false);
+            rest.collect(() -> restSnapshot(commands), ignored -> false);
+            panels.collect(() -> commands.panelRuntimeMetrics().toString(), ignored -> false);
+            LOGGER.info("event=MUSIC_METRICS_SAMPLE period=1h {}", musicMetrics.describe());
+            LOGGER.info("event=DISCORD_METRICS_SAMPLE gateway={} rest={} music={} panels={}",
+                    gateway.describe(), rest.describe(), music.describe(), panels.describe());
+        }), 0, 60, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> saveMusicHistory(player)), 5, 5, TimeUnit.MINUTES);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
             if (monitor.checkOffline(jda.getStatus().name(), jda.getMaxReconnectDelay())) {
@@ -93,32 +114,45 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     void saveMusicHistory(MusicPlayerService player) { musicHistory.save(player.playbackMetrics()); }
 
     private void sampleResources() {
-        lastJvm = jvm.sample();
-        operationalLogs.publish(lastJvm);
-        lastSqlite = SqliteDatabase.metrics();
-        LOGGER.info("event=RUNTIME_METRICS_SAMPLE uptimeMs={} heapUsed={} heapMax={} nonHeapUsed={} "
-                        + "processCpu={} liveThreads={} sqlite={}", ManagementFactory.getRuntimeMXBean().getUptime(),
-                lastJvm.heapUsed(), lastJvm.heapMax(), lastJvm.nonHeapUsed(), lastJvm.processCpu(), lastJvm.liveThreads(), lastSqlite);
+        jvmSamples.collect(jvm::sample, ignored -> false);
+        sqliteSamples.collect(SqliteDatabase::metrics, List::isEmpty);
+        LOGGER.info("event=RUNTIME_METRICS_SAMPLE uptimeMs={} {} {}", ManagementFactory.getRuntimeMXBean().getUptime(),
+                jvmSamples.describe(), sqliteSamples.describe());
+        var sample = jvmSamples.currentValue();
+        if (sample != null) operationalLogs.publish(sample);
     }
 
-    JvmResourceSample lastJvm() { return lastJvm; }
+    String jvmStatus() { return jvmSamples.describe(); }
+    JvmResourceSample currentJvmSample() { return jvmSamples.currentValue(); }
+    String musicStatus() { return music.describe(); }
+    String sqliteStatus() { return sqliteSamples.describe(); }
+    String healthStatus() { return health.describe(); }
+    List<String> discordStatus() { return List.of(gateway.describe(), rest.describe(), panels.describe()); }
     JvmResourceMonitor.MusicThreads musicThreads() { return jvm.musicThreads(); }
-    List<SqliteDatabase.Metrics> lastSqlite() { return lastSqlite; }
-    Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> lastHealth() { return lastHealth; }
+    Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> lastHealth() {
+        var value = health.value();
+        return value == null ? Map.of() : value;
+    }
 
-    DiscordSnapshot discord(JDA jda, MusicCommandListener commands) {
-        var rest = commands.rateLimitInterceptor();
+    private GatewaySnapshot gatewaySnapshot(JDA jda) {
         var gateway = monitor.snapshot();
         Double resumeRate = gateway.completedReconnects() == 0 ? null
                 : (double) gateway.resumedReconnects() / gateway.completedReconnects();
-        return new DiscordSnapshot(jda.getGatewayPing(), jda.getGuildCache().size(), gateway.status(), gateway.reconnects(),
-                gateway.completedReconnects(), gateway.resumedReconnects(), resumeRate, rest.httpAttempts(),
-                rest.rateLimitedAttempts(), DeferredInteractionResponse.ackLatency());
+        return new GatewaySnapshot(jda.getGatewayPing(), jda.getGuildCache().size(), gateway.status(), gateway.reconnects(),
+                gateway.completedReconnects(), gateway.resumedReconnects(), resumeRate);
     }
 
-    record DiscordSnapshot(long pingMs, long guilds, String status, long reconnects, long completedReconnects,
-                           long resumedReconnects, Double resumeRate, long restAttempts, long http429,
-                           LatencyHistogram.Sample ackLatency) { }
+    private RestSnapshot restSnapshot(MusicCommandListener commands) {
+        var interceptor = commands.rateLimitInterceptor();
+        return new RestSnapshot(interceptor.httpAttempts(), interceptor.rateLimitedAttempts(),
+                DeferredInteractionResponse.ackLatency(),
+                com.norule.musicbot.discord.bot.gateway.command.music.PlaylistCommandHandler.autocompleteAckLatency());
+    }
+
+    record GatewaySnapshot(long pingMs, long guilds, String status, long reconnects, long completedReconnects,
+                           long resumedReconnects, Double resumeRate) { }
+    record RestSnapshot(long restAttempts, long http429, LatencyHistogram.Sample ackLatency,
+                        LatencyHistogram.Sample autocompleteAckLatency) { }
 
     private void recover(JDA jda) {
         if (!monitor.confirmRecovery(jda.getStatus().name(), jda.getMaxReconnectDelay())) {

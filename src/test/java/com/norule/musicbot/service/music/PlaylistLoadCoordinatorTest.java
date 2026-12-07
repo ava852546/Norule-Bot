@@ -11,6 +11,29 @@ import java.util.function.Function;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PlaylistLoadCoordinatorTest {
+    @Test void oneHundredEntriesHaveDistinctIndicesAndOneBatchRequest() {
+        ManualLoadTimer timer = new ManualLoadTimer();
+        List<PlaylistLoadCoordinator.EntryContext> contexts = new ArrayList<>();
+        try (var coordinator = new PlaylistLoadCoordinator(timer.clock, timer)) {
+            var tracks = new ArrayList<Function<PlaylistLoadCoordinator.EntryContext,
+                    CompletionStage<PlaylistLoadCoordinator.TrackResult>>>();
+            for (int i = 0; i < 100; i++) tracks.add(context -> {
+                contexts.add(context);
+                boolean fail = context.index() == 48;
+                return CompletableFuture.completedFuture(new PlaylistLoadCoordinator.TrackResult(fail ? 0 : 1, fail ? 0 : 1, fail, false));
+            });
+            var submission = coordinator.submit(1, 5L, "Mixed", tracks);
+            timer.runReady();
+            assertEquals(java.util.stream.IntStream.range(0, 100).boxed().toList(),
+                    contexts.stream().map(PlaylistLoadCoordinator.EntryContext::index).toList());
+            assertTrue(contexts.stream().allMatch(context -> context.requestId().equals(submission.initial().requestId())
+                    && context.batchId().equals(submission.initial().batchId())));
+            var result = submission.completion().toCompletableFuture().join();
+            assertEquals(99, result.queued());
+            assertEquals(1, result.failed());
+        }
+    }
+
     @Test void twentyFiveEntriesAreSequentialAndCountersReflectCallbacksNotSubmission() {
         ManualLoadTimer timer = new ManualLoadTimer();
         List<Integer> started = new ArrayList<>();

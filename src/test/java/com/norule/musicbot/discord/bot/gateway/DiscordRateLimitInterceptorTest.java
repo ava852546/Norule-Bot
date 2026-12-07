@@ -16,6 +16,36 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DiscordRateLimitInterceptorTest {
     @Test
+    void callbackTransportTimingUsesOnlyTheInteractionId() throws Exception {
+        Class<net.dv8tion.jda.api.interactions.Interaction> type = net.dv8tion.jda.api.interactions.Interaction.class;
+        long id = 73;
+        var interaction = type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (ignored, method, args) -> switch (method.getName()) {
+                    case "getIdLong" -> id;
+                    case "getTimeCreated" -> java.time.OffsetDateTime.now();
+                    default -> throw new AssertionError(method);
+                }));
+        var timing = InteractionTiming.current(interaction, System.currentTimeMillis());
+        timing.submitted();
+        try (var clock = new DiscordBackgroundRestQueueTest.VirtualScheduler();
+             var queue = new DiscordBackgroundRestQueue(clock, clock::nanos)) {
+            var interceptor = new DiscordRateLimitInterceptor(queue);
+            var response = response(200, "shared", "{}");
+            var callback = response.request().newBuilder()
+                    .url("https://discord.com/api/v10/interactions/73/test-private-token/callback").build();
+            interceptor.intercept(chain(response.newBuilder().request(callback).build()));
+            timing.ackCompleted();
+            assertTrue(timing.requestSent());
+            String fields = timing.fields();
+            assertTrue(fields.matches(".*restQueueWaitMs=[0-9]+ restLatencyMs=[0-9]+.*"));
+            assertFalse(fields.contains("test-private-token"));
+            assertNull(InteractionTiming.httpStarted("/interactions/73/test-private-token/callback"));
+        } finally {
+            timing.release();
+        }
+    }
+
+    @Test
     void realJdaPanelActionFinalizesTaggedBodyWithUnchangedPayload() throws Exception {
         var threads = new net.dv8tion.jda.internal.utils.config.ThreadingConfig();
         var meta = new net.dv8tion.jda.internal.utils.config.MetaConfig(2048, new java.util.concurrent.ConcurrentHashMap<>(),

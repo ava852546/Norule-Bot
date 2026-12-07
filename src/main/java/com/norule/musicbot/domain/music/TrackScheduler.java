@@ -5,6 +5,7 @@ import com.sedmelluq.discord.lavaplayer.player.event.AudioEventAdapter;
 import com.sedmelluq.discord.lavaplayer.tools.FriendlyException;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackEndReason;
+import com.sedmelluq.discord.lavaplayer.track.AudioTrackState;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -68,7 +69,15 @@ public class TrackScheduler extends AudioEventAdapter {
     public synchronized void setGuildId(long guildId) { this.guildId = guildId; }
     public synchronized long getGuildId() { return guildId; }
     public synchronized int queueSize() { return queuedCount; }
-    synchronized AudioTrack currentScheduledTrack() { return scheduledTrack; }
+    synchronized MonitoringSnapshot monitoringSnapshot() {
+        AudioTrack current = player.getPlayingTrack();
+        return new MonitoringSnapshot(current, current == null ? null : current.getState(), scheduledTrack,
+                current != null && player.isPaused(), queuedCount,
+                current == null && scheduledTrack instanceof PlaybackPreparation);
+    }
+
+    record MonitoringSnapshot(AudioTrack current, AudioTrackState state, AudioTrack scheduled,
+                              boolean paused, int queued, boolean preparing) { }
     public synchronized boolean isPreparing() {
         return scheduledTrack instanceof PlaybackPreparation && player.getPlayingTrack() == null;
     }
@@ -90,6 +99,8 @@ public class TrackScheduler extends AudioEventAdapter {
     /** Only metadata commits belonging to a playlist job may defer their queue notification. */
     public synchronized void queue(AudioTrack track, boolean playlistEntry) {
         if (closed) return;
+        var metrics = observation(track);
+        if (metrics != null) metrics.queued();
         if (sourceHeld(track) || (scheduledTrack != null && player.getPlayingTrack() == null)
                 || (track instanceof PlaybackPreparation && player.getPlayingTrack() != null)) {
             queue.offer(track);
@@ -341,10 +352,16 @@ public class TrackScheduler extends AudioEventAdapter {
             endListener.accept(track);
         }
         if (closed) return;
-        if (endReason == AudioTrackEndReason.FINISHED && track != diagnosticConfirmedTrack
-                && track != recoveringTrack && track != failedTrackAwaitingEnd) {
-            var observation = observation(track);
-            if (observation != null) observation.failure();
+        if (track == scheduledTrack && track != recoveringTrack && track != failedTrackAwaitingEnd) {
+            var metrics = observation(track);
+            if (metrics != null) {
+                switch (endReason) {
+                    case FINISHED -> metrics.completed();
+                    case LOAD_FAILED -> metrics.failure();
+                    case CLEANUP -> metrics.cancel(false);
+                    default -> { /* Explicit stop, skip and recovery already own their outcomes. */ }
+                }
+            }
         }
         if (!endReason.mayStartNext) {
             notifyStateChanged(MusicStateChange.TRACK_END);
@@ -492,7 +509,18 @@ public class TrackScheduler extends AudioEventAdapter {
     private AudioTrack cloneWithUserData(AudioTrack track) {
         AudioTrack clone = track.makeClone();
         Object userData = track.getUserData();
-        clone.setUserData(userData instanceof TrackLoadContext context ? context.resetRecovery() : userData);
+        if (userData instanceof TrackLoadContext context) {
+            var reset = context.resetRecovery();
+            if (context.observation() != null) {
+                var metrics = context.observation().nextTrack();
+                metrics.attach();
+                metrics.queued();
+                reset = reset.withObservation(metrics);
+            }
+            clone.setUserData(reset);
+        } else {
+            clone.setUserData(userData);
+        }
         return clone;
     }
 

@@ -31,6 +31,99 @@ class MusicPlayerServiceInputRoutingTest {
         assertTrue(((java.util.Map<?, ?>) field.get(service)).isEmpty());
         assertTrue(identifiers.isEmpty());
     }
+
+    @Test
+    void musicResourcesKeepIdleGuildsAndIsolateOneBadGuildDuringConcurrentSampling() throws Exception {
+        var field = MusicPlayerService.class.getDeclaredField("musicManagers");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var managers = (java.util.Map<Long, GuildMusicManager>) field.get(service);
+        assertEquals(0, service.musicResources().players());
+        assertTrue(managers.isEmpty());
+        var current = new java.util.concurrent.atomic.AtomicReference<com.sedmelluq.discord.lavaplayer.track.AudioTrack>();
+        var playing = monitorTrack(null, com.sedmelluq.discord.lavaplayer.track.AudioTrackState.PLAYING);
+        var loading = monitorTrack("legacy", com.sedmelluq.discord.lavaplayer.track.AudioTrackState.LOADING);
+        var badMetadataType = monitorTrack(123, com.sedmelluq.discord.lavaplayer.track.AudioTrackState.PLAYING);
+        current.set(playing);
+        for (long id = 1; id <= 1_000; id++) {
+            boolean active = id <= 100;
+            boolean paused = id == 1;
+            boolean broken = id == 1_000;
+            var audio = monitorPlayer(active ? current::get : () -> null, paused);
+            var manager = new GuildMusicManager(audio, null, null, null, null, null, null, () -> {
+                if (broken) throw new IllegalStateException("fixture unavailable");
+                return active;
+            });
+            managers.put(id, manager);
+        }
+        var snapshot = service.musicResources();
+        assertEquals(1_000, snapshot.players());
+        assertEquals(99, snapshot.playing());
+        assertEquals(1, snapshot.paused());
+        assertEquals(899, snapshot.idle());
+        assertEquals(1, snapshot.failedGuilds());
+        assertEquals(1_000, snapshot.firstFailure().guildId());
+        var scheduler = managers.get(2L).getScheduler();
+        scheduler.queue(loading);
+        assertEquals(1, service.musicResources().loading());
+        scheduler.queue(badMetadataType);
+        assertEquals(99, service.musicResources().playing());
+
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var removed = managers.get(500L);
+            var task = executor.submit(() -> {
+                for (int i = 0; i < 5_000; i++) {
+                    current.set(i % 2 == 0 ? loading : null);
+                    managers.remove(500L);
+                    managers.put(500L, removed);
+                }
+            });
+            for (int i = 0; i < 40; i++) {
+                var sample = service.musicResources();
+                assertEquals(sample.players(), sample.idle() + sample.playing() + sample.paused()
+                        + sample.loading() + sample.recovering() + sample.failedGuilds());
+            }
+            task.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            managers.clear();
+        }
+    }
+
+    private static AudioPlayerManager monitorPlayer(
+            java.util.function.Supplier<com.sedmelluq.discord.lavaplayer.track.AudioTrack> current, boolean paused) {
+        var scheduled = new java.util.concurrent.atomic.AtomicReference<com.sedmelluq.discord.lavaplayer.track.AudioTrack>();
+        Class<?> player = com.sedmelluq.discord.lavaplayer.player.AudioPlayer.class;
+        var instance = Proxy.newProxyInstance(player.getClassLoader(), new Class<?>[]{player},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getPlayingTrack" -> scheduled.get() == null ? current.get() : scheduled.get();
+                    case "isPaused" -> paused;
+                    case "startTrack" -> {
+                        scheduled.set((com.sedmelluq.discord.lavaplayer.track.AudioTrack) args[0]);
+                        yield true;
+                    }
+                    default -> null;
+                });
+        return (AudioPlayerManager) Proxy.newProxyInstance(AudioPlayerManager.class.getClassLoader(),
+                new Class<?>[]{AudioPlayerManager.class}, (proxy, method, args) -> instance);
+    }
+
+    private static com.sedmelluq.discord.lavaplayer.track.AudioTrack monitorTrack(
+            Object userData, com.sedmelluq.discord.lavaplayer.track.AudioTrackState state) {
+        Class<com.sedmelluq.discord.lavaplayer.track.AudioTrack> type = com.sedmelluq.discord.lavaplayer.track.AudioTrack.class;
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "getUserData" -> userData;
+                    case "getState" -> state;
+                    default -> null;
+                }));
+    }
+
+    @Test
+    void classifiesStoredPlaylistMediaIndependentlyOfDisplayLabelAndBackend() {
+        assertEquals(MusicPlaybackMetrics.Source.YOUTUBE, service.requestSource("播放清單", "https://youtu.be/dQw4w9WgXcQ"));
+        assertEquals(MusicPlaybackMetrics.Source.SPOTIFY, service.requestSource("spotify", "https://youtu.be/dQw4w9WgXcQ"));
+        assertEquals(MusicPlaybackMetrics.Source.BILIBILI, service.requestSource("播放清單", "https://b23.tv/1DvRnBr"));
+    }
     @TempDir
     Path tempDir;
     private MusicPlayerService service;

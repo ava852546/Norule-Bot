@@ -110,6 +110,8 @@ public final class DeferredInteractionResponse {
         long createdAt = event.getTimeCreated().toInstant().toEpochMilli();
         long receivedAt = clock.millis();
         long deadline = createdAt + ACK_WINDOW_MS;
+        var timing = InteractionTiming.current(event, receivedAt);
+        timing.started();
         String guildId = guildId(event);
         String rejection = null;
         synchronized (CLAIMED) {
@@ -126,33 +128,50 @@ public final class DeferredInteractionResponse {
             }
         }
         if (rejection != null) {
-            logAck(event, command, guildId, mode, receivedAt, clock.millis() - createdAt, rejection);
+            timing.completed();
+            String stage = switch (rejection) {
+                case "ACK_TIMEOUT" -> timing.localDeadlineStage();
+                case "ACK_DUPLICATE" -> "ALREADY_ACKNOWLEDGED";
+                default -> "DISPATCH_CAPACITY";
+            };
+            logAck(event, command, guildId, mode, receivedAt, timing, rejection, stage, 0);
             return;
         }
         try {
-            ack.get().deadline(deadline).queue(hook -> {
-                logAck(event, command, guildId, mode, receivedAt, clock.millis() - createdAt, "NONE");
+            var action = ack.get().deadline(deadline);
+            timing.completed();
+            timing.submitted();
+            action.queue(hook -> {
+                timing.ackCompleted();
+                logAck(event, command, guildId, mode, receivedAt, timing, "NONE", "NONE", 0);
                 try {
                     work.accept(hook);
                 } catch (RuntimeException failure) {
                     logFailure("BACKEND_FAILED", command, guildId, "PROCESSING_FAILED");
                 }
-            }, failure -> logAck(event, command, guildId, mode, receivedAt, clock.millis() - createdAt,
-                    failureReason(failure, true)));
+            }, failure -> {
+                timing.ackCompleted();
+                logAck(event, command, guildId, mode, receivedAt, timing,
+                        failureReason(failure, true), ackFailureStage(failure, timing), discordErrorCode(failure));
+            });
         } catch (RuntimeException failure) {
-            logAck(event, command, guildId, mode, receivedAt, clock.millis() - createdAt, failureReason(failure, true));
+            timing.release();
+            logAck(event, command, guildId, mode, receivedAt, timing, failureReason(failure, true),
+                    "ACK_SUBMISSION_FAILED", discordErrorCode(failure));
         }
     }
 
     private static void logAck(Interaction event, String command, String guildId, String mode,
-                               long receivedAt, long latency, String reason) {
+                               long receivedAt, InteractionTiming timing, String reason, String stage, int code) {
         boolean success = "NONE".equals(reason);
-        if (success) ACK_LATENCY.record(latency);
-        LOGGER.atLevel(success ? org.slf4j.event.Level.DEBUG : org.slf4j.event.Level.WARN).log(
-                "[Interaction] event={} command={} commandName={} guildId={} interactionType={} interactionReceivedAt={} "
-                        + "ackLatencyMs={} ackResult={} reason={} failureReason={} responseMode={} correlationId={}",
-                success ? "ACK_COMPLETED" : "ACK_FAILED", command, command, guildId, interactionType(event), receivedAt,
-                latency, success ? "SUCCESS" : "FAILED", reason, reason, mode, event.getIdLong());
+        if (success) ACK_LATENCY.record(timing.eventAgeNowMs());
+        LOGGER.atLevel(success ? org.slf4j.event.Level.DEBUG : org.slf4j.event.Level.WARN)
+                .addArgument(success ? "ACK_COMPLETED" : "ACK_FAILED").addArgument(command).addArgument(command)
+                .addArgument(guildId).addArgument(interactionType(event)).addArgument(receivedAt)
+                .addArgument(success ? "SUCCESS" : "FAILED").addArgument(reason).addArgument(reason)
+                .addArgument(mode).addArgument(event.getIdLong()).addArgument(code).addArgument(stage).addArgument(timing::fields)
+                .log("[Interaction] event={} command={} commandName={} guildId={} interactionType={} interactionReceivedAt={} "
+                        + "ackResult={} reason={} failureReason={} responseMode={} correlationId={} errorCode={} failureStage={}{}");
     }
 
     private static String guildId(Interaction event) {
@@ -262,13 +281,9 @@ public final class DeferredInteractionResponse {
     }
 
     public static String failureReason(Throwable failure, boolean ack) {
-        while ((failure instanceof java.util.concurrent.CompletionException
-                || failure instanceof java.util.concurrent.ExecutionException) && failure.getCause() != null) {
-            failure = failure.getCause();
-        }
-        if (failure instanceof ErrorResponseException discord) {
-            int code = discord.getErrorCode();
-            if (code < 0) code = discord.getErrorResponse().getCode();
+        failure = unwrap(failure);
+        int code = discordErrorCode(failure);
+        if (code != 0) {
             return switch (code) {
                 case 10062 -> ack ? "ACK_TIMEOUT" : "TOKEN_EXPIRED";
                 case 40060 -> "ACK_DUPLICATE";
@@ -278,6 +293,31 @@ public final class DeferredInteractionResponse {
         }
         return failure instanceof TimeoutException ? (ack ? "ACK_TIMEOUT" : "EDIT_TIMEOUT")
                 : failure.getClass().getSimpleName();
+    }
+
+    public static int discordErrorCode(Throwable failure) {
+        if (unwrap(failure) instanceof ErrorResponseException discord) {
+            int code = discord.getErrorCode();
+            return code < 0 ? discord.getErrorResponse().getCode() : code;
+        }
+        return 0;
+    }
+
+    public static String ackFailureStage(Throwable failure, InteractionTiming timing) {
+        return switch (discordErrorCode(failure)) {
+            case 10062 -> "UNKNOWN_INTERACTION";
+            case 40060 -> "ALREADY_ACKNOWLEDGED";
+            default -> unwrap(failure) instanceof TimeoutException
+                    ? (timing.requestSent() ? "REST_TIMEOUT" : "REST_QUEUE_DELAY") : "UNKNOWN";
+        };
+    }
+
+    private static Throwable unwrap(Throwable failure) {
+        while ((failure instanceof java.util.concurrent.CompletionException
+                || failure instanceof java.util.concurrent.ExecutionException) && failure.getCause() != null) {
+            failure = failure.getCause();
+        }
+        return failure;
     }
 
     private static void logFailure(String event, String command, String guildId, String reason) {

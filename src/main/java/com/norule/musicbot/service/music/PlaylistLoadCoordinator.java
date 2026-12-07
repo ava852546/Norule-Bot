@@ -39,7 +39,7 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
                            String playlistId, int totalTracks, int submitted, int loaded, int queued,
                            int failed, int skipped, int cancelled, int pending, long durationMs) { }
     public record Submission(Status status, Snapshot initial, CompletionStage<Snapshot> completion) { }
-    public record EntryContext(String batchId, String requestId, Consumer<Runnable> commit, BooleanSupplier isCurrent,
+    public record EntryContext(String batchId, String requestId, int index, Consumer<Runnable> commit, BooleanSupplier isCurrent,
                                java.util.function.BiConsumer<Integer, Integer> progress) { }
     private record Key(long guildId, String playlist) { }
 
@@ -82,15 +82,17 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
 
     private void next(Job job) {
         Function<EntryContext, CompletionStage<TrackResult>> track;
+        int index;
         synchronized (this) {
             if (jobs.get(job.key) != job) return;
             if (job.finished == job.tracks.size()) { finish(job); return; }
-            track = job.tracks.get(job.finished);
+            index = job.finished;
+            track = job.tracks.get(index);
             LOG.debug("[PlaylistBatch] event=ENTRY_SUBMITTED batchId={} requestId={} guildId={} userId={} source=PLAYLIST_LOAD playlistId={} index={}",
                     job.id, job.requestId, job.key.guildId, job.userId, job.playlistId, job.finished);
         }
         try {
-            track.apply(new EntryContext(job.id, job.requestId, action -> {
+            track.apply(new EntryContext(job.id, job.requestId, index, action -> {
                 synchronized (this) { if (jobs.get(job.key) == job) action.run(); }
             }, () -> jobs.get(job.key) == job, (loaded, queued) -> {
                 synchronized (this) {

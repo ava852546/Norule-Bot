@@ -280,15 +280,18 @@ class DeferredInteractionResponseTest {
         logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
         try (var discord = new Discord()) {
             discord.start(true, response -> response.text("result"));
-            discord.now += 25;
+            discord.now += TimeUnit.MINUTES.toMillis(5);
             discord.ackSuccess.accept(discord.hook);
             try (var failed = new Discord()) {
                 failed.start(true, response -> fail("ACK failed"));
                 failed.ackFailure.accept(new IllegalStateException("private-interaction-token"));
             }
             var messages = logs.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage).toList();
-            assertTrue(messages.stream().anyMatch(value -> value.contains("event=ACK_COMPLETED")
-                    && value.contains("ackLatencyMs=25") && value.contains("responseMode=EPHEMERAL")));
+            var success = messages.stream().filter(value -> value.contains("event=ACK_COMPLETED")).findFirst().orElseThrow();
+            assertTrue(success.contains("responseMode=EPHEMERAL"));
+            var latency = java.util.regex.Pattern.compile("ackLatencyMs=(\\d+)").matcher(success);
+            assertTrue(latency.find());
+            assertTrue(Long.parseLong(latency.group(1)) < 3_000, "ACK timing must tolerate wall-clock changes");
             assertTrue(messages.stream().anyMatch(value -> value.contains("event=RESPONSE_EDIT_COMPLETED") && value.contains("result=SUCCESS")));
             assertFalse(messages.stream().anyMatch(value -> value.contains("private-interaction-token")));
             assertTrue(logs.list.stream().allMatch(value -> value.getThrowableProxy() == null));

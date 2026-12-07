@@ -16,6 +16,91 @@ class OperationalMonitoringTest {
     @TempDir Path temp;
 
     @Test
+    void stdinContinuesAfterAStatisticsFailureAndStopsAtStop() throws Exception {
+        String input = " \n\tstats   system\n" + "stats music\n".repeat(100)
+                + " unknown \nstats\nhelp\nhealth\nstats discord\nstats sqlite\nreload\nstop\nignored";
+        var dispatched = new java.util.ArrayList<String>();
+        try (var reader = new java.io.BufferedReader(new java.io.StringReader(input))) {
+            RuntimeBootstrap.readConsoleCommands(reader, command -> {
+                dispatched.add(command);
+                if ("stats system".equals(command)) throw new IllegalStateException("collector fixture failed");
+            });
+        }
+        assertEquals(100, java.util.Collections.frequency(dispatched, "stats music"));
+        assertEquals(java.util.List.of("unknown", "stats", "help", "health", "stats discord", "stats sqlite", "reload", "stop"),
+                dispatched.subList(101, dispatched.size()));
+    }
+
+    @Test
+    void stdinLoopHonorsInterruptionAndLetsJvmErrorsPropagate() throws Exception {
+        try (var reader = new java.io.BufferedReader(new java.io.StringReader("help\nstop\n"))) {
+            RuntimeBootstrap.readConsoleCommands(reader, command -> {
+                assertEquals("help", command);
+                Thread.currentThread().interrupt();
+            });
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        try (var reader = new java.io.BufferedReader(new java.io.StringReader("help\nstop\n"))) {
+            assertThrows(AssertionError.class, () -> RuntimeBootstrap.readConsoleCommands(reader, command -> {
+                throw new AssertionError(command);
+            }));
+        }
+    }
+
+    @Test
+    void collectorsKeepIndependentLastGoodValuesAndRecover() {
+        var first = new MonitoringCollector<Integer>("first", 0);
+        var second = new MonitoringCollector<Integer>("second", 60);
+        assertTrue(first.describe().contains("status=INITIALIZING"));
+        first.collect(() -> 9, value -> false);
+        first.collect(() -> { throw new IllegalStateException("fixture"); }, value -> false);
+        second.collect(() -> 4, value -> false);
+        assertTrue(first.describe().contains("status=FAILED stale=true"));
+        assertEquals(9, first.value());
+        assertNull(first.currentValue());
+        assertEquals(4, second.currentValue());
+        first.collect(() -> 0, value -> value == 0);
+        assertTrue(first.describe().contains("status=NO_DATA"));
+        assertTrue(first.describe().contains("failures=1"));
+    }
+
+    @Test
+    void utf8ConsolePathPreservesChineseSpacing() throws Exception {
+        var output = new java.io.ByteArrayOutputStream();
+        try (var console = new java.io.PrintStream(
+                new RuntimeBootstrap.TeeOutputStream(output, java.nio.charset.StandardCharsets.UTF_8),
+                true, java.nio.charset.StandardCharsets.UTF_8)) {
+            console.println(RedactedLogMessage.redact("系統資源｜無資料｜Bot 已啟動並上線。"));
+        }
+        assertTrue(output.toString(java.nio.charset.StandardCharsets.UTF_8).contains("系統資源｜無資料｜Bot 已啟動並上線。"));
+    }
+
+    @Test
+    void cgroupV2ReadsProcessScopedUsageAndInheritedLimit() throws Exception {
+        Path proc = Files.createDirectory(temp.resolve("proc"));
+        Path group = Files.createDirectory(temp.resolve("cgroup"));
+        Path child = Files.createDirectory(group.resolve("bot"));
+        Files.writeString(proc.resolve("status"), "VmRSS:\t 2048 kB\n");
+        Files.writeString(proc.resolve("cgroup"), "0::" + child + "\n");
+        Files.writeString(proc.resolve("mountinfo"), "15 1 0:1 " + group + " " + group + " rw - cgroup2 cgroup rw\n");
+        Files.writeString(child.resolve("memory.current"), "768000\n");
+        Files.writeString(child.resolve("memory.max"), "max\n");
+        Files.writeString(group.resolve("memory.max"), "1048576\n");
+        Files.writeString(child.resolve("cpu.stat"), "usage_usec 10\n");
+        var collector = new LinuxResourceMonitor(proc);
+        var sample = collector.sample();
+        assertEquals(2_097_152L, sample.processRssBytes());
+        assertEquals(768_000L, sample.containerMemoryUsageBytes());
+        assertEquals(1_048_576L, sample.containerMemoryLimitBytes());
+        assertNull(sample.containerCpuCores());
+        Files.writeString(child.resolve("cpu.stat"), "usage_usec 20\n");
+        assertTrue(collector.sample().containerCpuCores() > 0);
+        assertNull(new LinuxResourceMonitor(temp.resolve("missing")).sample().processRssBytes());
+    }
+
+    @Test
     void redactsFieldsAndSignedUrlsAcrossCausesAndSuppressedErrors() {
         String unsafe = "sp_dc=spotify-cookie PO Token=pot-value client_secret=client-value "
                 + "password=db-value https://audio.example.com/file?signature=cdn-value";

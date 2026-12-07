@@ -182,13 +182,14 @@ public class MusicDataService {
         String todayDate = LocalDate.now().toString();
         long todayPlaybackMillis = 0L;
         Map<String, PlaylistData> playlists = new LinkedHashMap<>();
+        volatile List<PlaylistSummary> playlistSummaries = List.of();
 
         final Object playlistWrites = new Object();
         long revision;
         long attemptedRevision;
         long persistedRevision;
         long executingRevision;
-        boolean released;
+        volatile boolean released;
     }
 
     private static final long PLAYLIST_SHARE_TTL_MILLIS = 180_000L;
@@ -285,6 +286,7 @@ public class MusicDataService {
                 data.todayDate = loaded.todayDate;
                 data.todayPlaybackMillis = loaded.todayPlaybackMillis;
                 data.playlists = loaded.playlists;
+                data.playlistSummaries = summarizePlaylists(data);
             }
         }
     }
@@ -711,27 +713,27 @@ public class MusicDataService {
 
     public List<PlaylistSummary> listPlaylists(long guildId, Long ownerIdFilter) {
         GuildMusicData data = get(guildId);
-        synchronized (data) {
-            List<PlaylistSummary> result = new ArrayList<>();
-            for (PlaylistData playlist : data.playlists.values()) {
-                if (playlist == null || playlist.name == null || playlist.name.isBlank()) {
-                    continue;
-                }
-                if (ownerIdFilter != null && !ownerIdFilter.equals(playlist.ownerId)) {
-                    continue;
-                }
-                result.add(new PlaylistSummary(
-                        playlist.name,
-                        playlist.tracks == null ? 0 : playlist.tracks.size(),
-                        playlist.updatedAtEpochMillis,
-                        playlist.ownerId,
-                        safePlaylistOwnerName(playlist.ownerName)
-                ));
-            }
-            result.sort(Comparator.comparingLong(PlaylistSummary::updatedAtEpochMillis).reversed()
-                    .thenComparing(PlaylistSummary::name, String.CASE_INSENSITIVE_ORDER));
-            return result;
+        return data.playlistSummaries.stream()
+                .filter(playlist -> ownerIdFilter == null || ownerIdFilter.equals(playlist.ownerId()))
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    }
+
+    /** Null indicates a cold cache. Reading it never loads storage or waits for a playlist write. */
+    public List<PlaylistSummary> cachedPlaylists(long guildId) {
+        GuildMusicData data = cache.get(guildId);
+        return data == null || data.released ? null : data.playlistSummaries;
+    }
+
+    private List<PlaylistSummary> summarizePlaylists(GuildMusicData data) {
+        List<PlaylistSummary> result = new ArrayList<>();
+        for (PlaylistData playlist : data.playlists.values()) {
+            if (playlist == null || playlist.name == null || playlist.name.isBlank()) continue;
+            result.add(new PlaylistSummary(playlist.name, playlist.tracks == null ? 0 : playlist.tracks.size(),
+                    playlist.updatedAtEpochMillis, playlist.ownerId, safePlaylistOwnerName(playlist.ownerName)));
         }
+        result.sort(Comparator.comparingLong(PlaylistSummary::updatedAtEpochMillis).reversed()
+                .thenComparing(PlaylistSummary::name, String.CASE_INSENSITIVE_ORDER));
+        return List.copyOf(result);
     }
 
     public PlaylistSummary getPlaylistSummary(long guildId, String name) {
@@ -831,7 +833,11 @@ public class MusicDataService {
 
     private GuildMusicData get(long guildId) {
         while (true) {
-            GuildMusicData data = cache.computeIfAbsent(guildId, this::loadGuildData);
+            GuildMusicData data = cache.computeIfAbsent(guildId, id -> {
+                GuildMusicData loaded = loadGuildData(id);
+                loaded.playlistSummaries = summarizePlaylists(loaded);
+                return loaded;
+            });
             synchronized (data) {
                 if (cache.get(guildId) != data) continue;
                 data.released = false;
@@ -864,6 +870,7 @@ public class MusicDataService {
                     result = update.apply(data);
                     revision = data.revision;
                     if (revision == previous) return result;
+                    data.playlistSummaries = summarizePlaylists(data);
                 }
                 awaitPlaylistSave(guildId, data, revision);
                 return result;
