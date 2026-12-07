@@ -395,6 +395,7 @@ class DiscordLevelNotificationTest {
                     (ignored, id) -> fail("Unexpected channel verify"), ignored -> Set.of(98L))) {
                 delivery.checkRewards(1, 98, null, 0);
                 await(() -> repository.recentNotices(1).getFirst().reason() == NoticeReason.REWARD_INVALID);
+                await(() -> repository.pendingJobs(NOW, 10).isEmpty());
                 assertEquals(NoticeStatus.SKIPPED, repository.recentNotices(1).getFirst().status());
                 assertTrue(discord.grantedRoles.isEmpty());
                 assertTrue(discord.sent.isEmpty());
@@ -411,6 +412,32 @@ class DiscordLevelNotificationTest {
         var pending = restarted.pendingJobs(NOW, 10);
         assertEquals(List.of(LevelRepository.JobKind.NOTIFICATION), pending.stream().map(LevelRepository.Job::kind).toList());
         assertEquals(NoticeReason.REWARD_INVALID, restarted.notificationRewardReason(pending.getFirst()));
+    }
+
+    @Test
+    void aConfirmedDeletedRewardDoesNotSuppressTheOrdinaryNoticeOrResendItOnRestart() throws Exception {
+        var database = new SqliteDatabase(temp.resolve("deleted-role-notice.db"));
+        var repository = new LevelingSqliteRepository(database);
+        var discord = new FakeDiscord();
+        Guild guild = discord.guild(1, 80, TextChannel.class, true);
+        repository.updateReward(1, 500, new LevelRepository.Reward(1, 98), true, NOW);
+        enqueue(repository, 1, guild, LevelSettings.Destination.ORIGINAL, 80, 0);
+        var i18n = I18nService.load(temp, "zh-TW");
+        try (var leveling = new LevelingService(repository, CLOCK)) {
+            var verify = new DiscordLevelRewards(leveling, CLOCK, ignored -> Set.of());
+            verify.verify(guild, Set.of(98L), false, () -> true);
+            assertEquals(LevelRepository.RewardState.INVALID, repository.rewardRules(1).getFirst().state());
+            try (var delivery = new DiscordLevelingDelivery(leveling, CLOCK, () -> discord.jda, () -> i18n, ignored -> "zh-TW")) {
+                await(() -> repository.recentNotices(1).getFirst().status() == NoticeStatus.SENT);
+                await(() -> repository.pendingJobs(NOW, 10).isEmpty());
+            }
+        }
+        assertEquals(105, repository.rank(1, 1).profile().totalXp());
+        assertTrue(discord.grantedRoles.isEmpty());
+        assertEquals(1, discord.nonces.size());
+        var restarted = new LevelingSqliteRepository(database);
+        assertEquals(NoticeStatus.SENT, restarted.recentNotices(1).getFirst().status());
+        assertTrue(restarted.pendingJobs(NOW, 10).isEmpty());
     }
 
     @Test
