@@ -46,6 +46,7 @@ public final class SqliteDatabase {
         try {
             return submit(feature, operation, priority, work).get();
         } catch (InterruptedException interrupted) {
+            coordinator.recordInterruptedWait();
             // Admission is final. A caller interrupted here cannot assume the transaction was cancelled.
             Thread.currentThread().interrupt();
             throw new SQLException("Interrupted while awaiting an admitted SQLite write", interrupted);
@@ -91,6 +92,16 @@ public final class SqliteDatabase {
         databases.forEach(SqliteWriteCoordinator::stopAdmission);
         databases.forEach(database -> database.drain(deadline));
     }
+
+    public static java.util.List<Metrics> metrics() {
+        return DATABASES.values().stream().map(SqliteWriteCoordinator::metrics)
+                .sorted(java.util.Comparator.comparing(Metrics::name)).toList();
+    }
+
+    public record Metrics(String name, boolean initialized, int queueDepth, long committed, long failed, long busy,
+                          long interrupted, com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample queueWait,
+                          com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample transactionTime,
+                          long bytes, long walBytes) { }
 
     public enum Priority {
         CRITICAL, HIGH, NORMAL, LOW

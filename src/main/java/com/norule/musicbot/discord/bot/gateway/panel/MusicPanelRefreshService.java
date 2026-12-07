@@ -32,6 +32,7 @@ import java.util.function.LongSupplier;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class MusicPanelRefreshService {
+    public MusicPanelRefreshCoordinator.RuntimeMetrics runtimeMetrics() { return coordinator.runtimeMetrics(); }
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelRefreshService.class);
 
     private final MusicCommandService owner;

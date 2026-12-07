@@ -67,6 +67,8 @@ public class TrackScheduler extends AudioEventAdapter {
 
     public synchronized void setGuildId(long guildId) { this.guildId = guildId; }
     public synchronized long getGuildId() { return guildId; }
+    public synchronized int queueSize() { return queuedCount; }
+    synchronized AudioTrack currentScheduledTrack() { return scheduledTrack; }
     public synchronized boolean isPreparing() {
         return scheduledTrack instanceof PlaybackPreparation && player.getPlayingTrack() == null;
     }
@@ -106,6 +108,7 @@ public class TrackScheduler extends AudioEventAdapter {
     }
 
     public synchronized void nextTrack() {
+        observeCancellation(scheduledTrack, true);
         nextTrack(true);
     }
 
@@ -141,6 +144,8 @@ public class TrackScheduler extends AudioEventAdapter {
     }
 
     public synchronized void clear() {
+        observeCancellation(scheduledTrack, false);
+        queue.forEach(track -> observeCancellation(track, false));
         cancelPendingPreparation();
         queue.clear();
         queuedCount = 0;
@@ -291,6 +296,7 @@ public class TrackScheduler extends AudioEventAdapter {
     }
 
     public synchronized void invalidatePlaybackGeneration() {
+        observeCancellation(scheduledTrack, false);
         cancelPendingPreparation();
         scheduledTrack = null;
         playbackGeneration++;
@@ -335,6 +341,11 @@ public class TrackScheduler extends AudioEventAdapter {
             endListener.accept(track);
         }
         if (closed) return;
+        if (endReason == AudioTrackEndReason.FINISHED && track != diagnosticConfirmedTrack
+                && track != recoveringTrack && track != failedTrackAwaitingEnd) {
+            var observation = observation(track);
+            if (observation != null) observation.failure();
+        }
         if (!endReason.mayStartNext) {
             notifyStateChanged(MusicStateChange.TRACK_END);
             return;
@@ -424,6 +435,8 @@ public class TrackScheduler extends AudioEventAdapter {
         clearRecoveryMarker();
         player.setPaused(false);
         if (track instanceof PlaybackPreparation preparation) {
+            var observation = observation(track);
+            if (observation != null) observation.attempt(observation.backend());
             long generation = playbackGeneration;
             player.startTrack(null, false);
             preparation.preparePlayback(guildId).whenComplete((ignored, failure) -> {
@@ -446,6 +459,15 @@ public class TrackScheduler extends AudioEventAdapter {
             playbackGeneration++;
             preparation.cancelPreparation();
         }
+    }
+
+    private static MusicPlaybackMetrics.Request observation(AudioTrack track) {
+        return track != null && track.getUserData() instanceof TrackLoadContext context ? context.observation() : null;
+    }
+
+    private static void observeCancellation(AudioTrack track, boolean skip) {
+        var observation = observation(track);
+        if (observation != null) observation.cancel(skip);
     }
 
     private AudioTrack pollPlayable() {

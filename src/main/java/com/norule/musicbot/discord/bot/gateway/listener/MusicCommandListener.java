@@ -144,6 +144,10 @@ public class MusicCommandListener extends ListenerAdapter {
         return rateLimits;
     }
 
+    public com.norule.musicbot.discord.bot.gateway.panel.MusicPanelRefreshCoordinator.RuntimeMetrics panelRuntimeMetrics() {
+        return service.panelRuntimeMetrics();
+    }
+
     @Override
     public void onHttpRequest(net.dv8tion.jda.api.events.http.HttpRequestEvent event) {
         rateLimits.observeCompletion(event.getRestAction(), event.getResponse().code);

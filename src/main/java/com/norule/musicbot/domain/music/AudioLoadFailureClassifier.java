@@ -9,6 +9,8 @@ import java.util.regex.Pattern;
 
 public final class AudioLoadFailureClassifier {
     private static final Pattern HTTP_STATUS = Pattern.compile("(?<!\\d)([45]\\d{2})(?!\\d)");
+    private static final Pattern LABELED_HTTP_STATUS = Pattern.compile(
+            "(?i)\\b(?:http(?: status)?|status code)[ :=]+([1-5]\\d{2})\\b");
 
     public enum Category {
         INVALID_INPUT,
@@ -79,6 +81,16 @@ public final class AudioLoadFailureClassifier {
 
     public boolean isRecoverable(Throwable failure) {
         return isRecoverable(classify(failure));
+    }
+
+    public Integer httpStatus(Throwable failure) {
+        for (int depth = 0; failure != null && depth < 32; depth++, failure = failure.getCause()) {
+            if (failure instanceof org.apache.http.client.HttpResponseException response) return response.getStatusCode();
+            if (failure.getMessage() == null) continue;
+            Matcher matcher = LABELED_HTTP_STATUS.matcher(failure.getMessage());
+            if (matcher.find()) return Integer.valueOf(matcher.group(1));
+        }
+        return null;
     }
 
     public boolean isRecoverable(Category category) {

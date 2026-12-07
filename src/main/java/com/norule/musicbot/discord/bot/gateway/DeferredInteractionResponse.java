@@ -32,6 +32,9 @@ import java.util.function.Supplier;
 public final class DeferredInteractionResponse {
     private static final Logger LOGGER = LoggerFactory.getLogger(DeferredInteractionResponse.class);
     private static final long ACK_WINDOW_MS = 3_000;
+    private static final com.norule.musicbot.domain.monitoring.LatencyHistogram ACK_LATENCY = new com.norule.musicbot.domain.monitoring.LatencyHistogram();
+
+    public static com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample ackLatency() { return ACK_LATENCY.sample(); }
     private static final Map<Long, Long> CLAIMED = new HashMap<>();
     private final InteractionHook hook;
     private final String command;
@@ -144,6 +147,7 @@ public final class DeferredInteractionResponse {
     private static void logAck(Interaction event, String command, String guildId, String mode,
                                long receivedAt, long latency, String reason) {
         boolean success = "NONE".equals(reason);
+        if (success) ACK_LATENCY.record(latency);
         LOGGER.atLevel(success ? org.slf4j.event.Level.DEBUG : org.slf4j.event.Level.WARN).log(
                 "[Interaction] event={} command={} commandName={} guildId={} interactionType={} interactionReceivedAt={} "
                         + "ackLatencyMs={} ackResult={} reason={} failureReason={} responseMode={} correlationId={}",

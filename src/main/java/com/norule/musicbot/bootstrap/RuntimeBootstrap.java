@@ -126,7 +126,6 @@ import java.util.regex.Pattern;
 
 public final class RuntimeBootstrap {
     private static final Logger LOGGER = LoggerFactory.getLogger(RuntimeBootstrap.class);
-    private static final DateTimeFormatter LOG_FILE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
     private static final DateTimeFormatter CONSOLE_TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final String STORAGE_SQLITE = "sqlite";
     private static final String COMMAND_CLEAR = "clear";
@@ -152,7 +151,8 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<RuntimeConfigSnapshot> RUNTIME_SNAPSHOT = new AtomicReference<>();
     private static final AtomicReference<WebControlServer> WEB_SERVER = new AtomicReference<>();
     private static final AtomicReference<ShortUrlGatewayServer> SHORT_URL_GATEWAY_SERVER = new AtomicReference<>();
-    private static final AtomicReference<PrintStream> CONSOLE_FILE_STREAM = new AtomicReference<>();
+    private static final AtomicReference<RollingConsoleLog> CONSOLE_FILE_STREAM = new AtomicReference<>();
+    private static volatile boolean debugLogging;
     private static final AtomicReference<GatewayMonitoringRuntime> GATEWAY_MONITORING = new AtomicReference<>();
     private static final AtomicReference<I18nService> I18N_SERVICE = new AtomicReference<>();
     private static final AtomicReference<TicketService> TICKET_SERVICE = new AtomicReference<>();
@@ -219,7 +219,8 @@ public final class RuntimeBootstrap {
         MusicConfig globalMusicConfig = new MusicConfig(config.getMusic(), config.getMusic());
         com.norule.musicbot.domain.music.CipherPolicy cipherPolicy =
                 new com.norule.musicbot.domain.music.CipherPolicy(globalMusicConfig.getCipher().isEnabled());
-        var youtubeTrackFactory = YouTubePlaybackRuntimeFactory.create(globalMusicConfig.getYoutube(), cipherPolicy);
+        var playbackMetrics = new com.norule.musicbot.domain.music.MusicPlaybackMetrics();
+        var youtubeTrackFactory = YouTubePlaybackRuntimeFactory.createObserved(globalMusicConfig.getYoutube(), cipherPolicy, playbackMetrics);
         MusicPlayerService playerService = new MusicPlayerService(
                 musicDataPath,
                 guildConfigAdapter::getMusicHistoryLimit,
@@ -231,7 +232,8 @@ public final class RuntimeBootstrap {
                 youtubeTrackFactory,
                 new BilibiliAudioSourceAdapter(globalMusicConfig.getBilibili()),
                 cipherPolicy,
-                authMode -> YouTubePlaybackRuntimeFactory.createSource(globalMusicConfig.getYoutube(), globalMusicConfig.getCipher(), cipherPolicy, authMode, youtubeTrackFactory)
+                authMode -> YouTubePlaybackRuntimeFactory.createSource(globalMusicConfig.getYoutube(), globalMusicConfig.getCipher(),
+                        cipherPolicy, authMode, youtubeTrackFactory, playbackMetrics), playbackMetrics
         );
         Path moderationDataPath = resolveDataPath(baseDir, config.getModerationDataDir());
         ModerationSqliteRepository moderationSqliteRepository = sharedSqliteDatabase == null ? null : new ModerationSqliteRepository(sharedSqliteDatabase);
@@ -401,7 +403,7 @@ public final class RuntimeBootstrap {
                 honeypotService,
                 ticketService
         ));
-        monitoring.watch(jda);
+        monitoring.watch(jda, playerService, musicCommandListener);
 
         try {
             jda.awaitReady();
@@ -546,7 +548,7 @@ public final class RuntimeBootstrap {
     private static void installConsoleShutdownListener(ConsoleRuntimeContext context) {
         Thread listener = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
-                logInfo("[NoRule] Console commands ready: help | reload | stop | clear message_log [t:7d] | clear play_history [t:7d] | clear guild_commands");
+                logInfo("[NoRule] Console commands ready: help | reload | stop | health | stats music | stats system | stats discord | stats sqlite");
                 String line;
                 while ((line = reader.readLine()) != null) {
                     String command = normalizeConsoleCommand(line);
@@ -568,7 +570,6 @@ public final class RuntimeBootstrap {
     }
 
     private static void handleConsoleCommand(String command, ConsoleRuntimeContext context) {
-        logInfo("[NoRule] Console command received: " + command);
         if (SHUTDOWN_COMMANDS.contains(command)) {
             logInfo("[NoRule] Shutdown command received: " + command);
             System.exit(0);
@@ -582,10 +583,13 @@ public final class RuntimeBootstrap {
             printConsoleHelp();
             return;
         }
+        var monitoring = GATEWAY_MONITORING.get();
+        if (monitoring != null && ConsoleMonitoringCommands.handle(command, monitoring, context.playerService(),
+                context.jda(), context.musicCommandListener(), I18N_SERVICE.get(), context.language(), RuntimeBootstrap::logInfo)) return;
         if (handleClearCommand(command, context)) {
             return;
         }
-        logInfo("[NoRule] Unknown console command: " + command);
+        logInfo("[NoRule] Unknown console command");
     }
 
     private static String normalizeConsoleCommand(String raw) {
@@ -608,6 +612,7 @@ public final class RuntimeBootstrap {
         logInfo("  clear message_log [t:12d34m56s]   Prune old message_log_cache rows (default t:7d)");
         logInfo("  clear play_history [t:12d34m56s]  Prune old play_history rows (default t:7d)");
         logInfo("  clear guild_commands              Clear stale guild slash commands throttled");
+        logInfo("  health | stats music [5m|1h|24h|7d|30d|startup] | stats system | stats discord | stats sqlite");
     }
 
     private static boolean handleClearCommand(String command, ConsoleRuntimeContext context) {
@@ -840,6 +845,8 @@ public final class RuntimeBootstrap {
         }
         musicCommandListener.shutdown();
         playerService.shutdown();
+        playerService.collectPlaybackObservations(true);
+        if (monitoring != null) monitoring.saveMusicHistory(playerService);
         ScheduledExecutorService rotation = PRESENCE_ROTATION.getAndSet(null);
         if (rotation != null) {
             rotation.shutdownNow();
@@ -1372,18 +1379,20 @@ public final class RuntimeBootstrap {
         PrintStream originalOut = System.out;
         PrintStream originalErr = System.err;
         closeQuietly(CONSOLE_FILE_STREAM.getAndSet(null), "console-file stream");
+        Path logDir = resolveDataPath(baseDir, logDirPath);
         try {
-            Path logDir = resolveDataPath(baseDir, logDirPath);
-            Files.createDirectories(logDir);
-            Path logFile = logDir.resolve("console-" + LocalDateTime.now().format(LOG_FILE_FORMAT) + ".log");
-            PrintStream fileStream = new PrintStream(Files.newOutputStream(logFile), true, StandardCharsets.UTF_8);
-            CONSOLE_FILE_STREAM.set(fileStream);
-            System.setOut(new PrintStream(new TeeOutputStream(originalOut, fileStream, StandardCharsets.UTF_8), true, StandardCharsets.UTF_8));
-            System.setErr(new PrintStream(new TeeOutputStream(originalErr, fileStream, StandardCharsets.UTF_8), true, StandardCharsets.UTF_8));
-            System.out.println("[NoRule] Console log file: " + logFile.toAbsolutePath());
-        } catch (Exception e) {
-            originalErr.println("[NoRule] Failed to initialize LOG console output: " + e.getMessage());
+            var archiveLimit = ch.qos.logback.core.util.FileSize.valueOf(
+                    System.getenv().getOrDefault("NORULE_LOG_TOTAL_SIZE", "1GB"));
+            String days = System.getenv().getOrDefault("NORULE_LOG_RETENTION_DAYS", "30");
+            if (Integer.parseInt(days) < 1) throw new IllegalArgumentException("Invalid log retention");
+            CONSOLE_FILE_STREAM.set(new RollingConsoleLog(logDir, Integer.parseInt(days), archiveLimit,
+                    ch.qos.logback.core.util.FileSize.valueOf("50MB")));
+        } catch (RuntimeException failure) {
+            originalErr.println("[NoRule] event=CONSOLE_LOG_UNAVAILABLE exception=" + failure.getClass().getSimpleName());
         }
+        System.setOut(new PrintStream(new TeeOutputStream(originalOut, StandardCharsets.UTF_8), true, StandardCharsets.UTF_8));
+        System.setErr(new PrintStream(new TeeOutputStream(originalErr, StandardCharsets.UTF_8), true, StandardCharsets.UTF_8));
+        if (CONSOLE_FILE_STREAM.get() != null) logInfo("[NoRule] Console log file: " + logDir.resolve("norule.log"));
     }
 
     private static void logInfo(String message) {
@@ -1395,6 +1404,7 @@ public final class RuntimeBootstrap {
     }
 
     static void applyDebugLogging(boolean enabled) {
+        debugLogging = enabled;
         if (LoggerFactory.getLogger("com.norule.musicbot") instanceof ch.qos.logback.classic.Logger application) {
             application.setLevel(enabled ? ch.qos.logback.classic.Level.DEBUG : ch.qos.logback.classic.Level.INFO);
         }
@@ -1402,12 +1412,10 @@ public final class RuntimeBootstrap {
 
     private static final class TeeOutputStream extends OutputStream {
         private final OutputStream primary;
-        private final OutputStream secondary;
         private final Charset charset;
         private final boolean prettyStackTraces;
 
         private boolean primaryLineStart = true;
-        private boolean secondaryLineStart = true;
         private byte[] lineBuffer = new byte[256];
         private int lineBufferLen = 0;
 
@@ -1415,9 +1423,8 @@ public final class RuntimeBootstrap {
         private int keptStackFrames = 0;
         private int suppressedStackFrames = 0;
 
-        private TeeOutputStream(OutputStream primary, OutputStream secondary, Charset charset) {
+        private TeeOutputStream(OutputStream primary, Charset charset) {
             this.primary = primary;
-            this.secondary = secondary;
             this.charset = charset == null ? StandardCharsets.UTF_8 : charset;
             this.prettyStackTraces = !"false".equalsIgnoreCase(System.getProperty("norule.prettyStackTraces", "true"));
         }
@@ -1444,7 +1451,6 @@ public final class RuntimeBootstrap {
                 flushLineBuffer();
             }
             primary.flush();
-            secondary.flush();
         }
 
         private void ensureCapacity(int additional) {
@@ -1462,7 +1468,7 @@ public final class RuntimeBootstrap {
 
             String rawLine = new String(raw, charset);
             boolean endsWithNewline = rawLine.endsWith("\n") || rawLine.endsWith("\r\n");
-            String content = rawLine.replace("\r", "").replace("\n", "");
+            String content = RedactedLogMessage.redact(rawLine.replace("\r", "").replace("\n", ""));
 
             boolean isLogHeader = isSimpleLoggerHeader(content);
             if (isLogHeader && inExceptionBlock) {
@@ -1472,15 +1478,11 @@ public final class RuntimeBootstrap {
                 suppressedStackFrames = 0;
             }
 
-            // Secondary (file): always write as-is (with prefix)
-            writePrefixSecondaryIfNeeded();
-            secondary.write(raw);
-            if (endsWithNewline) {
-                secondaryLineStart = true;
-            }
+            RollingConsoleLog secondary = CONSOLE_FILE_STREAM.get();
+            if (secondary != null) secondary.write(content);
 
             // Primary (console): optionally shorten stack traces
-            if (prettyStackTraces) {
+            if (prettyStackTraces && !debugLogging) {
                 if (startsExceptionBlock(content)) {
                     inExceptionBlock = true;
                     keptStackFrames = 0;
@@ -1497,8 +1499,9 @@ public final class RuntimeBootstrap {
             }
 
             writePrefixPrimaryIfNeeded();
-            primary.write(raw);
+            primary.write(content.getBytes(charset));
             if (endsWithNewline) {
+                primary.write('\n');
                 primaryLineStart = true;
             }
         }
@@ -1520,15 +1523,6 @@ public final class RuntimeBootstrap {
             primaryLineStart = false;
             byte[] prefix = ("[" + LocalDateTime.now().format(CONSOLE_TIME_FORMAT) + "] ").getBytes(charset);
             primary.write(prefix);
-        }
-
-        private void writePrefixSecondaryIfNeeded() throws IOException {
-            if (!secondaryLineStart) {
-                return;
-            }
-            secondaryLineStart = false;
-            byte[] prefix = ("[" + LocalDateTime.now().format(CONSOLE_TIME_FORMAT) + "] ").getBytes(charset);
-            secondary.write(prefix);
         }
 
         private boolean isSimpleLoggerHeader(String line) {

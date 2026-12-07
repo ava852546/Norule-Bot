@@ -52,6 +52,10 @@ final class CompanionMirroredAudioTrack extends DelegatedAudioTrack implements P
                 if (cancelled || pending.isDone()) return;
                 selected = track;
                 selected.setUserData(getUserData());
+                if (context != null && context.observation() != null && !(track instanceof CompanionAudioTrack)
+                        && "youtube".equalsIgnoreCase(track.getSourceManager().getSourceName())) {
+                    context.observation().attempt(MusicPlaybackMetrics.Backend.YOUTUBE_SOURCE);
+                }
                 prepared = track instanceof PlaybackPreparation preparation ? preparation.preparePlayback(guildId)
                         : CompletableFuture.completedFuture(null);
             }

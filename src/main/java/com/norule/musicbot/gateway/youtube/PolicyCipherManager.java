@@ -1,6 +1,7 @@
 package com.norule.musicbot.gateway.youtube;
 
 import com.norule.musicbot.domain.music.CipherPolicy;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics;
 import com.sedmelluq.discord.lavaplayer.tools.io.HttpInterface;
 import dev.lavalink.youtube.cipher.CipherManager;
 import dev.lavalink.youtube.track.format.StreamFormat;
@@ -19,6 +20,7 @@ final class PolicyCipherManager implements CipherManager {
     private final CipherPolicy policy;
     private final Supplier<CipherManager> factory;
     private final CipherDiagnosticTrace diagnostic;
+    private final MusicPlaybackMetrics metrics;
     private CipherManager delegate;
     private static final ThreadLocal<Scope> CURRENT_SCOPE = new ThreadLocal<>();
 
@@ -67,9 +69,15 @@ final class PolicyCipherManager implements CipherManager {
     }
 
     PolicyCipherManager(CipherPolicy policy, Supplier<CipherManager> factory, CipherDiagnosticTrace diagnostic) {
+        this(policy, factory, diagnostic, null);
+    }
+
+    PolicyCipherManager(CipherPolicy policy, Supplier<CipherManager> factory, CipherDiagnosticTrace diagnostic,
+                        MusicPlaybackMetrics metrics) {
         this.policy = Objects.requireNonNull(policy);
         this.factory = Objects.requireNonNull(factory);
         this.diagnostic = diagnostic;
+        this.metrics = metrics;
     }
 
     void requirePlayerScriptAllowed() {
@@ -105,12 +113,19 @@ final class PolicyCipherManager implements CipherManager {
             try {
                 URI result = active.resolveFormatUrl(http, script, format);
                 if (diagnostic != null) diagnostic.resolved(format, result);
+                observeCipher(null);
                 return result;
             } catch (IOException | RuntimeException failure) {
                 if (diagnostic != null) diagnostic.resolveFailed();
+                observeCipher("CIPHER_FAILURE");
                 throw failure;
             }
         }
+    }
+
+    private void observeCipher(String category) {
+        if (metrics != null) metrics.observe(MusicPlaybackMetrics.Backend.EJS_CIPHER,
+                MusicPlaybackMetrics.Stage.CIPHER, category, 0);
     }
 
     @Override
@@ -124,6 +139,7 @@ final class PolicyCipherManager implements CipherManager {
                 return result;
             } catch (RuntimeException failure) {
                 if (diagnostic != null) diagnostic.scriptFailed();
+                observeCipher("PLAYER_SCRIPT_FAILED");
                 throw failure;
             }
         }
@@ -140,6 +156,7 @@ final class PolicyCipherManager implements CipherManager {
                 return result;
             } catch (RuntimeException failure) {
                 if (diagnostic != null) diagnostic.scriptFailed();
+                observeCipher("PLAYER_SCRIPT_FAILED");
                 throw failure;
             }
         }
@@ -156,6 +173,7 @@ final class PolicyCipherManager implements CipherManager {
                 return result;
             } catch (IOException | RuntimeException failure) {
                 if (diagnostic != null) diagnostic.scriptFailed();
+                observeCipher("TIMESTAMP_LOOKUP_FAILED");
                 throw failure;
             }
         }

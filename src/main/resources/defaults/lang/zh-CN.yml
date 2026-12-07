@@ -1239,3 +1239,12 @@ leveling:
   denied: "你没有操作权限，或请求已过期。"
   unavailable: "暂时无法使用等级系统，请稍后再试。"
   unranked: "这位成员在此范围没有排名。"
+
+monitoring:
+  health: "音乐后端健康状态"
+  no_data: "无数据"
+  music: "音乐播放统计"
+  system: "系统资源"
+  discord: "Discord 统计"
+  sqlite: "SQLite 统计"
+  music_usage: "用法：stats music [5m|1h|24h|7d|30d|startup]"

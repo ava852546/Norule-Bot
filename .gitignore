@@ -53,6 +53,7 @@ index.md
 /src/main/resources/web/short-url/_nuxt/
 
 *.log
+/logs/
 
 # Discord Bot credentials
 token

@@ -28,6 +28,9 @@ public final class GatewayMonitorService {
     private Integer serverCloseCode;
     private Integer clientCloseCode;
     private int attempts;
+    private long reconnects;
+    private long reconnectsCompleted;
+    private long resumed;
     private boolean attemptPending;
 
     public GatewayMonitorService(GatewayMonitoringConfig config) {
@@ -54,6 +57,7 @@ public final class GatewayMonitorService {
         if ("ATTEMPTING_TO_RECONNECT".equals(current)) {
             finishAttempt("FAILED", "UNKNOWN", now);
             attempts++;
+            reconnects++;
             attemptPending = true;
         } else if ("WAITING_TO_RECONNECT".equals(current) || "RECONNECT_QUEUED".equals(current)) {
             finishAttempt("FAILED", "UNKNOWN", now);
@@ -189,11 +193,19 @@ public final class GatewayMonitorService {
 
     private void finishAttempt(String result, String sessionResult, long now) {
         if (attemptPending) {
+            reconnectsCompleted++;
+            if ("RESUMED".equals(sessionResult)) resumed++;
             LOGGER.info("[Gateway] event=RECONNECT_RESULT attempt={} result={} session={} offlineSeconds={} reason={} serverCloseCode={} clientCloseCode={}",
                     attempts, result, sessionResult, offlineSeconds(now), reason, serverCloseCode, clientCloseCode);
             attemptPending = false;
         }
     }
+
+    public synchronized Snapshot snapshot() {
+        return new Snapshot(status, reconnects, reconnectsCompleted, resumed);
+    }
+
+    public record Snapshot(String status, long reconnects, long completedReconnects, long resumedReconnects) { }
 
     private long offlineSeconds(long now) {
         return offline ? TimeUnit.NANOSECONDS.toSeconds(now - offlineSince) : 0;

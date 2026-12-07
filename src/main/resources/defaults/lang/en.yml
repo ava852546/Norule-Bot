@@ -1286,3 +1286,12 @@ leveling:
   denied: "You do not have permission for this action, or it expired."
   unavailable: "Leveling is unavailable. Try again shortly."
   unranked: "This member has no rank in this view."
+
+monitoring:
+  health: "Music backend health"
+  no_data: "No data"
+  music: "Music playback statistics"
+  system: "System resources"
+  discord: "Discord statistics"
+  sqlite: "SQLite statistics"
+  music_usage: "Usage: stats music [5m|1h|24h|7d|30d|startup]"

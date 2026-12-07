@@ -1,6 +1,10 @@
 package com.norule.musicbot.gateway.youtube;
 
 import com.norule.musicbot.domain.music.ResolvedYouTubePlayback;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Backend;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Request;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Stage;
+import com.norule.musicbot.domain.music.TrackLoadContext;
 import com.norule.musicbot.domain.music.YouTubePlaybackException;
 import com.norule.musicbot.domain.music.YouTubePlaybackResolver;
 import com.norule.musicbot.domain.music.YoutubeFailureCategory;
@@ -96,12 +100,12 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
             resolved = resolver.resolve(videoId);
         }
         if (!resolved.usesCompanionStream()) {
-            logSelection(resolved);
+            logSelection(resolved, false);
             processSource(executor, resolved.primaryFailureCategory());
             return;
         }
 
-        logSelection(resolved);
+        logSelection(resolved, false);
         try {
             if (expiresSoon(resolved, clock.instant())) {
                 throw new YouTubePlaybackException(YoutubeFailureCategory.COMPANION_STREAM_UNAVAILABLE,
@@ -113,6 +117,8 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
                 throw streamFailure;
             }
             YouTubePlaybackException classified = classifyStreamFailure(streamFailure);
+            var request = observation();
+            if (request != null) request.error(Backend.COMPANION, Stage.CDN, classified.category().name(), true, videoId);
             LOGGER.warn(
                     "[NoRule] Companion audio stream failed: videoId={} stage={} "
                             + "category={} httpStatus={} failureType={}",
@@ -133,7 +139,7 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
             if (fallback.backend() != com.norule.musicbot.domain.music.YouTubePlaybackBackend.YOUTUBE_SOURCE) {
                 throw friendly(classified);
             }
-            logSelection(fallback);
+            logSelection(fallback, true);
             processSource(executor, classified.category());
         }
     }
@@ -264,14 +270,32 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
         );
     }
 
-    private void logSelection(ResolvedYouTubePlayback resolved) {
+    private void logSelection(ResolvedYouTubePlayback resolved, boolean cdnFailureAlreadyObserved) {
+        var request = observation();
+        if (request != null) {
+            if (resolved.usesCompanionStream()) {
+                request.streamReady(Backend.COMPANION);
+                request.stagePassed(Backend.COMPANION, Stage.STREAM);
+                request.stagePassed(Backend.COMPANION, Stage.AUTHENTICATION);
+            } else if (resolved.primaryFailureCategory() != null) {
+                if (!cdnFailureAlreadyObserved) {
+                    var category = resolved.primaryFailureCategory();
+                    request.error(Backend.COMPANION,
+                            category == YoutubeFailureCategory.COMPANION_AUTH_FAILED ? Stage.AUTHENTICATION : Stage.STREAM,
+                            category.name(), category != YoutubeFailureCategory.VIDEO_UNAVAILABLE, videoId);
+                }
+                request.fallback();
+                request.attempt(Backend.YOUTUBE_SOURCE);
+            }
+        }
         if (resolved.backend() == com.norule.musicbot.domain.music.YouTubePlaybackBackend.YOUTUBE_SOURCE
                 && resolved.primaryFailureCategory() != null) {
             LOGGER.info(
                     "[NoRule] YouTube playback fallback: videoId={} primaryBackend=COMPANION "
-                            + "primaryFailure={} configuredBackend=COMPANION actualBackend=YOUTUBE_SOURCE fallbackAttempted=true correlationId={}",
+                            + "primaryFailure={} primaryHttpStatus={} configuredBackend=COMPANION actualBackend=YOUTUBE_SOURCE fallbackAttempted=true correlationId={}",
                     videoId,
                     resolved.primaryFailureCategory(),
+                    resolved.primaryHttpStatus(),
                     getUserData() instanceof com.norule.musicbot.domain.music.TrackLoadContext context ? context.correlationId() : "-"
             );
             return;
@@ -281,6 +305,10 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
                 videoId,
                 resolved.backend()
         );
+    }
+
+    private Request observation() {
+        return getUserData() instanceof TrackLoadContext context ? context.observation() : null;
     }
 
     private String mimeBase(String mimeType) {

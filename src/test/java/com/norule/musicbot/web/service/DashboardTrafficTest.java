@@ -109,6 +109,16 @@ class DashboardTrafficTest {
     }
 
     @Test
+    void guildPermissionsDoNotExposeProcessHealthOrMusicMetrics(@TempDir Path directory) throws Exception {
+        try (var dashboard = new Dashboard(directory)) {
+            for (String session : List.of("first", "other")) {
+                assertEquals(404, dashboard.get(session, "/api/guild/1/health").statusCode());
+                assertEquals(404, dashboard.get(session, "/api/guild/1/stats/music").statusCode());
+            }
+        }
+    }
+
+    @Test
     void boundsSameAccountConcurrentReadsAndMergesMockDiscordMemberLookup(@TempDir Path directory) throws Exception {
         try (var dashboard = new Dashboard(directory)) {
             var member = new CompletableFuture<Member>();

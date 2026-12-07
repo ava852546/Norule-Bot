@@ -97,12 +97,13 @@ class FallbackYouTubePlaybackResolverTest {
     }
 
     private void assertSingleFallback(YoutubeFailureCategory category) throws Exception {
+        Integer status = category == YoutubeFailureCategory.COMPANION_STREAM_UNAVAILABLE ? 200 : null;
         AtomicInteger primaryAttempts = new AtomicInteger();
         AtomicInteger fallbackAttempts = new AtomicInteger();
         YouTubePlaybackResolver resolver = new FallbackYouTubePlaybackResolver(
                 videoId -> {
                     primaryAttempts.incrementAndGet();
-                    throw new YouTubePlaybackException(category, "temporary failure");
+                    throw new YouTubePlaybackException(category, "temporary failure", status, null);
                 },
                 videoId -> {
                     fallbackAttempts.incrementAndGet();
@@ -113,6 +114,7 @@ class FallbackYouTubePlaybackResolverTest {
         ResolvedYouTubePlayback resolved = resolver.resolve(VIDEO_ID);
         assertEquals(YouTubePlaybackBackend.YOUTUBE_SOURCE, resolved.backend());
         assertEquals(category, resolved.primaryFailureCategory());
+        assertEquals(status, resolved.primaryHttpStatus());
         assertEquals(1, primaryAttempts.get());
         assertEquals(1, fallbackAttempts.get());
     }

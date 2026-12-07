@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration>
+    <conversionRule conversionWord="safeMessage" class="com.norule.musicbot.bootstrap.RedactedLogMessage" />
+    <conversionRule conversionWord="safeException" class="com.norule.musicbot.bootstrap.RedactedLogMessage$ThrowableChain" />
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <filter class="com.norule.musicbot.discord.bot.infra.DiscordGlobalRateLimitLogFilter" />
         <encoder>
-            <pattern>%msg%n</pattern>
+            <charset>UTF-8</charset>
+            <pattern>%safeMessage%n%safeException</pattern>
         </encoder>
     </appender>
 
@@ -16,6 +19,10 @@
 
     <!-- HttpAudioTrack DEBUG includes the complete Companion proxy URL and its signed query. -->
     <logger name="com.sedmelluq.discord.lavaplayer.source.http.HttpAudioTrack" level="INFO" />
+    <!-- Playback failures reach TrackScheduler, which emits the correlated diagnostic. -->
+    <logger name="com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor" level="OFF" />
+    <logger name="org.apache.http.wire" level="OFF" />
+    <logger name="org.apache.http.headers" level="OFF" />
 
     <!-- Existing source and dictionary DEBUG may contain raw queries or upstream transport diagnostics. -->
     <logger name="com.norule.musicbot.gateway.youtube" level="INFO" />

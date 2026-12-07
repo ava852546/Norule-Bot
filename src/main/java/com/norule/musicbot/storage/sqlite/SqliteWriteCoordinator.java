@@ -42,6 +42,9 @@ final class SqliteWriteCoordinator {
     private final LongAdder busy = new LongAdder();
     private final LongAdder transactionMs = new LongAdder();
     private final LongAdder endToEndMs = new LongAdder();
+    private final LongAdder interrupted = new LongAdder();
+    private final com.norule.musicbot.domain.monitoring.LatencyHistogram queueWait = new com.norule.musicbot.domain.monitoring.LatencyHistogram();
+    private final com.norule.musicbot.domain.monitoring.LatencyHistogram transactionTime = new com.norule.musicbot.domain.monitoring.LatencyHistogram();
     private volatile Thread worker;
     private volatile boolean initialized;
     private boolean accepting = true;
@@ -201,6 +204,7 @@ final class SqliteWriteCoordinator {
         long started = System.nanoTime();
         if (++job.attempt == 1) {
             job.queueWaitMs = elapsedMs(started, job.queuedAt);
+            queueWait.record(job.queueWaitMs);
         }
         T result;
         try {
@@ -237,6 +241,7 @@ final class SqliteWriteCoordinator {
             long now = System.nanoTime();
             long duration = elapsedMs(now, started);
             transactionMs.add(duration);
+            transactionTime.record(duration);
             if (duration >= 2_000 && (!slowReported || now - nextSlowWarning >= 0)) {
                 slowReported = true;
                 nextSlowWarning = now + REPORT_INTERVAL;
@@ -356,6 +361,24 @@ final class SqliteWriteCoordinator {
     private int queueDepth() {
         synchronized (queueLock) {
             return depth;
+        }
+    }
+
+    void recordInterruptedWait() { interrupted.increment(); }
+
+    SqliteDatabase.Metrics metrics() {
+        return new SqliteDatabase.Metrics(path.getFileName().toString(), initialized, queueDepth(), committed.sum(),
+                failed.sum(), busy.sum(), interrupted.sum(), queueWait.sample(), transactionTime.sample(),
+                fileSize(path), fileSize(path.resolveSibling(path.getFileName() + "-wal")));
+    }
+
+    private static long fileSize(Path file) {
+        try {
+            return java.nio.file.Files.size(file);
+        } catch (java.nio.file.NoSuchFileException absent) {
+            return 0;
+        } catch (java.io.IOException unavailable) {
+            return -1;
         }
     }
 

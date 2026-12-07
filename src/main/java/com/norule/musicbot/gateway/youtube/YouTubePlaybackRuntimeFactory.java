@@ -2,6 +2,7 @@ package com.norule.musicbot.gateway.youtube;
 
 import com.norule.musicbot.config.domain.MusicConfig;
 import com.norule.musicbot.domain.music.CipherPolicy;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics;
 import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import dev.lavalink.youtube.cipher.LocalSignatureCipherManager;
 import dev.lavalink.youtube.cipher.RemoteCipherManager;
@@ -29,6 +30,16 @@ public final class YouTubePlaybackRuntimeFactory {
 
     static YouTubePlaybackTrackFactory create(MusicConfig.Youtube config, CipherPolicy policy,
                                               Function<String, String> environment) {
+        return create(config, policy, environment, null);
+    }
+
+    public static YouTubePlaybackTrackFactory createObserved(MusicConfig.Youtube config, CipherPolicy policy,
+                                                              MusicPlaybackMetrics metrics) {
+        return create(config, policy, System::getenv, metrics);
+    }
+
+    private static YouTubePlaybackTrackFactory create(MusicConfig.Youtube config, CipherPolicy policy,
+                                              Function<String, String> environment, MusicPlaybackMetrics metrics) {
         MusicConfig.Youtube effectiveConfig = config == null
                 ? MusicConfig.defaultValues().getYoutube()
                 : config;
@@ -47,6 +58,7 @@ public final class YouTubePlaybackRuntimeFactory {
         LOGGER.info("[NoRule] YouTube playback configuration: configuredBackend={} youtubeSourceCipher={} cipherPolicy={} configurationSource=music.cipher.enabled",
                 backend, policy.isAllowed(), policy.isAllowed() ? "ALLOWED" : "HARD_DISABLED");
         if (backend == YouTubePlaybackBackend.YOUTUBE_SOURCE) {
+            if (metrics != null) metrics.setEnabled(MusicPlaybackMetrics.Backend.COMPANION, false);
             return YouTubePlaybackTrackFactory.youtubeSource();
         }
 
@@ -100,6 +112,7 @@ public final class YouTubePlaybackRuntimeFactory {
         }
 
         boolean configured = client != null;
+        if (metrics != null) metrics.setEnabled(MusicPlaybackMetrics.Backend.COMPANION, configured);
         LOGGER.info("[NoRule] Invidious Companion configured: {}", configured);
         if (client == null) {
             String failureDetail = configurationFailure == null ? "configuration unavailable" : configurationFailure;
@@ -112,6 +125,8 @@ public final class YouTubePlaybackRuntimeFactory {
             };
         } else {
             CompanionPlaybackClient.HealthResult health = client.healthCheck();
+            if (metrics != null) metrics.observe(MusicPlaybackMetrics.Backend.COMPANION, MusicPlaybackMetrics.Stage.HTTP,
+                    health.healthy() ? null : "HEALTH_CHECK_FAILED", 0);
             if (health.healthy()) {
                 LOGGER.info("[NoRule] Invidious Companion connected: true");
                 LOGGER.info("[NoRule] Invidious Companion health: OK");
@@ -143,6 +158,13 @@ public final class YouTubePlaybackRuntimeFactory {
                                                          MusicConfig.Cipher cipherConfig, CipherPolicy policy,
                                                          MusicConfig.Youtube.AuthMode authMode,
                                                          YouTubePlaybackTrackFactory trackFactory) {
+        return createSource(youtubeConfig, cipherConfig, policy, authMode, trackFactory, null);
+    }
+
+    public static YoutubeAudioSourceManager createSource(MusicConfig.Youtube youtubeConfig,
+                                                         MusicConfig.Cipher cipherConfig, CipherPolicy policy,
+                                                         MusicConfig.Youtube.AuthMode authMode,
+                                                         YouTubePlaybackTrackFactory trackFactory, MusicPlaybackMetrics metrics) {
         var clientArray = YoutubeClientRegistry.create(youtubeConfig, authMode);
         LOGGER.info("[NoRule] YouTube clients: state=CONFIGURED clients={} authMode={} restartRequired=true",
                 java.util.Arrays.stream(clientArray).map(client -> client.getIdentifier()).toList(), authMode);
@@ -168,8 +190,11 @@ public final class YouTubePlaybackRuntimeFactory {
         YoutubeAudioSourceManager source = new BackendYoutubeAudioSourceManager(trackFactory, clientArray);
         source.getContextFilter().setCipherConfig(remoteCipherPassword, remoteCipherUserAgent,
                 dev.lavalink.youtube.YoutubeSource.VERSION);
+        if (metrics != null) metrics.setEnabled(MusicPlaybackMetrics.Backend.EJS_CIPHER,
+                () -> remoteCipherUrl != null && policy.isAllowed());
         source.setCipherManager(new PolicyCipherManager(policy, () -> remoteCipherUrl == null
-                ? new LocalSignatureCipherManager() : new RemoteCipherManager(remoteCipherUrl)));
+                ? new LocalSignatureCipherManager() : new RemoteCipherManager(remoteCipherUrl), null,
+                remoteCipherUrl == null ? null : metrics));
         return source;
     }
 

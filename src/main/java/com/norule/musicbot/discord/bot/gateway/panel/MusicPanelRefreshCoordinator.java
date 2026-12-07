@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 
 /** Per-guild bounded pending work. JDA owns rate limiting for the single submitted edit. */
 public final class MusicPanelRefreshCoordinator implements AutoCloseable {
+    private final com.norule.musicbot.domain.monitoring.LatencyHistogram refreshLatency = new com.norule.musicbot.domain.monitoring.LatencyHistogram();
     public static final long DEBOUNCE_MILLIS = 750L;
     public static final long MIN_UPDATE_INTERVAL_MILLIS = 1_000L;
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelRefreshCoordinator.class);
@@ -237,6 +238,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 result = "FAILED";
             } else if (state.admitted) {
                 state.successCount++;
+                refreshLatency.record(state.lastTotalMs);
                 result = "SUCCESS";
             } else {
                 state.skippedCount++;
@@ -377,6 +379,21 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             return state.inFlight || !state.pending.isEmpty() || !state.manual.isEmpty();
         }
     }
+
+    public RuntimeMetrics runtimeMetrics() {
+        int waiting = 0;
+        int active = 0;
+        for (RefreshState state : states.values()) {
+            synchronized (state) {
+                waiting += state.manual.size() + (state.pending.isEmpty() ? 0 : 1);
+                if (state.inFlight) active++;
+            }
+        }
+        return new RuntimeMetrics(waiting, active, refreshLatency.sample());
+    }
+
+    public record RuntimeMetrics(int waiting, int inFlight,
+                                 com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample completion) { }
 
     /** Dirty batch data alone must not suppress the ordinary progress cadence. */
     public boolean hasScheduledWork(long guildId) {

@@ -1,5 +1,7 @@
 package com.norule.musicbot.domain.music;
 
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Request;
+
 public record TrackLoadContext(
         String originalInput,
         String resolvedIdentifier,
@@ -13,8 +15,17 @@ public record TrackLoadContext(
         long guildId,
         String requestId,
         String batchId,
-        String requestSource
+        String requestSource,
+        Request observation
 ) {
+    public TrackLoadContext(String originalInput, String resolvedIdentifier, String sourceName, Long requesterId,
+                            String requesterName, int recoveryAttempts, long recoveryResumePosition,
+                            String correlationId, java.util.List<Throwable> failures, long guildId,
+                            String requestId, String batchId, String requestSource) {
+        this(originalInput, resolvedIdentifier, sourceName, requesterId, requesterName, recoveryAttempts,
+                recoveryResumePosition, correlationId, failures, guildId, requestId, batchId, requestSource, null);
+    }
+
     public TrackLoadContext(String originalInput, String resolvedIdentifier, String sourceName, Long requesterId,
                             String requesterName, int recoveryAttempts, long recoveryResumePosition,
                             String correlationId, java.util.List<Throwable> failures) {
@@ -24,7 +35,12 @@ public record TrackLoadContext(
 
     public TrackLoadContext withRequestTrace(long guildId, String requestId, String batchId, String requestSource) {
         return new TrackLoadContext(originalInput, resolvedIdentifier, sourceName, requesterId, requesterName,
-                recoveryAttempts, recoveryResumePosition, correlationId, failures, guildId, requestId, batchId, requestSource);
+                recoveryAttempts, recoveryResumePosition, correlationId, failures, guildId, requestId, batchId, requestSource, observation);
+    }
+
+    public TrackLoadContext withObservation(Request request) {
+        return new TrackLoadContext(originalInput, resolvedIdentifier, sourceName, requesterId, requesterName,
+                recoveryAttempts, recoveryResumePosition, request.id(), failures, guildId, request.id(), batchId, requestSource, request);
     }
     public TrackLoadContext(String originalInput, String resolvedIdentifier, String sourceName,
                             Long requesterId, String requesterName, int recoveryAttempts,
@@ -62,7 +78,7 @@ public record TrackLoadContext(
                 attempts,
                 resumePosition,
                 correlationId,
-                failures, guildId, requestId, batchId, requestSource
+                failures, guildId, requestId, batchId, requestSource, observation
         );
     }
 
@@ -71,7 +87,7 @@ public record TrackLoadContext(
         var history = new java.util.ArrayList<>(failures);
         history.add(failure);
         return new TrackLoadContext(originalInput, resolvedIdentifier, sourceName, requesterId, requesterName,
-                recoveryAttempts, recoveryResumePosition, correlationId, history, guildId, requestId, batchId, requestSource);
+                recoveryAttempts, recoveryResumePosition, correlationId, history, guildId, requestId, batchId, requestSource, observation);
     }
 
     public TrackLoadContext resetRecovery() {

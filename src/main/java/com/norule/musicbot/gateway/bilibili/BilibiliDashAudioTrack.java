@@ -5,6 +5,9 @@ import com.norule.musicbot.domain.music.bilibili.BilibiliFailureCategory;
 import com.norule.musicbot.domain.music.bilibili.BilibiliFailureClassifier;
 import com.norule.musicbot.domain.music.bilibili.BilibiliFailureStage;
 import com.norule.musicbot.domain.music.bilibili.BilibiliRequestException;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Backend;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Stage;
+import com.norule.musicbot.domain.music.TrackLoadContext;
 import com.sedmelluq.discord.lavaplayer.container.mpeg.MpegAudioTrack;
 import com.sedmelluq.discord.lavaplayer.tools.JsonBrowser;
 import com.sedmelluq.discord.lavaplayer.tools.FriendlyException;
@@ -43,8 +46,12 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
 
     @Override public void process(LocalAudioTrackExecutor executor) throws Exception {
         try (HttpInterface http = source.httpInterface()) {
-            source.cdnRequests().checkAvailable(id, correlationId);
+            source.cdnRequests().checkAvailable(id, correlationId());
             List<URI> urls = playbackUrls(http);
+            if (getUserData() instanceof TrackLoadContext context && context.observation() != null) {
+                context.observation().streamReady(Backend.BILIBILI_CDN);
+                context.observation().stagePassed(Backend.BILIBILI_API, Stage.STREAM);
+            }
             try (var stream = new DashStream(http, urls)) {
                 processDelegate(new MpegAudioTrack(trackInfo, stream), executor);
             }
@@ -61,6 +68,10 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
                     new BilibiliFailureClassifier().classify(failure, BilibiliFailureStage.PLAYBACK).retryable(),
                     id, failure);
         }
+    }
+
+    private String correlationId() {
+        return getUserData() instanceof TrackLoadContext context ? context.correlationId() : correlationId;
     }
 
     static BilibiliFailureStage processingStage(Throwable failure) {
@@ -206,7 +217,7 @@ final class BilibiliDashAudioTrack extends DelegatedAudioTrack {
 
         private void connectCandidates() throws IOException {
             var guard = source.cdnRequests();
-            var attempt = guard.acquire(id, correlationId);
+            var attempt = guard.acquire(id, correlationId());
             boolean probe = attempt.state() == BilibiliCircuitBreaker.State.HALF_OPEN;
             int status = 0;
             int systemicStatus = 0;

@@ -33,6 +33,7 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     private final BiConsumer<String, String> routeObserver;
     private static final AtomicLong ATTEMPTS = new AtomicLong();
     private final AtomicLong rateLimitedAttempts = new AtomicLong();
+    private final java.util.concurrent.atomic.LongAdder httpAttempts = new java.util.concurrent.atomic.LongAdder();
     private final Map<String, Long> nextWarnings = new LinkedHashMap<>();
     private final Map<String, Integer> suppressed = new LinkedHashMap<>();
 
@@ -155,9 +156,11 @@ public final class DiscordRateLimitInterceptor implements Interceptor {
     }
 
     public long rateLimitedAttempts() { return rateLimitedAttempts.get(); }
+    public long httpAttempts() { return httpAttempts.sum(); }
 
     @Override
     public Response intercept(Chain chain) throws IOException {
+        httpAttempts.increment();
         var request = chain.request();
         String path = request.url().encodedPath().replaceFirst("^/api(?:/v[0-9]+)?", "");
         String key = request.method() + " " + path;

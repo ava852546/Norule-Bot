@@ -34,7 +34,12 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
     private final java.util.Map<String, TracedLoad> tracedLoads = new java.util.concurrent.ConcurrentHashMap<>();
     private record TracedLoad(String identifier, CompanionRequestTrace trace, long expires) { }
 
-    @Override public synchronized String traceLoad(String identifier, long guildId, String requestId, String source) {
+    @Override public String traceLoad(String identifier, long guildId, String requestId, String source) {
+        return traceLoad(identifier, guildId, requestId, source, null);
+    }
+
+    @Override public synchronized String traceLoad(String identifier, long guildId, String requestId, String source,
+            com.norule.musicbot.domain.music.MusicPlaybackMetrics.Request observation) {
         if (trackFactory.backend() != YouTubePlaybackBackend.COMPANION) return identifier;
         if (identifier == null || !(identifier.startsWith("ytsearch:") || identifier.startsWith("ytmsearch:")
                 || identifier.matches("[A-Za-z0-9_-]{11}")
@@ -46,7 +51,7 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         var batch = java.util.regex.Pattern.compile("(?:^| )batchId=([^ ]+)").matcher(source);
         var request = java.util.regex.Pattern.compile("(?:^| )requestId=([^ ]+)").matcher(source);
         tracedLoads.put(token, new TracedLoad(identifier, new CompanionRequestTrace(guildId, request.find() ? request.group(1) : requestId,
-                batch.find() ? batch.group(1) : "-", source.split(" ", 2)[0]), now + 30_000));
+                batch.find() ? batch.group(1) : "-", source.split(" ", 2)[0], observation), now + 30_000));
         return token;
     }
 
@@ -161,10 +166,13 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         if (trackFactory instanceof CompanionYouTubePlaybackTrackFactory companion
                 && videoId != null && videoId.matches("[A-Za-z0-9_-]{11}")
                 && isSingleVideo(url)) {
+            var trace = CompanionRequestTrace.CURRENT.get();
+            var observation = trace == null ? null : trace.observation();
             try {
                 // Resolve once, before upstream's per-client loop. A Companion failure
                 // must not retry this same request for every youtube-source client.
                 AudioTrack track = buildAudioTrack(companion.loadMetadata(videoId));
+                if (observation != null) observation.metadata(com.norule.musicbot.domain.music.MusicPlaybackMetrics.Backend.COMPANION, true);
                 return ignored -> track;
             } catch (com.norule.musicbot.domain.music.YouTubePlaybackException failure) {
                 if (!companion.allowsSourceFallback(videoId, failure)) {
@@ -176,8 +184,14 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
                                 ? com.sedmelluq.discord.lavaplayer.tools.FriendlyException.Severity.COMMON
                                 : com.sedmelluq.discord.lavaplayer.tools.FriendlyException.Severity.SUSPICIOUS, failure);
                 }
-                LOGGER.info("event=YOUTUBE_METADATA_FALLBACK videoId={} primaryFailure={} actualBackend=YOUTUBE_SOURCE",
-                        videoId, failure.category());
+                if (observation != null) {
+                    observation.error(com.norule.musicbot.domain.music.MusicPlaybackMetrics.Backend.COMPANION,
+                            com.norule.musicbot.domain.music.MusicPlaybackMetrics.Stage.METADATA, failure.category().name(),
+                            failure.category() != com.norule.musicbot.domain.music.YoutubeFailureCategory.VIDEO_UNAVAILABLE, videoId);
+                    observation.fallback();
+                }
+                LOGGER.info("event=YOUTUBE_METADATA_FALLBACK videoId={} primaryFailure={} httpStatus={} actualBackend=YOUTUBE_SOURCE correlationId={}",
+                        videoId, failure.category(), failure.httpStatus(), trace == null ? "-" : trace.requestId());
             }
         }
         Router route = super.routeFromVideoId(http, videoId, url);

@@ -118,6 +118,10 @@ public class MusicCommandService extends ListenerAdapter {
     private final AtomicReference<I18nService> i18n = new AtomicReference<>();
 
     private final MusicPanelRuntime musicPanelRuntime;
+
+    public com.norule.musicbot.discord.bot.gateway.panel.MusicPanelRefreshCoordinator.RuntimeMetrics panelRuntimeMetrics() {
+        return musicPanelRuntime.musicPanelRefreshService().runtimeMetrics();
+    }
     private final CommandCooldownService commandCooldownService;
     private final TransientStateCleanupService transientStateCleanupService;
     private final PrefixCommandRouter prefixCommandRouter;

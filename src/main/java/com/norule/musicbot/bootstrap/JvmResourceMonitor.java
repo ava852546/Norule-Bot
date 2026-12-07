@@ -24,6 +24,7 @@ final class JvmResourceMonitor implements AutoCloseable {
     private volatile boolean pauseRecordingAvailable;
     private long previousCollections;
     private long previousCollectionMillis;
+    private volatile MusicThreads musicThreads = new MusicThreads(0, 0);
 
     JvmResourceMonitor() {
         gcRecording = startPauseRecording();
@@ -72,11 +73,17 @@ final class JvmResourceMonitor implements AutoCloseable {
         for (Thread.State state : Thread.State.values()) {
             states.put(state, 0);
         }
+        int playbackWorkers = 0;
+        int metadataWorkers = 0;
         for (ThreadInfo thread : threads.getThreadInfo(threads.getAllThreadIds(), 0)) {
             if (thread != null) {
                 states.merge(thread.getThreadState(), 1, Integer::sum);
+                String name = thread.getThreadName();
+                if (name.startsWith("lava-daemon-pool-playback-")) playbackWorkers++;
+                if (name.startsWith("lava-daemon-pool-info-loader-")) metadataWorkers++;
             }
         }
+        musicThreads = new MusicThreads(playbackWorkers, metadataWorkers);
         long collections = collectionCount();
         long collectionMillis = collectionMillis();
         PauseSample pauses = drainPauses();
@@ -90,6 +97,10 @@ final class JvmResourceMonitor implements AutoCloseable {
         previousCollectionMillis = collectionMillis;
         return sample;
     }
+
+    MusicThreads musicThreads() { return musicThreads; }
+
+    record MusicThreads(int playbackWorkers, int metadataWorkers) { }
 
     private synchronized void recordPause(long duration) {
         pauseNanos += duration;

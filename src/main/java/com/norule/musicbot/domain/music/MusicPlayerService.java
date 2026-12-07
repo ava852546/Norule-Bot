@@ -1,6 +1,11 @@
 package com.norule.musicbot.domain.music;
 
 import com.norule.musicbot.config.domain.MusicConfig;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Backend;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Request;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Source;
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Stage;
+import com.norule.musicbot.service.music.MusicFailureLog;
 import com.norule.musicbot.service.music.BilibiliLoadScheduler;
 import com.norule.musicbot.service.music.PlaylistLoadCoordinator;
 import java.util.concurrent.CompletableFuture;
@@ -72,6 +77,8 @@ import java.util.regex.Pattern;
 
 public class MusicPlayerService {
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPlayerService.class);
+    private final MusicPlaybackMetrics playbackMetrics;
+    private final MusicFailureLog failureLog = new MusicFailureLog();
     private static final String YT_SEARCH_PREFIX = "ytsearch:";
     private static final Pattern JSON_FIELD_PATTERN_TEMPLATE = Pattern.compile("\"%s\"\\s*:\\s*\"(.*?)\"");
     private static final long SPOTIFY_RATE_LIMIT_COOLDOWN_MS = 10 * 60_000L;
@@ -127,6 +134,7 @@ public class MusicPlayerService {
         int queued;
         final PlaylistLoadCoordinator.EntryContext context;
         final String source;
+        MusicPlaybackMetrics.Request observation;
         Consumer<Runnable> commit = Runnable::run;
         LoadProgress(PlaylistLoadCoordinator.EntryContext context) { this(context, "PLAYLIST_LOAD"); }
         LoadProgress(PlaylistLoadCoordinator.EntryContext context, String source) {
@@ -158,7 +166,12 @@ public class MusicPlayerService {
     private boolean stoppingPlayback;
     private boolean loadsClosed;
     private final List<BiConsumer<Long, MusicStateChange>> stateChangeListeners = new CopyOnWriteArrayList<>();
-    private final Map<Long, Set<Object>> pendingPlaybackLoads = new ConcurrentHashMap<>();
+    private final Map<Long, Set<PlaybackLoad>> pendingPlaybackLoads = new ConcurrentHashMap<>();
+    private static final class PlaybackLoad {
+        private final Request observation;
+        private PlaybackLoad(Request observation) { this.observation = observation; }
+        private void cancelObservation() { if (observation != null) observation.cancel(false); }
+    }
     private final Map<Long, Consumer<MusicStateChange>> guildStateListeners = new ConcurrentHashMap<>();
     private final Map<Long, Long> lastCommandChannelByGuild = new ConcurrentHashMap<>();
     private final Map<Long, String> autoplayNoticeByGuild = new ConcurrentHashMap<>();
@@ -282,6 +295,25 @@ public class MusicPlayerService {
                               AudioSourceManager bilibiliSourceManager,
                               CipherPolicy cipherPolicy,
                               Function<MusicConfig.Youtube.AuthMode, YoutubeAudioSourceManager> youtubeSourceFactory) {
+        this(dataDir, historyLimitProvider, statsRetentionDaysProvider, playlistTrackLimitProvider, globalMusicConfig,
+                sqliteDbPath, spotifyPlaylistInspector, youtubePlaybackTrackFactory, bilibiliSourceManager, cipherPolicy,
+                youtubeSourceFactory, new MusicPlaybackMetrics());
+    }
+
+    @SuppressWarnings("deprecation")
+    public MusicPlayerService(Path dataDir,
+                              LongToIntFunction historyLimitProvider,
+                              LongToIntFunction statsRetentionDaysProvider,
+                              LongToIntFunction playlistTrackLimitProvider,
+                              MusicConfig globalMusicConfig,
+                              Path sqliteDbPath,
+                              SpotifyPlaylistInspector spotifyPlaylistInspector,
+                              YouTubePlaybackTrackFactory youtubePlaybackTrackFactory,
+                              AudioSourceManager bilibiliSourceManager,
+                              CipherPolicy cipherPolicy,
+                              Function<MusicConfig.Youtube.AuthMode, YoutubeAudioSourceManager> youtubeSourceFactory,
+                              MusicPlaybackMetrics playbackMetrics) {
+        this.playbackMetrics = Objects.requireNonNull(playbackMetrics);
         this.cipherPolicy = Objects.requireNonNull(cipherPolicy, "cipherPolicy");
         this.musicDataService = new MusicDataService(
                 dataDir,
@@ -484,7 +516,7 @@ public class MusicPlayerService {
             System.out.println("[NoRule] LavaSrc Spotify source registered.");
             return true;
         } catch (Exception ex) {
-            System.out.println("[NoRule] Failed to initialize LavaSrc Spotify source, fallback enabled: " + ex.getMessage());
+            LOGGER.warn("[NoRule] Failed to initialize LavaSrc Spotify source, fallback enabled: exception={}", ex.getClass().getSimpleName());
             return false;
         }
     }
@@ -819,6 +851,17 @@ public class MusicPlayerService {
         catch (RuntimeException failure) { LOGGER.warn("Music diagnostic event delivery failed: guildId={}", event.guildId()); }
     }
     private void confirmDiagnosticPlayback(long guildId, AudioTrack track) {
+        TrackLoadContext trace = readContext(track);
+        if (trace != null && trace.observation() != null) {
+            var observed = trace.observation();
+            var backend = observed.backend() == null ? playbackBackend(track) : observed.backend();
+            observed.audioFrame(backend);
+            if (backend == Backend.BILIBILI_CDN || backend == Backend.COMPANION) {
+                playbackMetrics.observe(backend, MusicPlaybackMetrics.Stage.CDN, null, guildId);
+            }
+            LOGGER.debug("event=MUSIC_AUDIO_FRAME requestId={} correlationId={} guildId={} actualBackend={}",
+                    trace.requestId(), trace.correlationId(), guildId, backend);
+        }
         TrackLoadContext context = readContext(track);
         String url = MusicDiagnostics.publicSongUrl(context == null ? null : context.originalInput());
         if (url == null) url = MusicDiagnostics.publicSongUrl(track.getInfo().uri);
@@ -872,18 +915,19 @@ public class MusicPlayerService {
         return playlistLoads.hasPending(guildId);
     }
 
-    private Object beginPlaybackLoad(long guildId, boolean playlistEntry) {
-        Object token = new Object();
+    private PlaybackLoad beginPlaybackLoad(long guildId, LoadProgress progress) {
+        var token = new PlaybackLoad(progress == null ? null : progress.observation);
         pendingPlaybackLoads.compute(guildId, (id, loads) -> {
             if (loads == null) loads = ConcurrentHashMap.newKeySet();
             loads.add(token);
             return loads;
         });
-        notifyStateChanged(guildId, playlistEntry ? MusicStateChange.BATCH_PROGRESS : MusicStateChange.STATE_CHANGED);
+        notifyStateChanged(guildId, progress != null && progress.context != null
+                ? MusicStateChange.BATCH_PROGRESS : MusicStateChange.STATE_CHANGED);
         return token;
     }
 
-    private void endPlaybackLoad(long guildId, Object token, boolean playlistEntry) {
+    private void endPlaybackLoad(long guildId, PlaybackLoad token, boolean playlistEntry) {
         pendingPlaybackLoads.computeIfPresent(guildId, (id, loads) -> {
             loads.remove(token);
             return loads.isEmpty() ? null : loads;
@@ -891,7 +935,7 @@ public class MusicPlayerService {
         notifyStateChanged(guildId, playlistEntry ? MusicStateChange.BATCH_PROGRESS : MusicStateChange.STATE_CHANGED);
     }
 
-    private boolean isPlaybackLoadCurrent(long guildId, Object token) {
+    private boolean isPlaybackLoadCurrent(long guildId, PlaybackLoad token) {
         var loads = pendingPlaybackLoads.get(guildId);
         return loads != null && loads.contains(token);
     }
@@ -903,13 +947,20 @@ public class MusicPlayerService {
 
     private void submitLoad(long guildId, GuildMusicManager manager, String identifier, String source,
                             java.util.function.BooleanSupplier current, AudioLoadResultHandler handler) {
+        submitLoad(guildId, manager, identifier, source, null, current, handler);
+    }
+
+    private void submitLoad(long guildId, GuildMusicManager manager, String identifier, String source,
+                            Request observation, java.util.function.BooleanSupplier current, AudioLoadResultHandler handler) {
         BiConsumer<String, AudioLoadResultHandler> start = (requestId, callback) -> {
             if (!current.getAsBoolean()) { callback.noMatches(); return; }
+            String correlation = observation == null ? requestId : observation.id();
             if (bilibiliSourceLifecycle != null && BilibiliVideoIdentifier.isBilibiliInput(identifier))
-                bilibiliSourceLifecycle.traceNextLoad(identifier, "loadRequestId=" + requestId + " guildId=" + guildId + " source=" + source);
+                bilibiliSourceLifecycle.traceNextLoad(identifier, "loadRequestId=" + requestId + " correlationId=" + correlation
+                        + " guildId=" + guildId + " source=" + source);
             String tracedIdentifier = identifier;
             var youtube = playerManager.source(YoutubeAudioSourceManager.class);
-            if (youtube instanceof SourceLoadTracing tracing) tracedIdentifier = tracing.traceLoad(identifier, guildId, requestId, source);
+            if (youtube instanceof SourceLoadTracing tracing) tracedIdentifier = tracing.traceLoad(identifier, guildId, correlation, source, observation);
             if (manager == null) playerManager.loadItem(tracedIdentifier, callback);
             else playerManager.loadItemOrdered(manager, tracedIdentifier, callback);
         };
@@ -921,7 +972,7 @@ public class MusicPlayerService {
 
     private void loadPlaybackItem(long guildId, GuildMusicManager manager, String identifier, String source,
                                   LoadProgress progress, AudioLoadResultHandler handler) {
-        Object token = beginPlaybackLoad(guildId, progress != null && progress.context != null);
+        PlaybackLoad token = beginPlaybackLoad(guildId, progress);
         Consumer<Runnable> commit = action -> {
             Runnable guarded = () -> {
                 synchronized (manager.getScheduler()) {
@@ -934,9 +985,11 @@ public class MusicPlayerService {
         if (progress != null) progress.commit = commit;
         Consumer<Runnable> deliver = action -> {
             if (isPlaybackLoadCurrent(guildId, token)) action.run();
+            else token.cancelObservation();
         };
         try {
             submitLoad(guildId, manager, identifier, source,
+                    progress == null ? null : progress.observation,
                     () -> isPlaybackLoadCurrent(guildId, token) && (progress == null || progress.context == null
                             || progress.context.isCurrent().getAsBoolean()), new AudioLoadResultHandler() {
                 @Override
@@ -978,6 +1031,7 @@ public class MusicPlayerService {
             });
         } catch (RuntimeException error) {
             endPlaybackLoad(guildId, token, progress != null && progress.context != null);
+            if (progress != null && progress.observation != null) progress.observation.failure();
             throw error;
         }
     }
@@ -1145,16 +1199,29 @@ public class MusicPlayerService {
                       String userInput, String identifier, String sourceLabel, boolean allowFallback,
                       Long requesterId, String requesterName, int spotifyRateLimitRetryAttempt,
                       SpotifyPlaylistInspector.Inspection spotifyPlaylistInspection, LoadProgress progress) {
+        if (progress.observation == null) {
+            progress.observation = playbackMetrics.begin(requestSource(sourceLabel, userInput), guildId,
+                    progress.context == null ? null : progress.context.requestId());
+        }
+        var observation = progress.observation;
+        var metadataBackend = metadataBackend(observation.source(), identifier);
+        Consumer<String> reply = message -> {
+            if (progress.queued == 0) {
+                observation.metadata(metadataBackend, progress.loaded != 0);
+                observation.failure();
+            }
+            messageSender.accept(message);
+        };
         String inputError = validateInputForLoad(userInput);
         if (inputError != null) {
-            messageSender.accept("LOAD_FAILED:" + inputError);
+            reply.accept("LOAD_FAILED:" + inputError);
             return;
         }
         if (isSpotifyPlaylistUrl(userInput) && spotifyPlaylistLoadCooldownMs > 0L) {
             long now = System.currentTimeMillis();
             Long cooldownUntil = spotifyPlaylistCooldownByGuild.get(guildId);
             if (cooldownUntil != null && cooldownUntil > now) {
-                messageSender.accept("LOAD_FAILED:" + SPOTIFY_PLAYLIST_COOLDOWN_ERROR_KEY);
+                reply.accept("LOAD_FAILED:" + SPOTIFY_PLAYLIST_COOLDOWN_ERROR_KEY);
                 return;
             }
         }
@@ -1162,13 +1229,13 @@ public class MusicPlayerService {
             long now = System.currentTimeMillis();
             Long guildLimitedUntil = spotifyRateLimitGuildCooldownUntil.get(guildId);
             if (guildLimitedUntil != null && guildLimitedUntil > now) {
-                messageSender.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
+                reply.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
                 return;
             }
             if (requesterId != null) {
                 Long userLimitedUntil = spotifyRateLimitUserCooldownUntil.get(requesterId);
                 if (userLimitedUntil != null && userLimitedUntil > now) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
                     return;
                 }
             }
@@ -1177,7 +1244,7 @@ public class MusicPlayerService {
             inspectSpotifyPlaylistThenLoad(
                     guildId,
                     guildMusicManager,
-                    messageSender,
+                    reply,
                     userInput,
                     identifier,
                     sourceLabel,
@@ -1192,10 +1259,11 @@ public class MusicPlayerService {
             List<AudioTrack> cachedTracks = getCachedYoutubePlaylistTracks(userInput);
             if (!cachedTracks.isEmpty()) {
                 List<AudioTrack> limited = cachedTracks.stream().limit(playlistTrackLimit).toList();
+                if (!limited.isEmpty()) observation.metadata(null, true);
                 if (progress != null && !limited.isEmpty()) progress.markLoaded();
                 AudioTrack firstQueued = enqueuePlaylistTracksBatched(
                         guildMusicManager, limited, sourceLabel, requesterId, requesterName, userInput, identifier, progress);
-                messageSender.accept(firstQueued == null
+                reply.accept(firstQueued == null
                         ? "LOAD_FAILED:" + YOUTUBE_PRECHECK_BLOCKED_ERROR_KEY
                         : firstQueued.getInfo().title);
                 return;
@@ -1207,25 +1275,27 @@ public class MusicPlayerService {
                         + " requestId=" + progress.context.requestId()) + " userId=" + requesterId, progress, new AudioLoadResultHandler() {
             @Override
             public void trackLoaded(AudioTrack track) {
+                observation.metadata(metadataBackend, true);
                 if (progress != null) progress.markLoaded();
                 YouTubePlaybackPrecheckResult precheck = precheckTrack(track, sourceLabel);
                 if (!precheck.allowsQueue()) {
-                    messageSender.accept("LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
+                    reply.accept("LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
                     return;
                 }
                 commitLoad(progress, () -> {
                     applyTrackMetadata(track, sourceLabel, requesterId, requesterName, userInput, identifier);
                     queuePlaybackTrack(guildMusicManager, track, progress);
                     if (progress != null) progress.markQueued();
-                    messageSender.accept(track.getInfo().title);
+                    reply.accept(track.getInfo().title);
                 });
             }
 
             @Override
             public void playlistLoaded(AudioPlaylist playlist) {
+                if (!playlist.getTracks().isEmpty()) observation.metadata(metadataBackend, true);
                 if (progress != null && !playlist.getTracks().isEmpty()) progress.markLoaded();
                 if (playlist.getTracks().isEmpty()) {
-                    messageSender.accept("NO_MATCH");
+                    reply.accept("NO_MATCH");
                     return;
                 }
                 if (isSpotifyPlaylistUrl(userInput) && spotifyPlaylistLoadCooldownMs > 0L) {
@@ -1240,7 +1310,7 @@ public class MusicPlayerService {
                             queuePlaybackTrack(guildMusicManager, track, progress);
                             if (progress != null) progress.markQueued();
                         }
-                        messageSender.accept(playlist.getTracks().get(0).getInfo().title);
+                        reply.accept(playlist.getTracks().get(0).getInfo().title);
                     });
                     return;
                 }
@@ -1259,7 +1329,7 @@ public class MusicPlayerService {
                             userInput,
                             identifier, progress
                     );
-                    messageSender.accept(firstQueued == null
+                    reply.accept(firstQueued == null
                             ? "LOAD_FAILED:" + YOUTUBE_PRECHECK_BLOCKED_ERROR_KEY
                             : firstQueued.getInfo().title);
                     return;
@@ -1269,20 +1339,20 @@ public class MusicPlayerService {
                         : playlist.getTracks().get(0);
                 YouTubePlaybackPrecheckResult precheck = precheckTrack(firstTrack, sourceLabel);
                 if (!precheck.allowsQueue()) {
-                    messageSender.accept("LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
+                    reply.accept("LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
                     return;
                 }
                 commitLoad(progress, () -> {
                     applyTrackMetadata(firstTrack, sourceLabel, requesterId, requesterName, userInput, identifier);
                     queuePlaybackTrack(guildMusicManager, firstTrack, progress);
                     if (progress != null) progress.markQueued();
-                    messageSender.accept(firstTrack.getInfo().title);
+                    reply.accept(firstTrack.getInfo().title);
                 });
             }
 
             @Override
             public void noMatches() {
-                messageSender.accept("NO_MATCH");
+                reply.accept("NO_MATCH");
             }
 
             @Override
@@ -1296,9 +1366,10 @@ public class MusicPlayerService {
                             guildId,
                             firstNonBlank(userInput, identifier),
                             bilibiliFailure,
-                            exception
+                            exception,
+                            observation
                     );
-                    messageSender.accept("LOAD_FAILED:" + bilibiliFailure.errorKey());
+                    reply.accept("LOAD_FAILED:" + bilibiliFailure.errorKey());
                     return;
                 }
                 if (isYoutubeLoadAttempt(userInput, identifier, sourceLabel, exception)) {
@@ -1309,15 +1380,20 @@ public class MusicPlayerService {
                             extractYouTubeVideoId(firstNonBlank(userInput, identifier)),
                             "-",
                             youtubeFailure,
-                            exception
+                            exception,
+                            observation.id()
                     );
-                    messageSender.accept("LOAD_FAILED:" + youtubeFailure.errorKey());
+                    reportYoutubeObservation(guildId, extractYouTubeVideoId(firstNonBlank(userInput, identifier)),
+                            youtubeFailure, exception, observation, MusicPlaybackMetrics.Stage.METADATA);
+                    reply.accept("LOAD_FAILED:" + youtubeFailure.errorKey());
                     return;
                 }
                 AudioLoadFailureClassifier.Category category = resolveLoadFailureCategory(
                         exception,
                         spotifyPlaylistInspection
                 );
+                reportGenericObservation(guildId, "-", metadataBackend, MusicPlaybackMetrics.Stage.METADATA,
+                        category, exception, observation);
                 logLoadFailureDetails(
                         "queue/load",
                         guildId,
@@ -1329,45 +1405,46 @@ public class MusicPlayerService {
                 );
                 if (isSpotifyPlaylistUrl(userInput)
                         && category == AudioLoadFailureClassifier.Category.SPOTIFY_GENERATED_PLAYLIST_UNAVAILABLE) {
-                    messageSender.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
+                    reply.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
                     return;
                 }
                 if (isSpotifyJamLink(userInput)) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_JAM_UNSUPPORTED_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_JAM_UNSUPPORTED_ERROR_KEY);
                     return;
                 }
                 if (isSpotifyProfileLink(userInput)) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_UNSUPPORTED_LINK_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_UNSUPPORTED_LINK_ERROR_KEY);
                     return;
                 }
                 if (looksLikeSpotifyUrl(userInput)
                         && (category == AudioLoadFailureClassifier.Category.SPOTIFY_AUTH_FAILED
                         || isSpotifyAuthFailure(exception))) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_AUTH_FAILED_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_AUTH_FAILED_ERROR_KEY);
                     return;
                 }
                 if (looksLikeSpotifyUrl(userInput)
                         && (category == AudioLoadFailureClassifier.Category.SPOTIFY_RATE_LIMITED
                         || isSpotifyRateLimited(exception))) {
                     applySpotifyRateLimitCooldown(guildId, requesterId);
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
                     return;
                 }
                 if (isSpotifyPlaylistUrl(userInput)
                         && category == AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_EMPTY) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_EMPTY_PLAYLIST_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_EMPTY_PLAYLIST_ERROR_KEY);
                     return;
                 }
                 if (isSpotifyPlaylistUrl(userInput)
                         && (category == AudioLoadFailureClassifier.Category.SPOTIFY_RESTRICTED_OR_PERSONALIZED
                         || isSpotifySecretFailure(exception))) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_RESTRICTED_PLAYLIST_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_RESTRICTED_PLAYLIST_ERROR_KEY);
                     return;
                 }
                 if (looksLikeSpotifyUrl(userInput)
                         && isSpotifyTimeout(exception)
                         && spotifyRateLimitRetryAttempt < SPOTIFY_TIMEOUT_RETRY_MAX_ATTEMPTS) {
                     int nextAttempt = spotifyRateLimitRetryAttempt + 1;
+                    observation.retry(nextAttempt);
                     LOGGER.warn(
                             "[NoRule] Spotify load timeout, retrying attempt {}/{} for input={}",
                             nextAttempt,
@@ -1379,15 +1456,16 @@ public class MusicPlayerService {
                     return;
                 }
                 if (looksLikeSpotifyOrShareUrl(userInput) && isUnknownFileFormat(exception)) {
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_UNSUPPORTED_LINK_ERROR_KEY);
+                    reply.accept("LOAD_FAILED:" + SPOTIFY_UNSUPPORTED_LINK_ERROR_KEY);
                     return;
                 }
                 if (allowFallback && looksLikeYouTubeUrl(userInput)) {
+                    observation.fallback();
                     String fallbackIdentifier = YT_SEARCH_PREFIX + userInput;
                     load(guildId, guildMusicManager, messageSender, userInput, fallbackIdentifier, sourceLabel, false, requesterId, requesterName, 0, null, progress);
                     return;
                 }
-                messageSender.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
+                reply.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
             }
         });
     }
@@ -1402,7 +1480,7 @@ public class MusicPlayerService {
                                                 Long requesterId,
                                                 String requesterName,
                                                 int spotifyRateLimitRetryAttempt, LoadProgress progress) {
-        Object loadToken = beginPlaybackLoad(guildId, progress != null && progress.context != null);
+        PlaybackLoad loadToken = beginPlaybackLoad(guildId, progress);
         try {
             spotifyPlaylistInspector.inspect(userInput, "queue/load guild=" + guildId, spotifyConfig)
                     .whenComplete((inspection, error) -> {
@@ -1667,7 +1745,7 @@ public class MusicPlayerService {
                 + " category=" + category
                 + " message=" + safeExceptionMessage(exception)
                 + " rootCause=" + root;
-        if (FAILURE_CLASSIFIER.isExpectedInputFailure(category)) {
+        if ("queue/load".equals(context) || FAILURE_CLASSIFIER.isExpectedInputFailure(category)) {
             LOGGER.warn(summary);
         } else {
             LOGGER.error(summary, exception);
@@ -1795,6 +1873,8 @@ public class MusicPlayerService {
     }
 
     public void cancelLoads(long guildId) {
+        var loads = pendingPlaybackLoads.get(guildId);
+        if (loads != null) loads.forEach(PlaybackLoad::cancelObservation);
         GuildMusicManager existingManager = musicManagers.get(guildId);
         if (existingManager != null && existingManager.getScheduler().isPreparing())
             existingManager.getScheduler().invalidatePlaybackGeneration();
@@ -2278,6 +2358,8 @@ public class MusicPlayerService {
     }
 
     private void handleTrackStarted(long guildId, AudioTrack track) {
+        var request = observation(track);
+        if (request != null && request.backend() == null) request.attempt(playbackBackend(track));
         TrackLoadContext context = readContext(track);
         if (context != null && context.recoveryAttempts() > 0) {
             return;
@@ -2322,7 +2404,7 @@ public class MusicPlayerService {
                     exception,
                     BilibiliFailureStage.PLAYBACK
             );
-            logBilibiliFailure(guildId, bilibiliVideoId(track), bilibiliFailure, exception);
+            logBilibiliFailure(guildId, bilibiliVideoId(track), bilibiliFailure, exception, observation(track));
             if (bilibiliFailure.retryable()) {
                 TrackRecoveryService.StartResult recovery = recoverTrack(
                         guildId,
@@ -2343,6 +2425,7 @@ public class MusicPlayerService {
         }
         if (isYoutubeTrack(track) || YOUTUBE_FAILURE_CLASSIFIER.isYoutubeSourceFailure(exception)) {
             YoutubeFailureReport youtubeFailure = YOUTUBE_FAILURE_CLASSIFIER.classify(exception);
+            reportYoutubeObservation(guildId, youtubeVideoId(track), youtubeFailure, exception, observation(track), Stage.STREAM);
             recordYoutubePlaybackFailure(youtubeFailure);
             recordYoutubePrecheckFailure(track, youtubeFailure);
             GuildMusicManager failureManager = musicManagers.get(guildId);
@@ -2356,6 +2439,8 @@ public class MusicPlayerService {
                     scheduler.stopIfCurrent(track, scheduler.getPlaybackGeneration());
                 }
                 logFinalYoutubePlaybackFailure(guildId, track, exception);
+                var request = observation(track);
+                if (request != null) request.failure();
                 notifyPlaybackFailure(guildId, trackTitle(track), youtubeFailure.errorKey());
                 return;
             }
@@ -2384,6 +2469,8 @@ public class MusicPlayerService {
                     scheduler.stopIfCurrent(track, scheduler.getPlaybackGeneration());
                 }
                 logFinalYoutubePlaybackFailure(guildId, track, exception);
+                var request = observation(track);
+                if (request != null) request.failure();
                 notifyPlaybackFailure(guildId, trackTitle(track), youtubeFailure.errorKey());
                 return;
             }
@@ -2427,6 +2514,8 @@ public class MusicPlayerService {
     }
 
     private void handleTrackStuck(long guildId, AudioTrack track, long thresholdMs) {
+        reportGenericObservation(guildId, "-", playbackBackend(track), Stage.PLAYBACK,
+                AudioLoadFailureClassifier.Category.TRACK_STUCK, null, observation(track));
         LOGGER.warn(
                 "[NoRule] Track stuck: guildId={} identifier={} thresholdMs={} positionMs={}",
                 guildId,
@@ -2474,6 +2563,8 @@ public class MusicPlayerService {
                 new TrackRecoveryService.Listener() {
                     @Override
                     public void recovering(int attempt, int maxAttempts) {
+                        var request = observation(track);
+                        if (request != null) request.playbackRetry(attempt);
                         notifyStateChanged(guildId, MusicStateChange.RECOVERY);
                         if (attempt == 1) {
                             notifyPlaybackFailure(guildId, title, TRACK_RECOVERING_ERROR_KEY);
@@ -2504,6 +2595,7 @@ public class MusicPlayerService {
                     @Override
                     public void recoveryFailed(Throwable failure) {
                         TrackLoadContext history = readContext(track);
+                        if (history != null && history.observation() != null) history.observation().failure();
                         if (history != null) track.setUserData(history.withFailure(failure));
                         LOGGER.warn("[NoRule] Recovery load failed: guildId={} correlationId={} initialCategory={} recoveryCategory={}",
                                 guildId, history == null ? "-" : history.correlationId(), category,
@@ -2514,12 +2606,13 @@ public class MusicPlayerService {
                                     failure,
                                     BilibiliFailureStage.METADATA
                             );
-                            logBilibiliFailure(guildId, bilibiliVideoId(track), bilibiliFailure, failure);
+                            logBilibiliFailure(guildId, bilibiliVideoId(track), bilibiliFailure, failure, observation(track));
                             notifyPlaybackFailure(guildId, title, bilibiliFailure.errorKey());
                             return;
                         }
                         if (isYoutubeTrack(track) || YOUTUBE_FAILURE_CLASSIFIER.isYoutubeSourceFailure(failure)) {
                             YoutubeFailureReport youtubeFailure = YOUTUBE_FAILURE_CLASSIFIER.classify(failure);
+                            reportYoutubeObservation(guildId, youtubeVideoId(track), youtubeFailure, failure, observation(track), Stage.METADATA);
                             recordYoutubePlaybackFailure(youtubeFailure);
                             recordYoutubePrecheckFailure(track, youtubeFailure);
                             logYoutubeFailure(
@@ -2542,6 +2635,8 @@ public class MusicPlayerService {
 
                     @Override
                     public void exhausted(int maxAttempts) {
+                        var request = observation(track);
+                        if (request != null) request.failure();
                         LOGGER.warn(
                                 "[NoRule] Track recovery exhausted: guildId={} identifier={} maxAttempts={}",
                                 guildId,
@@ -2591,6 +2686,7 @@ public class MusicPlayerService {
                 TrackLoadContext recoveringContext = readContext(manager.getPlayer().getPlayingTrack());
                 submitLoad(guildId, manager, identifier, "TRACK_RECOVERY userId="
                                 + (recoveringContext == null ? null : recoveringContext.requesterId()),
+                        recoveringContext == null ? null : recoveringContext.observation(),
                         () -> manager.isConnected() && trackRecoveryService.isRecoveryInProgress(guildId)
                                 && manager.getScheduler().getPlaybackGeneration() == generation, new AudioLoadResultHandler() {
                     @Override
@@ -2649,6 +2745,8 @@ public class MusicPlayerService {
     }
 
     private void skipFailedTrack(long guildId, AudioTrack track) {
+        var request = observation(track);
+        if (request != null) request.failure();
         GuildMusicManager manager = musicManagers.get(guildId);
         if (manager == null || track == null) {
             return;
@@ -2669,17 +2767,176 @@ public class MusicPlayerService {
                                     AudioTrack track,
                                     AudioLoadFailureClassifier.Category category,
                                     Throwable exception) {
-        String summary = "[NoRule] Playback failed: guildId=" + guildId
-                + " identifier=" + sanitizeInputForLog(track == null ? null : track.getIdentifier())
-                + " title=" + trackTitle(track)
-                + " category=" + category
-                + " message=" + safeExceptionMessage(exception)
-                + " rootCause=" + rootCauseDetails(exception);
-        if (category == AudioLoadFailureClassifier.Category.UNKNOWN) {
-            LOGGER.error(summary, exception);
-        } else {
-            LOGGER.warn(summary);
+        reportGenericObservation(guildId, "-", playbackBackend(track), Stage.PLAYBACK, category, exception, observation(track));
+    }
+
+    public MusicPlaybackMetrics playbackMetrics() { return playbackMetrics; }
+
+    public Map<Backend, Boolean> installedMusicBackends() {
+        var backends = new EnumMap<Backend, Boolean>(Backend.class);
+        backends.put(Backend.YOUTUBE_SOURCE, true);
+        backends.put(Backend.SPOTIFY_API, spotifySourceEnabled);
+        backends.put(Backend.SPOTIFY_PREVIEW, spotifySourceEnabled);
+        backends.put(Backend.BILIBILI_API, true);
+        backends.put(Backend.BILIBILI_CDN, true);
+        backends.put(Backend.DIRECT_HTTP, directHttpSourceEnabled);
+        for (Backend backend : List.of(Backend.SOUNDCLOUD, Backend.BANDCAMP, Backend.VIMEO, Backend.TWITCH,
+                Backend.BEAM, Backend.NICO, Backend.LOCAL, Backend.GETYARN, Backend.YANDEX_MUSIC)) {
+            backends.put(backend, playerManager.getSourceManagers().stream()
+                    .anyMatch(manager -> sourceManagerName(backend).equals(manager.getSourceName())));
         }
+        return Map.copyOf(backends);
+    }
+
+    private static String sourceManagerName(Backend backend) {
+        return backend == Backend.YANDEX_MUSIC ? "yamusic" : backend.name().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    public Map<String, String> bilibiliCircuitStates() {
+        if (bilibiliSourceLifecycle == null) return Map.of();
+        return Map.of("METADATA", bilibiliSourceLifecycle.breakerState(BilibiliFailureStage.METADATA),
+                "CDN", bilibiliSourceLifecycle.breakerState(BilibiliFailureStage.CDN));
+    }
+
+    public Resources musicResources() {
+        int connected = 0;
+        int playing = 0;
+        int queued = 0;
+        int preparing = 0;
+        int fallbackPending = 0;
+        for (GuildMusicManager manager : musicManagers.values()) {
+            if (manager.isConnected()) connected++;
+            if (manager.getPlayer().getPlayingTrack() != null && !manager.getPlayer().isPaused()) playing++;
+            var trackScheduler = manager.getScheduler();
+            queued += trackScheduler.queueSize();
+            if (trackScheduler.isPreparing()) preparing++;
+            var request = observation(trackScheduler.currentScheduledTrack());
+            if (request != null && request.fallbackPending()) fallbackPending++;
+        }
+        return new Resources(musicManagers.size(), connected, playing, queued, pendingPlaybackLoads.values().stream()
+                .mapToInt(Set::size).sum(), preparing, trackRecoveryService.activeRecoveries(), fallbackPending);
+    }
+
+    public record Resources(int players, int voiceConnections, int playing, int queuedTracks, int pendingLoads,
+                            int preparations, int recoveries, int fallbacks) { }
+
+    public void collectPlaybackObservations(boolean closing) {
+        for (var result : playbackMetrics.collect()) {
+            LOGGER.info("timestamp={} event=MUSIC_PLAYBACK_RESULT requestId={} correlationId={} guildId={} source={} "
+                            + "actualBackend={} result={} retryCount={} fallbackCount={} durationMs={}",
+                    result.at(), result.requestId(), result.requestId(), result.guildId(), result.source(), result.backend(),
+                    result.result(), result.retries(), result.fallbacks(), result.durationMs());
+        }
+        failureLog.flush(closing);
+    }
+
+    private static Source requestSource(String label, String input) {
+        if (BilibiliVideoIdentifier.isBilibiliInput(input)) return Source.BILIBILI;
+        if (input != null && SPOTIFY_URL_START_PATTERN.matcher(input).find()) return Source.SPOTIFY;
+        return switch (label == null ? "" : label.toLowerCase(java.util.Locale.ROOT)) {
+            case "bilibili" -> Source.BILIBILI;
+            case "spotify" -> Source.SPOTIFY;
+            case "youtube", "autoplay" -> Source.YOUTUBE;
+            case "url", "http" -> Source.DIRECT_HTTP;
+            case "soundcloud" -> Source.SOUNDCLOUD;
+            case "bandcamp" -> Source.BANDCAMP;
+            case "vimeo.com" -> Source.VIMEO;
+            case "twitch.tv" -> Source.TWITCH;
+            case "beam.pro", "mixer.com" -> Source.BEAM;
+            case "nico.ms", "nicovideo.jp" -> Source.NICO;
+            case "local" -> Source.LOCAL;
+            case "getyarn.io" -> Source.GETYARN;
+            case "music.yandex.ru", "music.yandex.com" -> Source.YANDEX_MUSIC;
+            default -> Source.OTHER;
+        };
+    }
+
+    private static Backend metadataBackend(Source source, String identifier) {
+        if (identifier != null && identifier.startsWith(YT_SEARCH_PREFIX)) return Backend.YOUTUBE_SOURCE;
+        return switch (source) {
+            case BILIBILI -> Backend.BILIBILI_API;
+            case SPOTIFY -> Backend.SPOTIFY_API;
+            case YOUTUBE -> Backend.YOUTUBE_SOURCE;
+            case DIRECT_HTTP -> Backend.DIRECT_HTTP;
+            case OTHER, SOUNDCLOUD, BANDCAMP, VIMEO, TWITCH, BEAM, NICO, LOCAL, GETYARN, YANDEX_MUSIC -> Backend.valueOf(source.name());
+        };
+    }
+
+    private Backend playbackBackend(AudioTrack track) {
+        if (isBilibiliTrack(track)) return Backend.BILIBILI_CDN;
+        if (isYoutubeTrack(track)) return Backend.valueOf(youtubePlaybackTrackFactory.backend().name());
+        if (track instanceof com.github.topi314.lavasrc.mirror.MirroringAudioTrack mirror && !mirror.isPreview()) {
+            // Production Spotify mirror providers are both ytsearch queries.
+            return Backend.YOUTUBE_SOURCE;
+        }
+        if (track == null || track.getSourceManager() == null) return Backend.OTHER;
+        return switch (track.getSourceManager().getSourceName()) {
+            case "http" -> Backend.DIRECT_HTTP;
+            case "soundcloud" -> Backend.SOUNDCLOUD;
+            case "bandcamp" -> Backend.BANDCAMP;
+            case "vimeo" -> Backend.VIMEO;
+            case "twitch" -> Backend.TWITCH;
+            case "beam" -> Backend.BEAM;
+            case "nico" -> Backend.NICO;
+            case "local" -> Backend.LOCAL;
+            case "spotify" -> Backend.SPOTIFY_PREVIEW;
+            case "getyarn" -> Backend.GETYARN;
+            case "yamusic" -> Backend.YANDEX_MUSIC;
+            default -> Backend.OTHER;
+        };
+    }
+
+    private Request observation(AudioTrack track) {
+        var context = readContext(track);
+        return context == null ? null : context.observation();
+    }
+
+    private void reportGenericObservation(long guildId, String id, Backend backend, Stage stage,
+                                          AudioLoadFailureClassifier.Category category, Throwable cause, Request observation) {
+        boolean affectsHealth = switch (category) {
+            case INVALID_INPUT, UNSUPPORTED_SOURCE, UNSUPPORTED_FORMAT, HTTP_NOT_FOUND, SPOTIFY_GENERATED_PLAYLIST_UNAVAILABLE,
+                    SPOTIFY_RESTRICTED_OR_PERSONALIZED, SPOTIFY_PLAYLIST_EMPTY, UNKNOWN -> false;
+            default -> true;
+        };
+        reportObservedFailure(guildId, id, backend, backend, stage, category.name(), FAILURE_CLASSIFIER.httpStatus(cause),
+                FAILURE_CLASSIFIER.isRecoverable(category), cause, observation, affectsHealth);
+    }
+
+    private void reportYoutubeObservation(long guildId, String id, YoutubeFailureReport report, Throwable cause,
+                                          Request observation, Stage stage) {
+        Backend configured = Backend.valueOf(youtubePlaybackTrackFactory.backend().name());
+        Backend actual = switch (YOUTUBE_FAILURE_CLASSIFIER.provider(cause)) {
+            case "COMPANION" -> Backend.COMPANION;
+            case "YOUTUBE_SOURCE" -> Backend.YOUTUBE_SOURCE;
+            default -> stage == Stage.METADATA ? Backend.YOUTUBE_SOURCE
+                    : observation != null && observation.backend() != null ? observation.backend() : configured;
+        };
+        boolean affectsHealth = switch (report.category()) {
+            case VIDEO_UNAVAILABLE, VIDEO_PRIVATE, VIDEO_AGE_RESTRICTED, REGION_RESTRICTED, UNKNOWN -> false;
+            default -> true;
+        };
+        if (report.category() == YoutubeFailureCategory.COMPANION_AUTH_FAILED) stage = Stage.AUTHENTICATION;
+        reportObservedFailure(guildId, id, configured, actual, stage, report.category().name(), report.httpStatus(),
+                report.allowsPlaybackRecovery(effectiveYoutubeAuthMode), cause, observation, affectsHealth);
+    }
+
+    private void reportObservedFailure(long guildId, String id, Backend configured, Backend actual, Stage stage,
+                                       String category, Integer status, boolean retryable, Throwable cause,
+                                       Request request, boolean affectsHealth) {
+        if (request != null) request.error(actual, stage, category, affectsHealth, id);
+        else if (affectsHealth) playbackMetrics.observe(actual, stage, category, guildId, id);
+        String source = request == null ? switch (configured) {
+            case COMPANION, YOUTUBE_SOURCE, EJS_CIPHER -> Source.YOUTUBE.name();
+            case BILIBILI_API, BILIBILI_CDN -> Source.BILIBILI.name();
+            case SPOTIFY_API -> Source.SPOTIFY.name();
+            case SPOTIFY_PREVIEW -> Source.SPOTIFY.name();
+            default -> configured.name();
+        } : request.source().name();
+        String requestId = request == null ? "-" : request.id();
+        failureLog.report(new MusicFailureLog.Failure(source, configured.name(), actual.name(), stage.name(), category, status, retryable),
+                new MusicFailureLog.Context(requestId, requestId, guildId, sanitizeInputForLog(id),
+                        request == null ? 0 : request.retries(), request != null && request.hadFallback(),
+                        request == null ? 0 : request.durationMillis()), cause);
     }
 
     private boolean isYoutubeLoadAttempt(String userInput,
@@ -2729,7 +2986,8 @@ public class MusicPlayerService {
     private void logBilibiliFailure(long guildId,
                                     String input,
                                     BilibiliFailureReport failure,
-                                    Throwable exception) {
+                                    Throwable exception,
+                                    Request observation) {
         String videoId = BilibiliVideoIdentifier.from(input)
                 .map(BilibiliVideoIdentifier.VideoRequest::bvid)
                 .orElseGet(() -> input != null && input.regionMatches(true, 0, "BV", 0, 2)
@@ -2748,6 +3006,16 @@ public class MusicPlayerService {
             }
         }
         String breakerState = bilibiliSourceLifecycle == null ? "UNKNOWN" : bilibiliSourceLifecycle.breakerState(failure.stage());
+        var stage = switch (failure.stage()) {
+            case METADATA, SHORT_URL_RESOLVE -> Stage.METADATA;
+            case PLAY_URL, AUDIO_SELECTION -> Stage.STREAM;
+            case CDN -> Stage.CDN;
+            default -> Stage.PLAYBACK;
+        };
+        var backend = stage == Stage.CDN || stage == Stage.PLAYBACK ? Backend.BILIBILI_CDN : Backend.BILIBILI_API;
+        reportObservedFailure(guildId, videoId, backend, backend, stage, failure.category().name(),
+                failure.httpStatus() > 0 ? failure.httpStatus() : null, failure.retryable(), exception, observation,
+                failure.breakerFailure() && failure.httpStatus() != 404);
         if (failure.category().isAudioSelectionFailure()) {
             LOGGER.warn("[Bilibili] PLAYBACK_FAILED guildId={} videoId={} stage={} category={} breakerState={} retryable={} diagnostics={}",
                     guildId, sanitizeInputForLog(videoId), failure.stage(), failure.category(), breakerState,
@@ -2764,7 +3032,6 @@ public class MusicPlayerService {
                 + " message=" + safeExceptionMessage(exception)
                 + " rootCause=" + rootCauseDetails(exception);
         LOGGER.warn(summary);
-        LOGGER.debug("Bilibili failure detail: guildId={}", guildId, exception);
     }
 
     private boolean isYoutubeTrack(AudioTrack track) {
@@ -2967,7 +3234,9 @@ public class MusicPlayerService {
         if (fallbackQuery.equalsIgnoreCase(query)) {
             fallbackQuery = null;
         }
-        loadAutoplayCandidate(guildId, guildMusicManager, endedTrack, YT_SEARCH_PREFIX + query, fallbackQuery, generation);
+        var progress = new LoadProgress(null, "AUTOPLAY");
+        progress.observation = playbackMetrics.begin(Source.YOUTUBE, guildId, null);
+        loadAutoplayCandidate(guildId, guildMusicManager, endedTrack, YT_SEARCH_PREFIX + query, fallbackQuery, generation, progress);
     }
 
     private void loadAutoplayCandidate(long guildId,
@@ -2975,38 +3244,43 @@ public class MusicPlayerService {
                                        AudioTrack seedTrack,
                                        String identifier,
                                        String fallbackQuery,
-                                       long generation) {
-        loadPlaybackItem(guildId, guildMusicManager, identifier, "AUTOPLAY", null, new AudioLoadResultHandler() {
+                                       long generation, LoadProgress progress) {
+        var request = progress.observation;
+        loadPlaybackItem(guildId, guildMusicManager, identifier, "AUTOPLAY", progress, new AudioLoadResultHandler() {
             @Override
             public void trackLoaded(AudioTrack track) {
                 if (!isAutoplayRequestCurrent(guildId, guildMusicManager, generation)) {
+                    request.cancel(false);
                     return;
                 }
+                request.metadata(Backend.YOUTUBE_SOURCE, true);
                 if (isLikelySameTrack(seedTrack, track) || isFailedYoutubeCandidate(track)) {
                     if (tryFallback()) {
                         return;
                     }
-                    setAutoplayNotice(guildId, "NO_MATCH");
+                    noCandidate();
                     return;
                 }
                 if (wasRecentlyPlayed(guildId, track) && tryFallback()) {
                     return;
                 }
-                queueAutoplayTrack(guildId, guildMusicManager, track, generation);
+                queueAutoplayTrack(guildId, guildMusicManager, track, generation, request);
             }
 
             @Override
             public void playlistLoaded(AudioPlaylist playlist) {
                 if (!isAutoplayRequestCurrent(guildId, guildMusicManager, generation)) {
+                    request.cancel(false);
                     return;
                 }
                 if (playlist.getTracks().isEmpty()) {
                     if (tryFallback()) {
                         return;
                     }
-                    setAutoplayNotice(guildId, "NO_MATCH");
+                    noCandidate();
                     return;
                 }
+                request.metadata(Backend.YOUTUBE_SOURCE, true);
                 AudioTrack candidate = playlist.getTracks().stream()
                         .filter(track -> !isFailedYoutubeCandidate(track))
                         .filter(track -> !isLikelySameTrack(seedTrack, track))
@@ -3023,40 +3297,46 @@ public class MusicPlayerService {
                         if (tryFallback()) {
                             return;
                         }
-                        setAutoplayNotice(guildId, "NO_MATCH");
+                        noCandidate();
                         return;
                     }
                 }
-                queueAutoplayTrack(guildId, guildMusicManager, candidate, generation);
+                queueAutoplayTrack(guildId, guildMusicManager, candidate, generation, request);
             }
 
             @Override
             public void noMatches() {
                 if (!isAutoplayRequestCurrent(guildId, guildMusicManager, generation)) {
+                    request.cancel(false);
                     return;
                 }
                 if (tryFallback()) {
                     return;
                 }
-                setAutoplayNotice(guildId, "NO_MATCH");
+                noCandidate();
             }
 
             @Override
             public void loadFailed(FriendlyException exception) {
                 if (!isAutoplayRequestCurrent(guildId, guildMusicManager, generation)) {
-                    return;
-                }
-                if (tryFallback()) {
+                    request.cancel(false);
                     return;
                 }
                 YoutubeFailureReport youtubeFailure = YOUTUBE_FAILURE_CLASSIFIER.classify(exception);
+                reportYoutubeObservation(guildId, extractYouTubeVideoId(identifier), youtubeFailure, exception, request, Stage.METADATA);
+                if (tryFallback()) {
+                    return;
+                }
+                request.metadata(Backend.YOUTUBE_SOURCE, false);
+                request.failure();
                 logYoutubeFailure(
                         "autoplay-load",
                         guildId,
                         extractYouTubeVideoId(identifier),
                         "-",
                         youtubeFailure,
-                        exception
+                        exception,
+                        request.id()
                 );
                 setAutoplayNotice(guildId, "LOAD_FAILED:" + youtubeFailure.errorKey());
             }
@@ -3065,15 +3345,23 @@ public class MusicPlayerService {
                 if (fallbackQuery == null || fallbackQuery.isBlank()) {
                     return false;
                 }
+                request.fallback();
                 loadAutoplayCandidate(
                         guildId,
                         guildMusicManager,
                         seedTrack,
                         YT_SEARCH_PREFIX + fallbackQuery,
                         null,
-                        generation
+                        generation,
+                        progress
                 );
                 return true;
+            }
+
+            private void noCandidate() {
+                request.metadata(Backend.YOUTUBE_SOURCE, false);
+                request.failure();
+                setAutoplayNotice(guildId, "NO_MATCH");
             }
         });
     }
@@ -3084,24 +3372,32 @@ public class MusicPlayerService {
                 && manager.getScheduler().isIdle(generation);
     }
 
-    private void queueAutoplayTrack(long guildId, GuildMusicManager guildMusicManager, AudioTrack track, long generation) {
+    private void queueAutoplayTrack(long guildId, GuildMusicManager guildMusicManager, AudioTrack track, long generation,
+                                   Request request) {
         if (isFailedYoutubeCandidate(track)) {
+            request.failure();
             setAutoplayNotice(guildId, "NO_MATCH");
             return;
         }
         YouTubePlaybackPrecheckResult precheck = precheckTrack(track, "youtube");
         if (!isAutoplayRequestCurrent(guildId, guildMusicManager, generation)) {
+            request.cancel(false);
             return;
         }
         if (!precheck.allowsQueue()) {
+            request.failure();
             setAutoplayNotice(guildId, "LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
             return;
         }
         applyTrackMetadata(track, "autoplay", null, "AutoPlay");
         TrackLoadContext context = readContext(track);
-        if (context != null) track.setUserData(context.withRequestTrace(guildId, context.correlationId(), "-", "AUTOPLAY"));
+        if (context != null && request.attach()) {
+            track.setUserData(context.withRequestTrace(guildId, request.id(), "-", "AUTOPLAY").withObservation(request));
+        }
         if (guildMusicManager.getScheduler().queueIfIdle(preparePlaybackTrack(track), generation)) {
             clearAutoplayNotice(guildId);
+        } else {
+            request.cancel(false);
         }
     }
 
@@ -3591,6 +3887,9 @@ public class MusicPlayerService {
                     progress == null || progress.context == null ? "-" : progress.context.batchId(),
                     (progress == null ? "USER_PLAY" : progress.source.split(" ", 2)[0])
                             + "_" + context.sourceName().toUpperCase(java.util.Locale.ROOT));
+            if (progress != null && progress.observation != null && progress.observation.attach()) {
+                context = context.withObservation(progress.observation);
+            }
             track.setUserData(context);
         }
         AudioTrack playbackTrack = preparePlaybackTrack(track);

@@ -1,6 +1,11 @@
 package com.norule.musicbot.gateway.youtube;
 
-record CompanionRequestTrace(long guildId, String requestId, String batchId, String source) {
+import com.norule.musicbot.domain.music.MusicPlaybackMetrics.Request;
+
+record CompanionRequestTrace(long guildId, String requestId, String batchId, String source, Request observation) {
+    CompanionRequestTrace(long guildId, String requestId, String batchId, String source) {
+        this(guildId, requestId, batchId, source, null);
+    }
     static final ThreadLocal<CompanionRequestTrace> CURRENT = new ThreadLocal<>();
     static CompanionRequestTrace current(long guildId) {
         var trace = CURRENT.get();

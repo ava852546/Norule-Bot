@@ -22,7 +22,12 @@ class BilibiliSingleFlightTest {
     @Test
     void tenConcurrentRequestsShareOneResolution() throws Exception {
         BilibiliSingleFlight<String> singleFlight = new BilibiliSingleFlight<>();
-        ExecutorService executor = Executors.newFixedThreadPool(10);
+        List<Thread> participants = new ArrayList<>();
+        ExecutorService executor = Executors.newFixedThreadPool(10, task -> {
+            Thread thread = new Thread(task);
+            participants.add(thread);
+            return thread;
+        });
         CountDownLatch ready = new CountDownLatch(10);
         CountDownLatch start = new CountDownLatch(1);
         CountDownLatch releaseResolution = new CountDownLatch(1);
@@ -42,7 +47,7 @@ class BilibiliSingleFlightTest {
             }
             assertTrue(ready.await(2, TimeUnit.SECONDS));
             start.countDown();
-            awaitParticipants(singleFlight, 10);
+            awaitParticipants(singleFlight, participants);
             releaseResolution.countDown();
 
             for (Future<String> future : futures) {
@@ -102,11 +107,18 @@ class BilibiliSingleFlightTest {
         }
     }
 
-    private void awaitParticipants(BilibiliSingleFlight<?> singleFlight, int expected) {
+    private void awaitParticipants(BilibiliSingleFlight<?> singleFlight, List<Thread> participants) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (singleFlight.activeParticipantCount() < expected && System.nanoTime() < deadline) {
+        // The active counter increments before putIfAbsent. Wait until the owner and all
+        // followers are actually blocked on their timed waits before releasing the resolution.
+        while (!allTimedWaiting(participants) && System.nanoTime() < deadline) {
             Thread.onSpinWait();
         }
-        assertEquals(expected, singleFlight.activeParticipantCount());
+        assertTrue(allTimedWaiting(participants));
+        assertEquals(participants.size(), singleFlight.activeParticipantCount());
+    }
+
+    private boolean allTimedWaiting(List<Thread> participants) {
+        return participants.stream().allMatch(thread -> thread.getState() == Thread.State.TIMED_WAITING);
     }
 }

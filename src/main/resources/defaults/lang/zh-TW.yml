@@ -1275,3 +1275,12 @@ leveling:
   denied: "你沒有操作權限，或請求已到期。"
   unavailable: "暫時無法使用等級系統，請稍後再試。"
   unranked: "這位成員在此範圍沒有排名。"
+
+monitoring:
+  health: "音樂後端健康狀態"
+  no_data: "無資料"
+  music: "音樂播放統計"
+  system: "系統資源"
+  discord: "Discord 統計"
+  sqlite: "SQLite 統計"
+  music_usage: "用法：stats music [5m|1h|24h|7d|30d|startup]"

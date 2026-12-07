@@ -154,6 +154,8 @@ public final class TrackRecoveryService {
         return operations.containsKey(guildId);
     }
 
+    public int activeRecoveries() { return operations.size(); }
+
     public void cancel(long guildId) {
         operations.remove(guildId);
     }

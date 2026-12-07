@@ -50,7 +50,7 @@ public final class FallbackYouTubePlaybackResolver implements YouTubePlaybackRes
                     : primaryFailure;
         }
         try {
-            return fallback.resolve(videoId).withPrimaryFailure(primaryFailure.category());
+            return fallback.resolve(videoId).withPrimaryFailure(primaryFailure.category(), primaryFailure.httpStatus());
         } catch (YouTubePlaybackException finalFailure) {
             if (finalFailure != primaryFailure) finalFailure.addSuppressed(primaryFailure);
             throw finalFailure;
