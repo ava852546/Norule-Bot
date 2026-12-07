@@ -40,8 +40,10 @@ import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -141,17 +143,16 @@ class MusicCommandChannelProvisionerTest {
     }
 
     @Test
-    void recreatesChannelWhenConfiguredChannelIsMissingFromCache() throws Exception {
+    void preservesConfiguredChannelAndDoesNotCreateOnCacheMiss() {
         TestChannelState state = new TestChannelState();
         state.rememberCommandChannel(401L, 4_001L);
         GuildFixture fixture = new GuildFixture(401L, true, true);
         MusicCommandChannelProvisioner provisioner = provisioner(state, 10L);
 
-        TextChannel channel = provisioner.ensureCommandChannel(fixture.guild()).get(1, TimeUnit.SECONDS);
-
-        assertSame(fixture.createdChannel(), channel);
-        assertEquals(1, fixture.createCalls());
-        assertEquals(fixture.createdChannel().getIdLong(), state.configuredChannelId(401L));
+        assertThrows(java.util.concurrent.CompletionException.class,
+                () -> provisioner.reconfigureCommandChannel(fixture.guild()).join());
+        assertEquals(0, fixture.createCalls());
+        assertEquals(4_001L, state.configuredChannelId(401L));
         assertEquals(0, fixture.retrieveCalls());
     }
 
@@ -336,36 +337,86 @@ class MusicCommandChannelProvisionerTest {
     }
 
     @Test
-    void guildLeaveRemovesRecordAndRejoinAttemptsAgain() throws Exception {
+    void guildLeaveRemovesRecordAndRejoinReusesTheStillConfiguredChannel() throws Exception {
         GuildFixture fixture = new GuildFixture(806L, true, true);
         MusicCommandChannelProvisioner provisioner = provisioner(new TestChannelState(), 0L);
         provisioner.ensureCommandChannel(fixture.guild()).get(2, TimeUnit.SECONDS);
+        fixture.addCachedChannel(fixture.createdChannel().getIdLong());
         provisioner.guildLeft(806L);
         assertNull(repository().find(806L));
         CountDownLatch completed = new CountDownLatch(1);
         assertTrue(provisioner.queueGuildJoinProvisioning(fixture.guild(), (guild, channel) -> completed.countDown()));
         assertTrue(completed.await(2, TimeUnit.SECONDS));
-        assertEquals(2, fixture.createCalls());
+        assertEquals(1, fixture.createCalls());
         assertEquals(Status.SUCCESS, repository().find(806L).status());
     }
 
     @Test
-    void missingManagePermissionsRecordsFailureAndNeverRetriesAfterPermissionGranted() throws Exception {
+    void createsWithoutManagePermissionsWhenNoPermissionOverrideIsNeeded() throws Exception {
         GuildFixture fixture = new GuildFixture(807L, true, true);
         fixture.managePermissions.set(false);
         MusicCommandChannelProvisioner provisioner = provisioner(new TestChannelState(), 0L);
         assertTrue(provisioner.queueGuildJoinProvisioning(fixture.guild(), null));
         drainScheduler();
-        var saved = repository().find(807L);
-        assertEquals(Status.FAILED, saved.status());
-        assertEquals("Missing permission: MANAGE_PERMISSIONS", saved.failureReason());
-        fixture.managePermissions.set(true);
-        MusicCommandChannelProvisioner restarted = provisioner(new TestChannelState(), 0L);
-        restarted.queueStartupProvisioning(List.of(fixture.guild()), null);
-        assertFalse(restarted.queueGuildJoinProvisioning(fixture.guild(), null));
-        assertThrows(Exception.class, () -> restarted.ensureCommandChannel(fixture.guild()).get());
+        assertEquals(Status.SUCCESS, repository().find(807L).status());
+        assertEquals(1, fixture.createCalls());
+    }
+
+    @Test
+    void manualReconfigurationRecoversPermissionWithoutRepeatingAutomaticFailures() throws Exception {
+        var fixture = new GuildFixture(899L, false, true);
+        var other = new GuildFixture(900L, false, true);
+        var state = new TestChannelState();
+        var provisioner = provisioner(state, 0L);
+        assertTrue(provisioner.queueProvisioning(fixture.guild(), null));
+        assertTrue(provisioner.queueProvisioning(other.guild(), null));
+        drainScheduler();
+        var failed = assertThrows(java.util.concurrent.CompletionException.class,
+                () -> provisioner.reconfigureCommandChannel(fixture.guild()).join());
+        var permission = assertInstanceOf(MusicCommandChannelProvisioner.MissingPermissionException.class, failed.getCause());
+        assertEquals(Permission.MANAGE_CHANNEL, permission.permission());
+        assertNull(state.configuredChannelId(899L));
         assertEquals(0, fixture.createCalls());
-        assertEquals(saved, repository().find(807L));
+        fixture.setManageChannels(true);
+        assertSame(fixture.createdChannel(), provisioner.reconfigureCommandChannel(fixture.guild()).join());
+        fixture.addCachedChannel(fixture.createdChannel().getIdLong());
+        provisioner.reconfigureCommandChannel(fixture.guild()).join();
+        assertEquals(1, fixture.createCalls());
+        assertEquals(Status.SUCCESS, repository().find(899L).status());
+        assertEquals(Status.FAILED, repository().find(900L).status());
+        assertEquals(0, other.createCalls());
+    }
+
+    @Test
+    void manualReconfigurationCanReplaceADeletedChannelAndKeepsAConcurrentAdminSelection() throws Exception {
+        var fixture = new GuildFixture(901L, true, false);
+        var state = new TestChannelState();
+        var provisioner = provisioner(state, 0L);
+        var initial = provisioner.ensureCommandChannel(fixture.guild());
+        fixture.completeCreation();
+        assertSame(fixture.createdChannel(), initial.join());
+        state.configuredChannels.remove(901L); // The confirmed channel-delete handler cleared the binding.
+        var replacement = provisioner.reconfigureCommandChannel(fixture.guild());
+        assertEquals(2, fixture.createCalls());
+        state.rememberCommandChannel(901L, 991L);
+        fixture.completeCreation();
+        assertThrows(java.util.concurrent.CompletionException.class, replacement::join);
+        assertEquals(991L, state.configuredChannelId(901L));
+    }
+
+    @Test
+    void provisioningPermissionInstructionsAreLocalized() {
+        var i18n = com.norule.musicbot.i18n.I18nService.load(tempDir, "en");
+        var text = new MusicTextResolver(() -> i18n);
+        for (String lang : List.of("zh-TW", "zh-CN", "en")) {
+            String permission = text.musicText(lang, "panel_permission_MANAGE_CHANNEL");
+            String message = text.musicText(lang, "panel_provision_missing_permission", Map.of("permission", permission));
+            assertTrue(message.contains(permission));
+            assertTrue(message.contains("/music-panel"));
+            assertTrue(message.contains("/settings"));
+            assertFalse(message.contains("{permission}"));
+            assertNotEquals("music.panel_permission_MANAGE_CHANNEL", permission);
+        }
     }
 
     @Test

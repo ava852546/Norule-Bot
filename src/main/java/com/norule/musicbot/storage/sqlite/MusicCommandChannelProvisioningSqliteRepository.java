@@ -63,6 +63,27 @@ public final class MusicCommandChannelProvisioningSqliteRepository {
         }
     }
 
+    public boolean restart(MusicCommandChannelProvisioning previous, MusicCommandChannelProvisioning next) {
+        try {
+            return database.write("music-channel", "restart", Priority.NORMAL, connection -> {
+                try (PreparedStatement statement = connection.prepareStatement("""
+                        UPDATE music_command_channel_provisioning
+                        SET status = 'ATTEMPTING', attempted_at = ?, failure_reason = NULL, attempt_id = ?
+                        WHERE guild_id = ? AND attempt_id = ? AND status = ?
+                        """)) {
+                    statement.setLong(1, next.attemptedAt().toEpochMilli());
+                    statement.setString(2, next.attemptId());
+                    statement.setLong(3, previous.guildId());
+                    statement.setString(4, previous.attemptId());
+                    statement.setString(5, previous.status().name());
+                    return statement.executeUpdate() == 1;
+                }
+            });
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed to restart music command channel provisioning", failure);
+        }
+    }
+
     public boolean complete(MusicCommandChannelProvisioning attempt, Status status, String failureReason) {
         try {
             return database.write("music-channel", "complete", Priority.NORMAL, connection -> {

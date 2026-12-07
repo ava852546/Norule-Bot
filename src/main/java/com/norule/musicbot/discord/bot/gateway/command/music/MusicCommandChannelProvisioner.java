@@ -91,18 +91,39 @@ public final class MusicCommandChannelProvisioner {
     }
 
     public CompletableFuture<TextChannel> ensureCommandChannel(Guild guild) {
+        return ensureCommandChannel(guild, false);
+    }
+
+    public CompletableFuture<TextChannel> reconfigureCommandChannel(Guild guild) {
+        return ensureCommandChannel(guild, true);
+    }
+
+    private CompletableFuture<TextChannel> ensureCommandChannel(Guild guild, boolean reconfigure) {
         if (guild == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("guild cannot be null"));
         }
 
-        TextChannel configured = configuredChannel(guild);
-        if (configured != null) {
-            rememberChannel(guild, configured);
-            return CompletableFuture.completedFuture(configured);
-        }
-
         try {
-            MusicCommandChannelProvisioning attempt = provisioningState.tryStart(guild.getIdLong());
+            long guildId = guild.getIdLong();
+            Long expectedChannel = channelState.configuredChannelId(guildId);
+            if (expectedChannel != null) {
+                TextChannel configured = configuredChannel(guild, expectedChannel);
+                if (configured != null && channelState.bindIfCurrent(guildId, expectedChannel, configured.getIdLong())) {
+                    return CompletableFuture.completedFuture(configured);
+                }
+                return CompletableFuture.failedFuture(new IllegalStateException(
+                        MusicCommandChannelProvisioningService.CONFIGURED_CHANNEL_UNAVAILABLE));
+            }
+            MusicCommandChannelProvisioning attempt;
+            if (reconfigure) {
+                boolean reusable = reusableChannel(guild) != null;
+                Permission missing = reusable ? null : missingCreationPermission(guild);
+                if (missing != null) return CompletableFuture.failedFuture(new MissingPermissionException(missing));
+                attempt = provisioningState.tryReconfigure(guildId,
+                        channelState.configuredChannelId(guildId) != null, reusable);
+            } else {
+                attempt = provisioningState.tryStart(guild.getIdLong());
+            }
             return attempt == null
                     ? CompletableFuture.failedFuture(new AlreadyAttemptedException())
                     : executeProvisioning(guild, attempt);
@@ -213,13 +234,21 @@ public final class MusicCommandChannelProvisioner {
 
     private CompletableFuture<TextChannel> executeProvisioning(Guild guild,
                                                                MusicCommandChannelProvisioning attempt) {
+        Long expectedChannel = channelState.configuredChannelId(guild.getIdLong());
         CompletableFuture<TextChannel> creation;
         try {
             if (!provisioningState.isAttempting(attempt)) {
                 return CompletableFuture.failedFuture(new AlreadyAttemptedException());
             }
-            TextChannel configured = configuredChannel(guild);
-            creation = configured != null ? CompletableFuture.completedFuture(configured) : startProvisioning(guild);
+            TextChannel configured = configuredChannel(guild, expectedChannel);
+            if (configured != null) {
+                creation = CompletableFuture.completedFuture(configured);
+            } else if (expectedChannel != null) {
+                creation = CompletableFuture.failedFuture(new IllegalStateException(
+                        MusicCommandChannelProvisioningService.CONFIGURED_CHANNEL_UNAVAILABLE));
+            } else {
+                creation = startProvisioning(guild);
+            }
         } catch (RuntimeException failure) {
             creation = CompletableFuture.failedFuture(failure);
         }
@@ -228,7 +257,11 @@ public final class MusicCommandChannelProvisioner {
             if (!provisioningState.isAttempting(attempt)) {
                 throw new AlreadyAttemptedException();
             }
-            rememberChannel(guild, channel);
+            Permission missing = missingPanelPermission(guild, channel);
+            if (missing != null) throw new MissingPermissionException(missing);
+            if (!channelState.bindIfCurrent(guild.getIdLong(), expectedChannel, channel.getIdLong())) {
+                throw new AlreadyAttemptedException();
+            }
             if (!provisioningState.succeed(attempt)) {
                 throw new AlreadyAttemptedException();
             }
@@ -241,38 +274,17 @@ public final class MusicCommandChannelProvisioner {
     }
 
     private CompletableFuture<TextChannel> startProvisioning(Guild guild) {
-        TextChannel reusable = guild.getTextChannelsByName(DEFAULT_CHANNEL_NAME, true).stream()
-                .filter(channel -> canUseForMusicPanel(guild, channel))
-                .min(Comparator.comparingLong(TextChannel::getIdLong))
-                .orElse(null);
+        TextChannel reusable = reusableChannel(guild);
         if (reusable != null) {
             logAlreadyProvisioned(guild, reusable);
             return CompletableFuture.completedFuture(reusable);
         }
 
-        if (!hasManageChannelPermission(guild)) {
-            return CompletableFuture.failedFuture(
-                    new MissingManageChannelPermissionException()
-            );
-        }
-        if (!guild.getSelfMember().hasPermission(Permission.MANAGE_PERMISSIONS)) {
-            return CompletableFuture.failedFuture(new IllegalStateException("Missing permission: MANAGE_PERMISSIONS"));
-        }
+        Permission missing = missingCreationPermission(guild);
+        if (missing != null) return CompletableFuture.failedFuture(new MissingPermissionException(missing));
 
         CompletableFuture<TextChannel> result = new CompletableFuture<>();
         guild.createTextChannel(DEFAULT_CHANNEL_NAME)
-                .addMemberPermissionOverride(
-                        guild.getSelfMember().getIdLong(),
-                        Permission.getRaw(
-                                Permission.VIEW_CHANNEL,
-                                Permission.MESSAGE_SEND,
-                                Permission.MESSAGE_EMBED_LINKS,
-                                Permission.MESSAGE_HISTORY,
-                                Permission.MESSAGE_MANAGE,
-                                Permission.MESSAGE_ADD_REACTION
-                        ),
-                        0L
-                )
                 .queue(channel -> {
                     LOGGER.info(
                             "[NoRule] Music command channel created: guildId={} channelId={}",
@@ -284,8 +296,7 @@ public final class MusicCommandChannelProvisioner {
         return result;
     }
 
-    private TextChannel configuredChannel(Guild guild) {
-        Long channelId = channelState.configuredChannelId(guild.getIdLong());
+    private TextChannel configuredChannel(Guild guild, Long channelId) {
         if (channelId == null) {
             return null;
         }
@@ -302,17 +313,30 @@ public final class MusicCommandChannelProvisioner {
         channelState.rememberCommandChannel(guildId, channel.getIdLong());
     }
 
-    private boolean hasManageChannelPermission(Guild guild) {
-        return guild.getSelfMember().hasPermission(Permission.MANAGE_CHANNEL);
+    private TextChannel reusableChannel(Guild guild) {
+        return guild.getTextChannelsByName(DEFAULT_CHANNEL_NAME, true).stream()
+                .filter(channel -> canUseForMusicPanel(guild, channel))
+                .min(Comparator.comparingLong(TextChannel::getIdLong))
+                .orElse(null);
+    }
+
+    private Permission missingCreationPermission(Guild guild) {
+        var self = guild.getSelfMember();
+        if (!self.hasPermission(Permission.MANAGE_CHANNEL)) return Permission.MANAGE_CHANNEL;
+        return PANEL_PERMISSIONS.stream().filter(permission -> !self.hasPermission(permission)).findFirst().orElse(null);
     }
 
     private boolean canUseForMusicPanel(Guild guild, TextChannel channel) {
-        return guild.getSelfMember().hasPermission(
-                channel,
-                Permission.VIEW_CHANNEL,
-                Permission.MESSAGE_SEND,
-                Permission.MESSAGE_EMBED_LINKS
-        );
+        return missingPanelPermission(guild, channel) == null;
+    }
+
+    // Reading a stored panel's history is checked separately when the panel is recovered.
+    private static final List<Permission> PANEL_PERMISSIONS = List.of(
+            Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND, Permission.MESSAGE_EMBED_LINKS);
+
+    private Permission missingPanelPermission(Guild guild, TextChannel channel) {
+        return PANEL_PERMISSIONS.stream().filter(permission -> !guild.getSelfMember().hasPermission(channel, permission))
+                .findFirst().orElse(null);
     }
 
     private void logAlreadyProvisioned(Guild guild, TextChannel channel) {
@@ -340,6 +364,12 @@ public final class MusicCommandChannelProvisioner {
         Long configuredChannelId(long guildId);
 
         void rememberCommandChannel(long guildId, long channelId);
+
+        default boolean bindIfCurrent(long guildId, Long expected, long channelId) {
+            if (!Objects.equals(configuredChannelId(guildId), expected)) return false;
+            rememberCommandChannel(guildId, channelId);
+            return true;
+        }
     }
 
     private static final class OwnerChannelState implements ChannelState {
@@ -368,12 +398,24 @@ public final class MusicCommandChannelProvisioner {
             }
             owner.musicService().rememberCommandChannel(guildId, channelId);
         }
+
+        @Override
+        public boolean bindIfCurrent(long guildId, Long expected, long channelId) {
+            synchronized (owner.settingsService()) {
+                return ChannelState.super.bindIfCurrent(guildId, expected, channelId);
+            }
+        }
     }
 
-    private static final class MissingManageChannelPermissionException extends IllegalStateException {
-        private MissingManageChannelPermissionException() {
-            super("Missing permission: MANAGE_CHANNEL");
+    public static final class MissingPermissionException extends IllegalStateException {
+        private final Permission permission;
+
+        private MissingPermissionException(Permission permission) {
+            super("Missing permission: " + permission.name());
+            this.permission = permission;
         }
+
+        public Permission permission() { return permission; }
     }
 
     private static final class AlreadyAttemptedException extends IllegalStateException {

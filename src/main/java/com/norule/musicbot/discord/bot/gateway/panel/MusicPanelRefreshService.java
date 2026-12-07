@@ -143,6 +143,9 @@ public final class MusicPanelRefreshService {
             resolveOrCreatePanel(guild, target, owner.lang(guildId), resolved, operation);
             return resolved.thenApply(found -> recoveryUpdate(guild, target, found, operation));
         }
+        if (!guild.getSelfMember().hasPermission(target, Permission.MESSAGE_HISTORY)) {
+            return CompletableFuture.failedFuture(missingHistoryPermission(guildId));
+        }
         // A manual recovery validates the actual message; unchanged snapshots cannot hide a deleted panel.
         coordinator.submitted(guildId);
         return DiscordRateLimitInterceptor.track(target.retrieveMessageById(ref.messageId),
@@ -899,8 +902,7 @@ public final class MusicPanelRefreshService {
         requireUsable(guild, target);
         if (operation.selection().modern() && stateStore.retainedModernPanel(guild.getIdLong(), target.getIdLong()) != null
                 && !guild.getSelfMember().hasPermission(target, Permission.MESSAGE_HISTORY)) {
-            return CompletableFuture.failedFuture(new IllegalStateException(owner.i18nService().t(
-                    owner.lang(guild.getIdLong()), "general.missing_permissions", Map.of("permissions", Permission.MESSAGE_HISTORY.getName()))));
+            return CompletableFuture.failedFuture(missingHistoryPermission(guild.getIdLong()));
         }
         if (operation.selection().fallback()) stateStore.retainModernPanel(guild.getIdLong(), operation.selection().channelId());
         MusicPanelStateStore.PanelRef old = stateStore.getPanelRef(guild.getIdLong());
@@ -939,6 +941,12 @@ public final class MusicPanelRefreshService {
                 return recoveryUpdate(guild, destination, ref, operation);
             });
         });
+    }
+
+    private IllegalStateException missingHistoryPermission(long guildId) {
+        String lang = owner.lang(guildId);
+        return new IllegalStateException(owner.i18nService().t(lang, "general.missing_permissions",
+                Map.of("permissions", owner.musicText(lang, "panel_permission_MESSAGE_HISTORY"))));
     }
 
     static CompletableFuture<Boolean> releasePanelForReplacement(Guild guild, MusicPanelStateStore.PanelRef old,

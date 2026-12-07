@@ -1237,6 +1237,22 @@ class MusicPanelLifecycleTest {
     }
 
     @Test
+    void manualRecoveryRequiresHistoryOnlyWhenItMustVerifyAnExistingPanel() {
+        discord.deniedPermission = Permission.MESSAGE_HISTORY;
+        var initial = panels.recoverPanel(discord.guild, discord.channels.get(10L), "music-panel");
+        drain();
+        initial.join();
+        var previous = store.getPanelRef(1);
+        assertNotNull(previous);
+        var existing = panels.recoverPanel(discord.guild, discord.channels.get(10L), "music-panel");
+        drain();
+        var failure = assertThrows(java.util.concurrent.CompletionException.class, existing::join);
+        assertTrue(failure.getCause().getMessage().contains("Read Message History"));
+        assertSame(previous, store.getPanelRef(1));
+        assertEquals(List.of(10L), discord.creates);
+    }
+
+    @Test
     void missingPermissionFailsManualRecoveryWithoutAnyCreateRequest() {
         discord.denied = 10L;
         var result = panels.recoverPanel(discord.guild, discord.channels.get(20L), "music-panel");

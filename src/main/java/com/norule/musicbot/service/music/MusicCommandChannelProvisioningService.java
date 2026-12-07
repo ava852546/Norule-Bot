@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 public final class MusicCommandChannelProvisioningService {
+    public static final String CONFIGURED_CHANNEL_UNAVAILABLE = "Configured music channel temporarily unavailable";
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicCommandChannelProvisioningService.class);
     private final MusicCommandChannelProvisioningSqliteRepository repository;
 
@@ -36,6 +37,18 @@ public final class MusicCommandChannelProvisioningService {
     }
 
     public record StartResult(MusicCommandChannelProvisioning attempt, Status previousStatus) {}
+
+    public MusicCommandChannelProvisioning tryReconfigure(long guildId, boolean configured, boolean reusable) {
+        var previous = repository.find(guildId);
+        if (previous == null) return tryStart(guildId);
+        boolean recoverableFailure = previous.status() == Status.FAILED && (reusable
+                || !configured && CONFIGURED_CHANNEL_UNAVAILABLE.equals(previous.failureReason())
+                || previous.failureReason() != null && previous.failureReason().startsWith("Missing permission: "));
+        if (!recoverableFailure && (configured || previous.status() != Status.SUCCESS)) return null;
+        var next = new MusicCommandChannelProvisioning(
+                guildId, Status.ATTEMPTING, Instant.now(), null, UUID.randomUUID().toString());
+        return repository.restart(previous, next) ? next : null;
+    }
 
     public boolean isAttempting(MusicCommandChannelProvisioning attempt) {
         MusicCommandChannelProvisioning current = repository.find(attempt.guildId());

@@ -3,6 +3,9 @@ package com.norule.musicbot.discord.bot.gateway.panel;
 import com.norule.musicbot.discord.bot.app.MusicCommandService;
 import com.norule.musicbot.discord.bot.gateway.DeferredInteractionResponse;
 import com.norule.musicbot.discord.bot.gateway.command.music.MusicCommandChannelProvisioner;
+import com.norule.musicbot.discord.bot.gateway.command.music.MusicTextResolver;
+import com.norule.musicbot.domain.music.MusicPanelMode;
+import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -11,9 +14,11 @@ import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.LongConsumer;
 
 public final class MusicPanelController {
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(MusicPanelController.class);
     private final MusicCommandService owner;
     private final MusicCommandChannelProvisioner commandChannelProvisioner;
     private final LongConsumer panelRefresher;
@@ -77,9 +82,22 @@ public final class MusicPanelController {
     }
 
     public void initializeGuild(Guild guild) {
-        if (guild != null) {
-            initializeGuilds(List.of(guild));
-            commandChannelProvisioner.queueGuildJoinProvisioning(guild, null);
+        if (guild == null) return;
+        initializeGuilds(List.of(guild));
+        try {
+            owner.interactionWorkers().execute(() -> {
+                if (guild.getJDA().getGuildById(guild.getIdLong()) != guild) return;
+                try {
+                    var settings = owner.settingsService().getMusic(guild.getIdLong());
+                    if (settings.getPanelMode() == MusicPanelMode.MODERN && settings.getCommandChannelId() == null) {
+                        commandChannelProvisioner.queueGuildJoinProvisioning(guild, null);
+                    }
+                } catch (RuntimeException failure) {
+                    commandChannelProvisioner.logProvisioningFailure(guild, failure);
+                }
+            });
+        } catch (RejectedExecutionException failure) {
+            LOGGER.debug("Music channel provisioning admission unavailable: guildId={}", guild.getIdLong());
         }
     }
 
@@ -123,15 +141,39 @@ public final class MusicPanelController {
         GuildMessageChannel fallback = event.getChannel().asGuildMessageChannel();
         Guild guild = event.getGuild();
         var mode = modes.resolve(guild);
-        GuildMessageChannel panelChannel = mode.modern() ? mode.channel() : fallback;
+        if (mode.fallback() && mode.channelId() == null && owner.has(event.getMember(), Permission.MANAGE_SERVER)) {
+            commandChannelProvisioner.reconfigureCommandChannel(guild).whenComplete((channel, failure) ->
+                    response.dispatch(owner.interactionWorkers(), () -> {
+                        if (failure == null) {
+                            showPanel(guild, channel, lang, response, "");
+                            return;
+                        }
+                        Throwable cause = failure instanceof java.util.concurrent.CompletionException
+                                ? failure.getCause() : failure;
+                        commandChannelProvisioner.logProvisioningFailure(guild, cause);
+                        String explanation = cause instanceof MusicCommandChannelProvisioner.MissingPermissionException missing
+                                ? owner.musicText(lang, "panel_provision_missing_permission", Map.of("permission",
+                                        owner.musicText(lang, "panel_permission_" + missing.permission().name())))
+                                : owner.musicText(lang, "panel_provision_unavailable");
+                        showPanel(guild, fallback, lang, response, "\n" + explanation);
+                    }));
+            return;
+        }
+        String explanation = mode.fallback() && mode.channelId() != null
+                ? "\n" + new MusicTextResolver(owner::i18nService).panelStatus(lang, mode) : "";
+        showPanel(guild, mode.modern() ? mode.channel() : fallback, lang, response, explanation);
+    }
+
+    private void showPanel(Guild guild, GuildMessageChannel panelChannel, String lang,
+                           DeferredInteractionResponse response, String explanation) {
         if (panelChannel == null) {
-            response.text(owner.musicText(lang, "panel_text_channel_only"));
+            response.text(owner.musicText(lang, "panel_text_channel_only") + explanation);
             return;
         }
         refreshService.createPanelMessageWithFeedback(guild, panelChannel, lang,
                 () -> response.text(owner.musicText(lang, "panel_ready",
-                        Map.of("channel", panelChannel.getAsMention()))),
-                error -> response.text(owner.musicText(lang, "panel_update_failed", Map.of("error", error))));
+                        Map.of("channel", panelChannel.getAsMention())) + explanation),
+                error -> response.text(owner.musicText(lang, "panel_update_failed", Map.of("error", error)) + explanation));
     }
     public boolean handlePanelButtonInteraction(ButtonInteractionEvent event, String lang) {
         String id = event.getComponentId();
