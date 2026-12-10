@@ -92,8 +92,8 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         String identifier = reference.identifier;
         String search = identifier != null && (identifier.startsWith("ytsearch:") || identifier.startsWith("ytmsearch:"))
                 ? identifier.replace('\r', ' ').replace('\n', ' ') : "-";
-        LOGGER.debug("[NoRule] YouTube candidate discovery: stage=METADATA_DISCOVERY configuredBackend={} searchQuery={}",
-                trackFactory.backend(), search.substring(0, Math.min(search.length(), 240)));
+        LOGGER.debug("[NoRule] YouTube candidate discovery: stage=METADATA_DISCOVERY configuredBackend={} searchLength={}",
+                trackFactory.backend(), search.length());
         var trace = CompanionRequestTrace.CURRENT.get();
         var diagnostics = new YoutubeClientDiagnostics(super.getClients(), "METADATA_DISCOVERY", trace == null ? "-" : trace.requestId());
         try (diagnostics) {

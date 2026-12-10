@@ -12,6 +12,7 @@ import java.net.URI;
 import java.time.Instant;
 
 public final class DiscordShortUrlAccessPublisher implements ShortUrlAccessPublisher {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DiscordShortUrlAccessPublisher.class);
     private final JDA jda;
 
     public DiscordShortUrlAccessPublisher(JDA jda) {
@@ -34,7 +35,7 @@ public final class DiscordShortUrlAccessPublisher implements ShortUrlAccessPubli
         channel.sendMessageEmbeds(buildEmbed(event).build()).queue(
                 ignored -> {
                 },
-                error -> System.out.println("[NoRule] Short URL Discord log failed: " + error.getMessage())
+                error -> LOG.warn("[NoRule] Short URL Discord log failed: {}", error.getMessage())
         );
     }
 

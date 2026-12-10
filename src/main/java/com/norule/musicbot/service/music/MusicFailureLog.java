@@ -56,6 +56,7 @@ public final class MusicFailureLog {
         for (int depth = 0; root != null && root.getCause() != null && depth < 32; depth++) root = root.getCause();
         String rootType = root == null ? "-" : root.getClass().getName();
         boolean fullTrace = error != null;
+        boolean duplicate = false;
         Summary finished = null;
         Summary evicted = null;
         if (error != null && !failure.category().equals("UNKNOWN")) {
@@ -81,7 +82,8 @@ public final class MusicFailureLog {
                     window = new Window(now);
                     windows.put(key, window);
                 }
-                fullTrace = debug || window.occurrences == 0;
+                duplicate = window.occurrences > 0;
+                fullTrace = debug || !duplicate;
                 window.occurrences++;
                 if (!fullTrace) window.suppressed++;
                 if (context.guildId() != 0 && !window.guilds.contains(context.guildId())) {
@@ -92,7 +94,7 @@ public final class MusicFailureLog {
         }
         if (finished != null) logSummary(finished);
         if (evicted != null) logSummary(evicted);
-        var event = LOG.atWarn();
+        var event = duplicate ? LOG.atDebug() : LOG.atWarn();
         if (fullTrace) event.setCause(error);
         event.log("timestamp={} event=MUSIC_PLAYBACK_ERROR requestId={} correlationId={} guildId={} source={} videoId={} "
                         + "configuredBackend={} actualBackend={} stage={} failureCategory={} httpStatus={} rootCause={} "
@@ -118,7 +120,8 @@ public final class MusicFailureLog {
     private void logSummary(Summary summary) {
         Key key = summary.key();
         Window window = summary.window();
-        LOG.info("event=MUSIC_ERROR_SUMMARY source={} actualBackend={} stage={} failureCategory={} httpStatus={} rootCause={} "
+        if (window.occurrences == 1) return;
+        LOG.warn("event=MUSIC_ERROR_SUMMARY source={} actualBackend={} stage={} failureCategory={} httpStatus={} rootCause={} "
                         + "occurrences={} suppressedStackTraces={} affectedGuilds={} guildCountCapped={} windowSeconds={}",
                 key.source(), key.backend(), key.stage(), key.category(), key.status(), key.rootType(), window.occurrences,
                 window.suppressed, window.guilds.size(), window.guildCountCapped, windowMillis / 1000);

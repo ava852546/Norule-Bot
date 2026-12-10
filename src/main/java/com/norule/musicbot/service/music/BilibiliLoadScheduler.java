@@ -176,7 +176,7 @@ public final class BilibiliLoadScheduler implements AutoCloseable {
                 long backoff = local ? Math.max(25L, taskDelay(task))
                         : Math.max(1_000L << Math.min(3, task.remoteRetries - 1), taskDelay(task));
                 task.readyAt = clock.millis() + backoff;
-                if (task.localWaits == 1 || !local) LOG.info(
+                if (task.localWaits == 1 || !local) LOG.debug(
                         "[BilibiliBatch] event=RATE_LIMIT_WAIT requestId={} guildId={} source={} reason={} httpStatus={} attempt={}",
                         task.requestId, task.guildId, task.source, local ? "LOCAL_LIMIT" : "REMOTE_BACKOFF",
                         report.httpStatus(), attempt);

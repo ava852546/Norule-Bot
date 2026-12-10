@@ -471,20 +471,14 @@ public class MusicPlayerService {
 
     private boolean registerSpotifySourceIfConfigured() {
         if (!isSpotifySourceInitializationEnabled()) {
-            System.out.println("[NoRule] Spotify source initialization disabled.");
+            LOGGER.debug("[NoRule] Spotify source initialization disabled.");
             return false;
         }
         String clientId = firstNonBlank(System.getenv("SPOTIFY_CLIENT_ID"), spotifyConfig.getClientId());
         String clientSecret = firstNonBlank(System.getenv("SPOTIFY_CLIENT_SECRET"), spotifyConfig.getClientSecret());
         String spDc = firstNonBlank(System.getenv("SPOTIFY_SP_DC"), spotifyConfig.getSpDc());
-        System.out.println("[NoRule] Spotify credentials loaded: clientId="
-                + (clientId != null && !clientId.isBlank())
-                + ", clientSecret="
-                + (clientSecret != null && !clientSecret.isBlank())
-                + ", spDc="
-                + (spDc != null && !spDc.isBlank()));
         if (clientId == null || clientSecret == null) {
-            System.out.println("[NoRule] Spotify source is enabled but missing clientId/clientSecret. Falling back to oEmbed resolver.");
+            LOGGER.warn("[NoRule] Spotify credentials incomplete; using the oEmbed resolver.");
             return false;
         }
         try {
@@ -514,7 +508,7 @@ public class MusicPlayerService {
             );
             applySpotifyOptions(sourceClass, source);
             playerManager.registerSourceManager((AudioSourceManager) source);
-            System.out.println("[NoRule] LavaSrc Spotify source registered.");
+            LOGGER.info("[NoRule] LavaSrc Spotify source registered.");
             return true;
         } catch (Exception ex) {
             LOGGER.warn("[NoRule] Failed to initialize LavaSrc Spotify source, fallback enabled: exception={}", ex.getClass().getSimpleName());
@@ -533,7 +527,7 @@ public class MusicPlayerService {
         if (value.startsWith("http://") || value.startsWith("https://")) {
             return value;
         }
-        System.out.println("[NoRule] Ignoring invalid Spotify customTokenEndpoint (must start with http/https).");
+        LOGGER.warn("[NoRule] Ignoring invalid Spotify customTokenEndpoint (must start with http/https).");
         return null;
     }
 
@@ -663,7 +657,7 @@ public class MusicPlayerService {
                 throw new IllegalStateException("YouTube POT authentication initialization failed.", failure);
             }
             LOGGER.warn("[NoRule] YouTube POT authentication disabled: initialization failed.");
-            LOGGER.debug("YouTube POT initialization failure", failure);
+            LOGGER.debug("YouTube POT initialization failure: exception={}", failure.getClass().getName());
             YoutubeAuthRuntime fallback = YoutubeAuthRuntime.none(false);
             logYoutubeAuthentication(fallback);
             return fallback;
@@ -683,7 +677,7 @@ public class MusicPlayerService {
                 throw new IllegalStateException("YouTube OAuth authentication initialization failed.", failure);
             }
             LOGGER.warn("[NoRule] YouTube OAuth authentication disabled: initialization failed.");
-            LOGGER.debug("YouTube OAuth initialization failure", failure);
+            LOGGER.debug("YouTube OAuth initialization failure: exception={}", failure.getClass().getName());
             YoutubeAuthRuntime fallback = YoutubeAuthRuntime.none(false);
             logYoutubeAuthentication(fallback);
             return fallback;
@@ -2592,7 +2586,7 @@ public class MusicPlayerService {
                     @Override
                     public void replacementSubmitted(int attempt) {
                         notifyStateChanged(guildId, MusicStateChange.RECOVERY);
-                        LOGGER.info(
+                        LOGGER.debug(
                                 "[NoRule] Track recovery replacement submitted: guildId={} identifier={} attempt={} correlationId={}",
                                 guildId,
                                 sanitizeInputForLog(track.getIdentifier()),
@@ -2873,7 +2867,11 @@ public class MusicPlayerService {
 
     public void collectPlaybackObservations(boolean closing) {
         for (var result : playbackMetrics.collect()) {
-            LOGGER.info("timestamp={} event=MUSIC_PLAYBACK_RESULT requestId={} correlationId={} guildId={} source={} "
+            var log = switch (result.result()) {
+                case FAILED, TERMINATED_FAILED -> LOGGER.atError();
+                default -> LOGGER.atDebug();
+            };
+            log.log("timestamp={} event=MUSIC_PLAYBACK_RESULT requestId={} correlationId={} guildId={} source={} "
                             + "actualBackend={} result={} retryCount={} fallbackCount={} durationMs={} "
                             + "requestOrigin={} mediaSource={} resolvedSource={} batchId={} trackId={}",
                     result.at(), result.requestId(), result.correlationId(), result.guildId(), result.source(), result.backend(),

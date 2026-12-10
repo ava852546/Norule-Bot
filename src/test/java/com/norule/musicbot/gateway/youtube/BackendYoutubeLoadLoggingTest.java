@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -46,8 +47,9 @@ class BackendYoutubeLoadLoggingTest {
             assertEquals(2, report.clientFailures().size());
             assertTrue(report.allClientsFailed());
             assertFalse(report.allowsPlaybackRecovery(null));
-            assertEquals(1, capture.logs.list.size()); // One bounded summary; no per-client stacks.
-            var summary = capture.logs.list.getFirst();
+            var console = capture.consoleEvents();
+            assertEquals(1, console.size()); // One bounded summary; no per-client stacks.
+            var summary = console.getFirst();
             assertEquals(Level.INFO, summary.getLevel());
             assertNull(summary.getThrowableProxy());
             assertTrue(summary.getFormattedMessage().contains("category=" + report.category()));
@@ -66,7 +68,7 @@ class BackendYoutubeLoadLoggingTest {
             assertEquals(classifier.classify(failure).category(), classifier.classify(capture.failure).category());
             assertEquals(classifier.classify(failure).recoveryClass(), classifier.classify(capture.failure).recoveryClass());
             assertEquals(FriendlyException.Severity.COMMON, capture.failure.severity);
-            assertEquals(1, capture.logs.list.size());
+            assertEquals(1, capture.consoleEvents().size());
             assertFalse(capture.consoleText().contains("\tat "));
             assertFalse(capture.consoleText().contains("Caused by:"));
         }
@@ -142,13 +144,17 @@ class BackendYoutubeLoadLoggingTest {
             assertNotNull(failure);
         }
 
+        private List<ILoggingEvent> consoleEvents() {
+            return logs.list.stream().filter(event -> event.getLevel().isGreaterOrEqual(Level.INFO)).toList();
+        }
+
         private String consoleText() {
             var layout = new PatternLayout();
             layout.setContext(root.getLoggerContext());
-            layout.setPattern("%msg%n"); // Same pattern as the production console, including automatic throwable output.
+            layout.setPattern("%safeMessage%n%safeException{4}");
             layout.start();
             try {
-                return logs.list.stream().map(layout::doLayout).collect(java.util.stream.Collectors.joining());
+                return consoleEvents().stream().map(layout::doLayout).collect(java.util.stream.Collectors.joining());
             } finally { layout.stop(); }
         }
 

@@ -43,7 +43,7 @@ public final class CommandRegistrar {
 
         JDA current = owner.currentJda();
         if (current == null) {
-            log.info("[NoRule] Guild command cleanup skipped: JDA is null.");
+            log.debug("[NoRule] Guild command cleanup skipped: JDA is null.");
             cleanupRunning.set(false);
             return;
         }
@@ -51,7 +51,7 @@ public final class CommandRegistrar {
         List<Guild> guilds = current.getGuilds();
         int total = guilds.size();
         if (total == 0) {
-            log.info("[NoRule] Guild command cleanup skipped: no guilds.");
+            log.debug("[NoRule] Guild command cleanup skipped: no guilds.");
             cleanupRunning.set(false);
             return;
         }
@@ -72,7 +72,7 @@ public final class CommandRegistrar {
             }
 
             if (i > 0 && i % 10 == 0) {
-                log.info("[NoRule] Guild command cleanup progress: {}/{} guild(s)", i, total);
+                log.debug("[NoRule] Guild command cleanup progress: {}/{} guild(s)", i, total);
             }
 
             Guild guild = guilds.get(i);

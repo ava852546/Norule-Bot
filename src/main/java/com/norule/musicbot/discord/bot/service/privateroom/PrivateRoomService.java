@@ -305,7 +305,7 @@ public class PrivateRoomService {
         try {
             entries = cacheRepository.findAll();
         } catch (Exception e) {
-            System.err.println("[NoRule] Failed to load private room cache: " + e.getMessage());
+            LOG.warn("[NoRule] Failed to load private room cache", e);
             return;
         }
         for (PrivateRoomCacheEntry entry : entries) {

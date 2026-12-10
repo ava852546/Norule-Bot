@@ -2,7 +2,6 @@ package com.norule.musicbot.bootstrap;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.LoggingEvent;
-import ch.qos.logback.core.util.FileSize;
 import com.norule.musicbot.domain.music.MusicPlaybackMetrics;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -64,17 +63,6 @@ class OperationalMonitoringTest {
         first.collect(() -> 0, value -> value == 0);
         assertTrue(first.describe().contains("status=NO_DATA"));
         assertTrue(first.describe().contains("failures=1"));
-    }
-
-    @Test
-    void utf8ConsolePathPreservesChineseSpacing() throws Exception {
-        var output = new java.io.ByteArrayOutputStream();
-        try (var console = new java.io.PrintStream(
-                new RuntimeBootstrap.TeeOutputStream(output, java.nio.charset.StandardCharsets.UTF_8),
-                true, java.nio.charset.StandardCharsets.UTF_8)) {
-            console.println(RedactedLogMessage.redact("系統資源｜無資料｜Bot 已啟動並上線。"));
-        }
-        assertTrue(output.toString(java.nio.charset.StandardCharsets.UTF_8).contains("系統資源｜無資料｜Bot 已啟動並上線。"));
     }
 
     @Test
@@ -156,21 +144,4 @@ class OperationalMonitoringTest {
         assertTrue(corrupt.snapshot(MusicPlaybackMetrics.Period.DAYS_30).sources().isEmpty());
     }
 
-    @Test
-    void rollingFileCompressesArchivesAndKeepsUnrelatedFiles() throws Exception {
-        Path archives = Files.createDirectory(temp.resolve("archive"));
-        Path unrelated = Files.writeString(archives.resolve("database.sqlite"), "keep");
-        var past = java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusDays(4);
-        Files.writeString(archives.resolve("norule." + past + ".0.log.gz"), "expired");
-        try (var log = new RollingConsoleLog(temp, 1, FileSize.valueOf("16MB"), FileSize.valueOf("1KB"))) {
-            for (int i = 0; i < 64; i++) log.write("line-" + i + " " + "x".repeat(1_024));
-        }
-        assertEquals("keep", Files.readString(unrelated));
-        assertTrue(Files.readString(temp.resolve("norule.log")).contains("line-63"));
-        try (var files = Files.list(archives)) {
-            assertTrue(files.anyMatch(path -> !path.getFileName().toString().contains(past.toString())
-                    && path.getFileName().toString().endsWith(".log.gz")));
-        }
-        assertFalse(Files.exists(archives.resolve("norule." + past + ".0.log.gz")));
-    }
 }

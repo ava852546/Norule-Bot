@@ -68,20 +68,13 @@ public final class YouTubePlaybackRuntimeFactory {
                 env.apply("YOUTUBE_COMPANION_FALLBACK_TO_SOURCE"),
                 companion.isFallbackToSource()
         );
-        LOGGER.info("[NoRule] YouTube playback fallback: configuredBackend={} fallbackBackend={}",
-                backend, fallbackToSource ? "YOUTUBE_SOURCE" : "NONE");
         String url = firstNonBlank(env.apply("YOUTUBE_COMPANION_URL"), companion.getUrl());
         SecretSelection secretSelection = selectSecret(
                 env.apply("YOUTUBE_COMPANION_SECRET"),
                 companion.getSecret()
         );
         String secret = secretSelection.value();
-        LOGGER.info(
-                "[NoRule] Invidious Companion authentication: secretConfigured={} secretLength={} source={}",
-                !secret.isBlank(),
-                secret.length(),
-                secretSelection.source()
-        );
+        LOGGER.debug("[NoRule] Invidious Companion credentialSource={}", secretSelection.source());
         int connectTimeoutMillis = intOverride(
                 env.apply("YOUTUBE_COMPANION_CONNECT_TIMEOUT_MILLIS"),
                 companion.getConnectTimeoutMillis()
@@ -113,7 +106,6 @@ public final class YouTubePlaybackRuntimeFactory {
 
         boolean configured = client != null;
         if (metrics != null) metrics.setEnabled(MusicPlaybackMetrics.Backend.COMPANION, configured);
-        LOGGER.info("[NoRule] Invidious Companion configured: {}", configured);
         if (client == null) {
             String failureDetail = configurationFailure == null ? "configuration unavailable" : configurationFailure;
             LOGGER.warn("[NoRule] Invidious Companion unavailable: {}", failureDetail);
@@ -128,12 +120,11 @@ public final class YouTubePlaybackRuntimeFactory {
             if (metrics != null) metrics.observe(MusicPlaybackMetrics.Backend.COMPANION, MusicPlaybackMetrics.Stage.HTTP,
                     health.healthy() ? null : "HEALTH_CHECK_FAILED", 0);
             if (health.healthy()) {
-                LOGGER.info("[NoRule] Invidious Companion connected: true");
-                LOGGER.info("[NoRule] Invidious Companion health: OK");
+                LOGGER.info("[NoRule] Invidious Companion health check passed: fallbackBackend={}",
+                        fallbackToSource ? "YOUTUBE_SOURCE" : "NONE");
             } else {
                 LOGGER.warn("[NoRule] Invidious Companion unavailable: {}", health.detail());
             }
-            LOGGER.info("[NoRule] Invidious Companion player authentication: not probed");
             companionResolver = new CompanionPlaybackResolver(client);
         }
 

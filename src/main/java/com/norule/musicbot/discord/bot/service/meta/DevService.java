@@ -36,6 +36,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 public final class DevService {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DevService.class);
     public static final String DEV_COMMAND_PREFIX = "&dev";
     public static final String DEV_GUILDS_BUTTON_PREFIX = "dev:guilds:";
     public static final String DEV_INFO_REFRESH_BUTTON_PREFIX = "dev:info:refresh:";
@@ -175,9 +176,7 @@ public final class DevService {
     }
 
     private void logDeveloperReplyError(User user, Throwable error) {
-        System.out.println("[NoRule] Developer command reply failed: user="
-                + user.getAsTag()
-                + " (" + user.getId() + ") error=" + error.getMessage());
+        LOG.warn("[NoRule] Developer command reply failed: userId={}", user.getId(), error);
     }
 
     private void sendDeveloperPrivateEmbed(MessageReceivedEvent event, EmbedBuilder embed) {
@@ -523,10 +522,6 @@ public final class DevService {
         String location = event.isFromGuild()
                 ? "guild=" + event.getGuild().getId() + " channel=" + event.getChannel().getId()
                 : "dm";
-        System.out.println("[NoRule] Developer command " + result
-                + ": action=" + action
-                + " user=" + user.getAsTag()
-                + " (" + user.getId() + ") "
-                + location);
+        LOG.info("[NoRule] Developer command {}: action={} userId={} {}", result, action, user.getId(), location);
     }
 }

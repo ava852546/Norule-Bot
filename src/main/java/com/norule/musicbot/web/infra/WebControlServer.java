@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
     public class WebControlServer {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(WebControlServer.class);
     private static final String BIND_HOST = "0.0.0.0";
     private static final BigInteger ADMINISTRATOR_BIT = new BigInteger("8");
     private static final BigInteger MANAGE_GUILD_BIT = new BigInteger("32");
@@ -197,7 +198,7 @@ import java.util.function.Supplier;
         if (current != null) {
             current.stop(0);
             this.server = null;
-            System.out.println("[NoRule] Web UI stopped.");
+            LOG.info("[NoRule] Web UI stopped.");
         }
     }
     public synchronized void shutdown() {
@@ -209,7 +210,7 @@ import java.util.function.Supplier;
         if (web.getDiscordClientId().isBlank()
                 || web.getDiscordClientSecret().isBlank()
                 || web.getDiscordRedirectUri().isBlank()) {
-            System.out.println("[NoRule] Web UI disabled: missing OAuth config (discordClientId/discordClientSecret/discordRedirectUri).");
+            LOG.warn("[NoRule] Web UI disabled: missing OAuth config (discordClientId/discordClientSecret/discordRedirectUri).");
             return;
         }
 
@@ -224,9 +225,9 @@ import java.util.function.Supplier;
             created.start();
             this.server = created;
             this.bindPort = web.getPort();
-            System.out.println("[NoRule] Web UI started on http://" + BIND_HOST + ":" + web.getPort());
+            LOG.info("[NoRule] Web UI started on http://{}:{}", BIND_HOST, web.getPort());
         } catch (Exception e) {
-            System.out.println("[NoRule] Failed to start Web UI: " + e.getMessage());
+            LOG.error("[NoRule] Failed to start Web UI", e);
         }
     }
 

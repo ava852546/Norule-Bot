@@ -28,20 +28,16 @@ public final class FallbackDictionaryApiGateway implements DictionaryApiGateway 
     public CompletableFuture<DictionaryLookupResult> lookup(String word) {
         return lookupSafely(primary, word).thenCompose(primaryResult -> {
             if (primaryResult == DictionaryLookupResult.FOUND) {
-                LOGGER.debug("Dictionary primary found: word={}", word);
+                LOGGER.debug("Dictionary primary found a match");
                 return CompletableFuture.completedFuture(DictionaryLookupResult.FOUND);
             }
             if (!fallbackEnabled) {
                 return CompletableFuture.completedFuture(primaryResult);
             }
 
-            LOGGER.debug(
-                    "Dictionary primary {}, using fallback: word={}",
-                    primaryResult == DictionaryLookupResult.NOT_FOUND ? "not found" : "error",
-                    word
-            );
+            LOGGER.debug("Dictionary primary result={}; using fallback", primaryResult);
             return lookupSafely(fallback, word).thenApply(fallbackResult -> {
-                LOGGER.debug("Dictionary fallback result: word={}, result={}", word, fallbackResult);
+                LOGGER.debug("Dictionary fallback result={}", fallbackResult);
                 return combine(fallbackResult);
             });
         });

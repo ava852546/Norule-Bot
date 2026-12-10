@@ -17,17 +17,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class MusicFailureLogTest {
     @Test
-    void suppressesOnlyDuplicateTracesAndEmitsAnExactSummaryAfterTtl() {
+    void rateLimitsDuplicateWarningsAndEmitsAnExactSummaryAfterTtl() {
         var clock = new TestClock();
         var log = new MusicFailureLog(clock, 16, Duration.ofMinutes(5));
         var logger = (Logger) LoggerFactory.getLogger(MusicFailureLog.class);
+        Level original = logger.getLevel();
         var capture = new ListAppender<ILoggingEvent>();
         capture.start();
         logger.addAppender(capture);
+        logger.setLevel(Level.INFO);
         try {
             Throwable repeated = new IllegalStateException("CDN HTTP 567");
             for (int i = 0; i < 100; i++) log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(i % 7 + 1), repeated);
-            assertEquals(100, capture.list.size());
+            assertEquals(1, capture.list.size());
+            assertEquals(Level.WARN, capture.list.getFirst().getLevel());
             assertEquals(1, traces(capture));
 
             log.report(failure(403, "BILIBILI_PLAYBACK_FAILED"), context(5), repeated);
@@ -35,11 +38,12 @@ class MusicFailureLogTest {
             assertEquals(3, traces(capture));
             clock.millis = 300_000;
             log.flush(false);
-            assertTrue(capture.list.stream().anyMatch(event -> event.getFormattedMessage()
-                    .contains("occurrences=100 suppressedStackTraces=99 affectedGuilds=7")));
+            assertTrue(capture.list.stream().anyMatch(event -> event.getLevel() == Level.WARN
+                    && event.getFormattedMessage().contains("occurrences=100 suppressedStackTraces=99 affectedGuilds=7")));
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(6), repeated);
             assertEquals(4, traces(capture));
         } finally {
+            logger.setLevel(original);
             logger.detachAppender(capture);
             capture.stop();
         }
@@ -53,6 +57,7 @@ class MusicFailureLogTest {
         Level original = logger.getLevel();
         capture.start();
         logger.addAppender(capture);
+        logger.setLevel(Level.INFO);
         try {
             var error = new java.io.IOException("upstream status");
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
@@ -65,6 +70,7 @@ class MusicFailureLogTest {
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
             assertEquals(7, traces(capture));
+            assertEquals(Level.DEBUG, capture.list.getLast().getLevel());
         } finally {
             logger.setLevel(original);
             logger.detachAppender(capture);

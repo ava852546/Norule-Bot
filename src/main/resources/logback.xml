@@ -3,10 +3,13 @@
     <conversionRule conversionWord="safeMessage" class="com.norule.musicbot.bootstrap.RedactedLogMessage" />
     <conversionRule conversionWord="safeException" class="com.norule.musicbot.bootstrap.RedactedLogMessage$ThrowableChain" />
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>INFO</level>
+        </filter>
         <filter class="com.norule.musicbot.discord.bot.infra.DiscordGlobalRateLimitLogFilter" />
         <encoder>
             <charset>UTF-8</charset>
-            <pattern>%safeMessage%n%safeException</pattern>
+            <pattern>[%d{HH:mm:ss}] %level %safeMessage%n%safeException{4}</pattern>
         </encoder>
     </appender>
 
@@ -24,12 +27,8 @@
     <logger name="org.apache.http.wire" level="OFF" />
     <logger name="org.apache.http.headers" level="OFF" />
 
-    <!-- Existing source and dictionary DEBUG may contain raw queries or upstream transport diagnostics. -->
-    <logger name="com.norule.musicbot.gateway.youtube" level="INFO" />
-    <logger name="com.norule.musicbot.gateway.spotify" level="INFO" />
-    <logger name="com.norule.musicbot.gateway.bilibili" level="INFO" />
-    <logger name="com.norule.musicbot.domain.music.MusicPlayerService" level="INFO" />
-    <logger name="com.norule.musicbot.discord.bot.gateway.wordchain" level="INFO" />
+    <!-- Capture application diagnostics in the session file independently of console verbosity. -->
+    <logger name="com.norule.musicbot" level="DEBUG" />
 
     <!-- Configure root logger to output to console -->
     <root level="INFO">

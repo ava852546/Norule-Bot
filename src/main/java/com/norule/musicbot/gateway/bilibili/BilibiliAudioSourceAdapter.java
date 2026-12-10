@@ -201,13 +201,13 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                     () -> BilibiliShortUrlResolver.failure("MISSING_BVID", 0, false));
         } catch (BilibiliRequestException failure) {
             var diagnostic = failure.category() == BilibiliFailureCategory.BILIBILI_RATE_LIMITED && failure.httpStatus() == 0
-                    ? LOGGER.atDebug() : LOGGER.atInfo();
+                    ? LOGGER.atDebug() : LOGGER.atWarn();
             diagnostic.log("[NoRule] Bilibili short URL resolution failed: stage=SHORT_URL_RESOLVE "
                             + "host={} category={} httpStatus={} retryable={} reason={}",
                     host, failure.category(), failure.httpStatus(), failure.retryable(), failure.getMessage());
             throw failure;
         }
-        LOGGER.info("[NoRule] Bilibili short URL resolved: shortHost={} videoId={} page={}",
+        LOGGER.debug("[NoRule] Bilibili short URL resolved: shortHost={} videoId={} page={}",
                 host, request.bvid(), request.page() == null ? 1 : request.page());
         String canonical = canonicalVideoUrl(request.bvid())
                 + (request.page() == null ? "" : "?p=" + request.page());
@@ -418,7 +418,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
             metadataCache.put(metadata);
             AudioItem item = toAudioItem(metadata, request.page());
             logCircuitTransition(circuitBreaker.recordSuccess(), 0);
-            LOGGER.info(
+            LOGGER.debug(
                     "[NoRule] Bilibili metadata fallback succeeded: videoId={} primaryStatus={} "
                             + "fallback=PAGELIST cid={} page={} degradedMetadata={}",
                     request.bvid(),
@@ -439,7 +439,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
                 circuitBreaker.releaseHalfOpenProbe();
             }
             var diagnostic = report.category() == BilibiliFailureCategory.BILIBILI_RATE_LIMITED && report.httpStatus() == 0
-                    ? LOGGER.atDebug() : LOGGER.atInfo();
+                    ? LOGGER.atDebug() : LOGGER.atWarn();
             diagnostic.log(
                     "[NoRule] Bilibili request rejected: videoId={} stage=METADATA primaryStatus={} "
                             + "fallback=PAGELIST fallbackStatus={} category={} breakerState={} retryable={}",
@@ -748,7 +748,7 @@ public final class BilibiliAudioSourceAdapter implements AudioSourceManager, Bil
     private void logCircuitTransition(BilibiliCircuitBreaker.Transition transition, int status) {
         if (transition == BilibiliCircuitBreaker.Transition.OPENED
                 || transition == BilibiliCircuitBreaker.Transition.REOPENED) {
-            LOGGER.info(
+            LOGGER.warn(
                     "[NoRule] Bilibili circuit breaker opened: reason=HTTP_{} failures={} "
                             + "windowSeconds={} cooldownSeconds={} state={} retryable=false",
                     status,

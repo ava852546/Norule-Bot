@@ -5,9 +5,7 @@ public class Main {
         try {
             RuntimeDependencyBootstrap.launch(args);
         } catch (Throwable failure) {
-            // Unwrap application failures before reaching this JDK-only boundary.
-            System.err.println("[NoRule] Startup failed: " + failure.getClass().getName());
-            failure.printStackTrace(System.err);
+            System.getLogger(Main.class.getName()).log(System.Logger.Level.ERROR, "[NoRule] Startup failed", failure);
             System.exit(1);
         }
     }

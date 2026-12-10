@@ -7,6 +7,7 @@ import com.norule.musicbot.domain.music.bilibili.BilibiliFailureStage;
 import com.norule.musicbot.domain.music.bilibili.BilibiliRequestException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.event.Level;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -105,14 +106,14 @@ final class BilibiliCdnRequests {
 
     private void log(BilibiliCircuitBreaker.State previous, BilibiliCircuitBreaker.State current,
                      int status, String category, long retryAfterMs, String correlationId) {
-        LOGGER.debug("[Bilibili] source=bilibili failureStage=CDN httpStatus={} failureCategory={} breakerScope=CDN "
+        Level level = previous == current ? Level.DEBUG : switch (current) {
+            case OPEN -> Level.WARN;
+            case CLOSED -> Level.INFO;
+            case HALF_OPEN -> Level.DEBUG;
+        };
+        LOGGER.atLevel(level).log("[Bilibili] source=bilibili failureStage=CDN httpStatus={} failureCategory={} breakerScope=CDN "
                         + "previousState={} currentState={} consecutiveFailures={} retryAfterMs={} correlationId={}",
                 status, category, previous, current, consecutiveFailures, retryAfterMs, correlationId);
-        if (previous != current) {
-            LOGGER.info("[Bilibili] source=bilibili failureStage=CDN httpStatus={} failureCategory={} breakerScope=CDN "
-                            + "previousState={} currentState={} consecutiveFailures={} retryAfterMs={} correlationId={}",
-                    status, category, previous, current, consecutiveFailures, retryAfterMs, correlationId);
-        }
     }
 
     record Attempt(long generation, BilibiliCircuitBreaker.State state, String correlationId) {}

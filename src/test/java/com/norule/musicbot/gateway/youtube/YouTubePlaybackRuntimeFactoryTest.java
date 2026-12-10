@@ -114,10 +114,12 @@ class YouTubePlaybackRuntimeFactoryTest {
 
         String secret = "Environment1234";
         Logger logger = (Logger) LoggerFactory.getLogger(YouTubePlaybackRuntimeFactory.class);
+        var originalLevel = logger.getLevel();
         ListAppender<ILoggingEvent> appender = new ListAppender<>();
         appender.start();
         logger.addAppender(appender);
         try {
+            logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
             createWith(Map.of(
                     "YOUTUBE_PLAYBACK_BACKEND", "COMPANION",
                     "YOUTUBE_COMPANION_ENABLED", "false",
@@ -128,9 +130,12 @@ class YouTubePlaybackRuntimeFactoryTest {
                     .reduce("", (left, right) -> left + "\n" + right);
 
             assertFalse(logged.contains(secret));
-            org.junit.jupiter.api.Assertions.assertTrue(logged.contains("secretLength=15"));
-            org.junit.jupiter.api.Assertions.assertTrue(logged.contains("source=ENVIRONMENT"));
+            assertFalse(logged.contains("secretLength="));
+            org.junit.jupiter.api.Assertions.assertTrue(appender.list.stream()
+                    .anyMatch(event -> event.getLevel() == ch.qos.logback.classic.Level.DEBUG
+                            && event.getFormattedMessage().contains("credentialSource=ENVIRONMENT")));
         } finally {
+            logger.setLevel(originalLevel);
             logger.detachAppender(appender);
             appender.stop();
         }

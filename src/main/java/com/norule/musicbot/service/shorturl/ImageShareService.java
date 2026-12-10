@@ -1050,32 +1050,26 @@ public final class ImageShareService {
     }
 
     private void logUploadFailure(String action, Exception exception) {
-        String detail = exception.getMessage();
-        System.err.println("[NoRule] Failed to " + action + " short-url media: "
-                + exception.getClass().getSimpleName() + (detail == null || detail.isBlank() ? "" : " - " + detail));
+        LOG.error("[NoRule] Failed to {} short-url media", action, exception);
     }
 
     private void logArchiveFailure(ImageShare imageShare, Exception exception) {
-        String detail = exception.getMessage();
-        System.err.println("[NoRule] Failed to archive expired short-url media " + imageShare.code() + ": "
-                + exception.getClass().getSimpleName()
-                + (detail == null || detail.isBlank() ? "" : " - " + detail));
+        LOG.warn("[NoRule] Failed to archive expired short-url media {}", imageShare.code(), exception);
     }
 
     private void logArchiveReconciliation(ImageShare imageShare, ImageShareStorage.ArchiveStatus status) {
         if (status == ImageShareStorage.ArchiveStatus.ALREADY_ARCHIVED) {
-            System.out.println("[NoRule] Reconciled expired short-url media " + imageShare.code()
-                    + ": archive file already exists; metadata marked ARCHIVED");
+            LOG.info("[NoRule] Reconciled expired short-url media {}: archive file already exists; metadata marked ARCHIVED",
+                    imageShare.code());
         } else if (status == ImageShareStorage.ArchiveStatus.LEGACY_MIGRATED) {
-            System.out.println("[NoRule] Migrated expired short-url media " + imageShare.code()
-                    + " from legacy storage; metadata marked ARCHIVED");
+            LOG.info("[NoRule] Migrated expired short-url media {} from legacy storage; metadata marked ARCHIVED",
+                    imageShare.code());
         }
     }
 
     private void logMissingMedia(ImageShare imageShare, MediaStorageState terminalState) {
-        System.err.println("[NoRule] Expired short-url media " + imageShare.code()
-                + " is missing from active, archive, and legacy storage; metadata marked "
-                + terminalState.name());
+        LOG.warn("[NoRule] Expired short-url media {} is missing from active, archive, and legacy storage; metadata marked {}",
+                imageShare.code(), terminalState);
     }
 
     private UploadError mapQuotaRejection(MediaQuotaService.Rejection rejection) {

@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class WebAuthService {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(WebAuthService.class);
     private static final long OAUTH_STATE_TTL_MILLIS = 5 * 60_000L;
     private static final long SESSION_HANDOFF_TTL_MILLIS = 60_000L;
     private static final String ANONYMOUS_DEVICE_COOKIE = "nr_anon_device";
@@ -119,11 +120,11 @@ public final class WebAuthService {
                         clientAddress(exchange));
                 if (mediaIdentity != null && mediaIdentity.mergeStatus()
                         == com.norule.musicbot.shorturl.MediaSecurityRepository.IdentityMergeStatus.ACCOUNT_SWITCH_BLOCKED) {
-                    System.err.println("[NoRule] MEDIA_DEVICE_ACCOUNT_SWITCH discordUserId=" + userId);
+                    LOG.warn("[NoRule] MEDIA_DEVICE_ACCOUNT_SWITCH discordUserId={}", userId);
                 }
             } catch (RuntimeException identityFailure) {
-                System.err.println("[NoRule] Media identity merge failed after OAuth login: "
-                        + identityFailure.getClass().getSimpleName());
+                LOG.warn("[NoRule] Media identity merge failed after OAuth login: exception={}",
+                        identityFailure.getClass().getSimpleName());
             }
 
             long ttlMillis = Math.max(5, web.getSessionExpireMinutes()) * 60_000L;

@@ -47,6 +47,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ShortUrlGatewayServer {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ShortUrlGatewayServer.class);
     private static final String BIND_HOST = "0.0.0.0";
     private static final long MULTIPART_OVERHEAD_BYTES = 128L * 1024L;
     private static final long IMAGE_ACCESS_DURATION_MILLIS = 60L * 60L * 1000L;
@@ -154,8 +155,8 @@ public final class ShortUrlGatewayServer {
             try {
                 shortUrlService.cleanupExpired();
             } catch (RuntimeException exception) {
-                System.err.println("[NoRule] Initial short URL media reconciliation failed: "
-                        + exception.getClass().getSimpleName());
+                LOG.warn("[NoRule] Initial short URL media reconciliation failed: exception={}",
+                        exception.getClass().getSimpleName());
             }
             ScheduledExecutorService maintenance = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread thread = new Thread(r, "NoRule-ShortUrl-Maintenance");
@@ -166,16 +167,16 @@ public final class ShortUrlGatewayServer {
                 try {
                     shortUrlService.cleanupExpired();
                 } catch (RuntimeException exception) {
-                    System.err.println("[NoRule] Short URL media maintenance failed: "
-                            + exception.getClass().getSimpleName());
+                    LOG.warn("[NoRule] Short URL media maintenance failed: exception={}",
+                            exception.getClass().getSimpleName());
                 }
             }, config.getCleanupIntervalMinutes(), config.getCleanupIntervalMinutes(), TimeUnit.MINUTES);
             this.server = created;
             this.maintenanceExecutor = maintenance;
             this.bindPort = config.getBindPort();
-            System.out.println("[NoRule] Short URL gateway started on http://" + BIND_HOST + ":" + config.getBindPort());
+            LOG.info("[NoRule] Short URL gateway started on http://{}:{}", BIND_HOST, config.getBindPort());
         } catch (Exception e) {
-            System.out.println("[NoRule] Failed to start short URL gateway: " + e.getMessage());
+            LOG.error("[NoRule] Failed to start short URL gateway", e);
         }
     }
 
@@ -191,7 +192,7 @@ public final class ShortUrlGatewayServer {
         }
         current.stop(0);
         this.server = null;
-        System.out.println("[NoRule] Short URL gateway stopped.");
+        LOG.info("[NoRule] Short URL gateway stopped.");
     }
 
     private void handleResolve(HttpExchange exchange) throws IOException {

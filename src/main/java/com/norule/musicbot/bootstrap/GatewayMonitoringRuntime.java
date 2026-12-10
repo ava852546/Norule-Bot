@@ -15,6 +15,7 @@ import com.norule.musicbot.storage.sqlite.SqliteDatabase;
 import net.dv8tion.jda.api.JDA;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.event.Level;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -85,7 +86,9 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
                 player.collectPlaybackObservations(false);
                 return true;
             }, ignored -> false);
+            var previousHealth = lastHealth();
             health.collect(() -> player.playbackMetrics().evaluateHealth(player.installedMusicBackends()), Map::isEmpty);
+            logBackendHealthChanges(previousHealth, lastHealth());
         }), 0, 1, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
             musicMetrics.collect(() -> player.playbackMetrics().snapshot(MusicPlaybackMetrics.Period.HOUR_1),
@@ -98,9 +101,11 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
             gateway.collect(() -> gatewaySnapshot(jda), ignored -> false);
             rest.collect(() -> restSnapshot(commands), ignored -> false);
             panels.collect(() -> commands.panelRuntimeMetrics().toString(), ignored -> false);
-            LOGGER.info("event=MUSIC_METRICS_SAMPLE period=1h {}", musicMetrics.describe());
-            LOGGER.info("event=DISCORD_METRICS_SAMPLE gateway={} rest={} music={} panels={}",
-                    gateway.describe(), rest.describe(), music.describe(), panels.describe());
+            LOGGER.atDebug().addArgument(musicMetrics::describe).log("event=MUSIC_METRICS_SAMPLE period=1h {}");
+            LOGGER.atDebug().addArgument(health::describe).log("event=MUSIC_BACKEND_HEALTH_SAMPLE {}");
+            LOGGER.atDebug().addArgument(gateway::describe).addArgument(rest::describe)
+                    .addArgument(music::describe).addArgument(panels::describe)
+                    .log("event=DISCORD_METRICS_SAMPLE gateway={} rest={} music={} panels={}");
         }), 0, 60, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> saveMusicHistory(player)), 5, 5, TimeUnit.MINUTES);
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
@@ -116,8 +121,9 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     private void sampleResources() {
         jvmSamples.collect(jvm::sample, ignored -> false);
         sqliteSamples.collect(SqliteDatabase::metrics, List::isEmpty);
-        LOGGER.info("event=RUNTIME_METRICS_SAMPLE uptimeMs={} {} {}", ManagementFactory.getRuntimeMXBean().getUptime(),
-                jvmSamples.describe(), sqliteSamples.describe());
+        LOGGER.atDebug().addArgument(() -> ManagementFactory.getRuntimeMXBean().getUptime())
+                .addArgument(jvmSamples::describe).addArgument(sqliteSamples::describe)
+                .log("event=RUNTIME_METRICS_SAMPLE uptimeMs={} {} {}");
         var sample = jvmSamples.currentValue();
         if (sample != null) operationalLogs.publish(sample);
     }
@@ -132,6 +138,24 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> lastHealth() {
         var value = health.value();
         return value == null ? Map.of() : value;
+    }
+
+    static void logBackendHealthChanges(Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> previous,
+                                        Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> current) {
+        current.forEach((backend, health) -> {
+            var prior = previous.get(backend);
+            var previousState = prior == null ? null : prior.state();
+            if (health.state() == previousState) return;
+            Level level = switch (health.state()) {
+                case UNAVAILABLE -> Level.ERROR;
+                case DEGRADED -> Level.WARN;
+                case HEALTHY -> previousState == MusicPlaybackMetrics.State.DEGRADED
+                        || previousState == MusicPlaybackMetrics.State.UNAVAILABLE ? Level.INFO : Level.DEBUG;
+                case UNKNOWN, DISABLED -> Level.DEBUG;
+            };
+            LOGGER.atLevel(level).log("event=MUSIC_BACKEND_HEALTH_CHANGED backend={} previous={} state={} reason={}",
+                    backend, previousState, health.state(), health.reason());
+        });
     }
 
     private GatewaySnapshot gatewaySnapshot(JDA jda) {

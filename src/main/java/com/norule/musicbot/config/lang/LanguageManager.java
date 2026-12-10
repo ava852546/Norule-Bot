@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 public final class LanguageManager {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanguageManager.class);
     public void ensureLanguageResources(Path languageDir) {
         if (languageDir == null) {
             return;
@@ -170,7 +171,7 @@ public final class LanguageManager {
             String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
             Path backup = path.resolveSibling(base + ".corrupt-" + timestamp + ext + ".bak");
             Files.copy(path, backup, StandardCopyOption.REPLACE_EXISTING);
-            System.out.println("[NoRule] Corrupted language file backed up: " + backup.getFileName());
+            LOG.warn("[NoRule] Corrupted language file backed up: {}", backup.getFileName());
         } catch (Exception ignored) {
         }
     }

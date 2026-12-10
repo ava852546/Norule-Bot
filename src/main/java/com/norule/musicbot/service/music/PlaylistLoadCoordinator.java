@@ -57,7 +57,7 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
         synchronized (this) {
             Job existing = jobs.get(key);
             if (existing != null) {
-                LOG.info("[PlaylistBatch] event=DUPLICATE_SUPPRESSED guildId={} batchId={} source=PLAYLIST_LOAD playlistId={}",
+                LOG.debug("[PlaylistBatch] event=DUPLICATE_SUPPRESSED guildId={} batchId={} source=PLAYLIST_LOAD playlistId={}",
                         guildId, existing.id, existing.playlistId);
                 return new Submission(Status.DUPLICATE, snapshot(existing), existing.completion);
             }
@@ -70,7 +70,7 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
             jobs.put(key, job);
             pending += tracks.size();
             job.timeout = executor.schedule(() -> {
-                LOG.info("[PlaylistBatch] event=WAIT_TIMEOUT batchId={} guildId={} source=PLAYLIST_LOAD", job.id, guildId);
+                LOG.warn("[PlaylistBatch] event=WAIT_TIMEOUT batchId={} guildId={} source=PLAYLIST_LOAD", job.id, guildId);
                 cancel(job);
             }, 10, TimeUnit.MINUTES);
             log("START", job);

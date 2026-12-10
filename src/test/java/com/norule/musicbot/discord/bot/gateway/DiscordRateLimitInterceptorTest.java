@@ -243,11 +243,12 @@ class DiscordRateLimitInterceptorTest {
                     "PATCH", "/channels/123/messages/456");
             var interceptor = new DiscordRateLimitInterceptor(queue);
             interceptor.intercept(chain(response));
-            String first = logs.list.getFirst().getFormattedMessage();
+            String first = logs.list.stream().filter(event -> event.getLevel() == ch.qos.logback.classic.Level.WARN)
+                    .findFirst().orElseThrow().getFormattedMessage();
             assertTrue(first.contains("method=PATCH route=/channels/{id}/messages/{id}"));
             assertTrue(first.contains("candidateFeature=MUSIC_PANEL_REFRESH candidatePriority=BACKGROUND candidateStartup=false observedRouteAttempt=1"));
             for (int i = 0; i < 500; i++) interceptor.intercept(chain(response));
-            assertEquals(1, logs.list.size());
+            assertEquals(1, logs.list.stream().filter(event -> event.getLevel() == ch.qos.logback.classic.Level.WARN).count());
             new DiscordRateLimitInterceptor(queue).intercept(chain(response));
             assertTrue(logs.list.getLast().getFormattedMessage().contains("observedRouteAttempt=502"));
             // A successful response ends attribution for that logical operation.

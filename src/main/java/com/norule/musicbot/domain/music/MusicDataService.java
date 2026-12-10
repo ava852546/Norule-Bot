@@ -239,10 +239,11 @@ public class MusicDataService {
         }
         try {
             SqliteMusicStore store = new SqliteMusicStore(sqliteDbPath);
-            System.out.println("[NoRule] Music history/playlist storage: sqlite (" + sqliteDbPath.toAbsolutePath().normalize() + ")");
+            LOG.info("[NoRule] Music history/playlist storage: sqlite");
+            LOG.debug("[NoRule] Music SQLite path: {}", sqliteDbPath.toAbsolutePath().normalize());
             return store;
         } catch (Exception e) {
-            System.out.println("[NoRule] Music sqlite storage disabled: " + e.getMessage());
+            LOG.warn("[NoRule] Music SQLite storage disabled", e);
             return null;
         }
     }
@@ -914,7 +915,7 @@ public class MusicDataService {
                 trimHistory(guildId, defaults);
             }
         } catch (Exception e) {
-            System.out.println("[NoRule] Failed to load music sqlite data for guild " + guildId + ": " + e.getMessage());
+            LOG.warn("[NoRule] Failed to load music SQLite data for guild {}", guildId, e);
         }
         return defaults;
     }

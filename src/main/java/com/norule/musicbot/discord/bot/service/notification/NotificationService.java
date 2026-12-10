@@ -18,6 +18,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
 public class NotificationService {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(NotificationService.class);
     private static final String DEFAULT_MEMBER_JOIN_TEMPLATE = "{user} joined the server. Account created: {createdAt} ({accountAgeDays} days ago). ID: {id}";
     private static final String DEFAULT_MEMBER_LEAVE_TEMPLATE = "{user} left the server. Account created: {createdAt} ({accountAgeDays} days ago). ID: {id}";
     private static final String DEFAULT_VOICE_JOIN_TEMPLATE = "{user} joined voice channel {channel}.";
@@ -194,11 +195,11 @@ public class NotificationService {
         channel.sendMessageEmbeds(eb.build()).queue(
                 null,
                 error -> {
-                    System.err.println("[NoRule] Failed to send welcome embed in guild " + guild.getId() + ": " + error.getMessage());
+                    LOG.warn("[NoRule] Failed to send welcome embed in guild {}", guild.getId(), error);
                     EmbedBuilder fallback = buildWelcomeEmbed(guild, user, title, message, null, null);
                     channel.sendMessageEmbeds(fallback.build()).queue(
                             null,
-                            retryError -> System.err.println("[NoRule] Welcome fallback send failed in guild " + guild.getId() + ": " + retryError.getMessage())
+                            retryError -> LOG.error("[NoRule] Welcome fallback send failed in guild {}", guild.getId(), retryError)
                     );
                 }
         );

@@ -10,6 +10,7 @@ import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionE
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 
 public final class HelpCommandHandler {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(HelpCommandHandler.class);
     private final MusicCommandService owner;
     public HelpCommandHandler(MusicCommandService owner) {
         this.owner = owner;
@@ -72,7 +73,7 @@ public final class HelpCommandHandler {
         if (error instanceof ErrorResponseException e && e.getErrorCode() == 10062) {
             return;
         }
-        System.out.println("[NoRule] Help interaction update failed: " + (error == null ? "unknown" : error.getMessage()));
+        LOG.warn("[NoRule] Help interaction update failed", error);
     }
 }
 

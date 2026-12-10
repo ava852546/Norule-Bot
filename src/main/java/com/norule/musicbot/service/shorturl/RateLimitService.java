@@ -232,7 +232,7 @@ public final class RateLimitService {
                 key(scope, identity), limit, windowMillis, now);
         if (!result.allowed() && scope.startsWith("short:")) {
             // Scope contains only policy labels, never IPs, cookies, or resource URLs.
-            LOG.info("Short URL rate limited: policy={}", scope);
+            LOG.trace("Short URL rate limited: policy={}", scope);
         }
         return new Result(result.allowed(), result.retryAfterSeconds());
     }

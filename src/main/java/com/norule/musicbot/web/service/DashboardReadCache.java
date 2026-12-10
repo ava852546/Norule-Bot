@@ -109,7 +109,7 @@ public final class DashboardReadCache {
     public synchronized void cleanupAndReport() {
         long now = System.nanoTime();
         entries.values().removeIf(entry -> entry.expires <= now);
-        totals.forEach((type, count) -> LOGGER.info(
+        totals.forEach((type, count) -> LOGGER.debug(
                 "apiType={} DASHBOARD_CACHE_HIT={} DASHBOARD_CACHE_MISS={} DASHBOARD_REQUEST_COALESCED={}",
                 type, count.hits, count.misses, count.coalesced));
         totals.clear();

@@ -1,5 +1,6 @@
 package com.norule.musicbot.service.monitoring;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -61,6 +62,16 @@ class GatewayMonitorServiceTest {
 
     @Test
     void logsEveryAttemptAndDistinguishesResumedFromRecreated() {
+        var originalLevel = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        try {
+            checkReconnectAttemptDiagnostics();
+        } finally {
+            logger.setLevel(originalLevel);
+        }
+    }
+
+    private void checkReconnectAttemptDiagnostics() {
         GatewayMonitorService monitor = monitor(false);
         monitor.connected("INITIAL_READY");
         monitor.disconnected(4009, 1000, "session expired\nforged-line", true, false);
@@ -70,6 +81,8 @@ class GatewayMonitorServiceTest {
         monitor.connected("RECREATED");
         assertTrue(contains("attempt=1 result=FAILED session=UNKNOWN"));
         assertTrue(contains("attempt=2 result=SUCCESS session=RECREATED"));
+        assertTrue(logs.list.stream().filter(event -> event.getFormattedMessage().contains("event=RECONNECT_RESULT"))
+                .allMatch(event -> event.getLevel() == Level.DEBUG));
         assertTrue(contains("result=RECREATED resumed=false"));
         assertTrue(contains("serverCloseCode=4009 clientCloseCode=1000"));
         assertTrue(contains("session expired forged-line"));
@@ -92,6 +105,9 @@ class GatewayMonitorServiceTest {
             assertFalse(monitor.checkOffline("WAITING_TO_RECONNECT", 900));
         }
         assertEquals(0, count("event=RECOVERY_REQUEST"));
+        assertEquals(1, logs.list.stream().filter(event -> event.getLevel() == Level.INFO
+                && event.getFormattedMessage().contains("event=RECONNECTING")).count());
+        assertEquals(1, count("event=DISCONNECTED"));
     }
 
     @Test

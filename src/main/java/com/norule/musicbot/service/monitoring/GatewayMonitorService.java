@@ -67,7 +67,8 @@ public final class GatewayMonitorService {
             case "IDENTIFYING_SESSION" -> "IDENTIFY";
             default -> current;
         };
-        LOGGER.info("[Gateway] event={} previous={} status={} attempt={} reason={} serverCloseCode={} clientCloseCode={}",
+        Level level = "ATTEMPTING_TO_RECONNECT".equals(current) && attempts == 1 ? Level.INFO : Level.DEBUG;
+        LOGGER.atLevel(level).log("[Gateway] event={} previous={} status={} attempt={} reason={} serverCloseCode={} clientCloseCode={}",
                 event, previous, current, attempts, reason, serverCloseCode, clientCloseCode);
     }
 
@@ -195,7 +196,7 @@ public final class GatewayMonitorService {
         if (attemptPending) {
             reconnectsCompleted++;
             if ("RESUMED".equals(sessionResult)) resumed++;
-            LOGGER.info("[Gateway] event=RECONNECT_RESULT attempt={} result={} session={} offlineSeconds={} reason={} serverCloseCode={} clientCloseCode={}",
+            LOGGER.debug("[Gateway] event=RECONNECT_RESULT attempt={} result={} session={} offlineSeconds={} reason={} serverCloseCode={} clientCloseCode={}",
                     attempts, result, sessionResult, offlineSeconds(now), reason, serverCloseCode, clientCloseCode);
             attemptPending = false;
         }
