@@ -34,6 +34,9 @@ class CompanionMirroredAudioTrackTest {
             prepared.get(2, TimeUnit.SECONDS);
             assertEquals(1, calls.get());
             assertEquals(42, delegate.guild.get());
+            assertEquals("spotify-fixture", tracks.getFirst().getIdentifier());
+            assertEquals("xfuIlmywvXI", tracks.getFirst().resolvedIdentifier());
+            assertNull(tracks.getLast().resolvedIdentifier());
         }
     }
 
@@ -65,7 +68,10 @@ class CompanionMirroredAudioTrackTest {
         final CompletableFuture<Void> ready = new CompletableFuture<>();
         final CountDownLatch started = new CountDownLatch(1);
         final AtomicLong guild = new AtomicLong();
-        PreparedTrack() { super(INFO); }
+        PreparedTrack() {
+            super(new AudioTrackInfo("fixture", "artist", 1000, "xfuIlmywvXI", false,
+                    "https://www.youtube.com/watch?v=xfuIlmywvXI"));
+        }
         @Override public CompletableFuture<Void> preparePlayback(long id) { guild.set(id); started.countDown(); return ready; }
         @Override public void cancelPreparation() { ready.cancel(false); }
         @Override public void process(LocalAudioTrackExecutor executor) { fail("No LavaPlayer thread should start before preparation"); }

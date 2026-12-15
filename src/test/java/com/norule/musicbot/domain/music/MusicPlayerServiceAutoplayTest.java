@@ -73,6 +73,7 @@ class MusicPlayerServiceAutoplayTest {
     private boolean detached;
     private boolean connected = true;
     private boolean autoplay = true;
+    private boolean youtubeAvailable = true;
     private final List<String> searches = new ArrayList<>();
     private final List<AudioLoadResultHandler> loads = new ArrayList<>();
     private final java.util.concurrent.BlockingQueue<AudioLoadResultHandler> submittedLoads = new java.util.concurrent.LinkedBlockingQueue<>();
@@ -81,7 +82,10 @@ class MusicPlayerServiceAutoplayTest {
     void setUp() throws Exception {
         MusicConfig config = MusicConfig.defaultValues();
         CipherPolicy policy = new CipherPolicy(false);
-        YouTubePlaybackTrackFactory tracks = YouTubePlaybackTrackFactory.youtubeSource();
+        YouTubePlaybackTrackFactory tracks = new YouTubePlaybackTrackFactory() {
+            @Override public AudioTrack prepare(String id, AudioTrack track) { return track; }
+            @Override public boolean available(long guildId) { return youtubeAvailable; }
+        };
         service = new MusicPlayerService(tempDir, ignored -> 100, ignored -> 365, ignored -> 100,
                 config, tempDir.resolve("music.db"), SpotifyPlaylistInspector.noOp(), tracks,
                 new BilibiliAudioSourceAdapter(config.getBilibili()), policy,
@@ -144,6 +148,53 @@ class MusicPlayerServiceAutoplayTest {
                     default -> throw new AssertionError("Unexpected guild call: " + method.getName());
                 });
         manager = service.getGuildMusicManager(guild);
+    }
+
+    @Test void idlePanelReadsDoNotAllocatePlayersAndRetiredPlayerIsRecreatedOnce() throws Exception {
+        connected = false;
+        long now = System.currentTimeMillis();
+        service.cleanupTransientCaches(now);
+        service.cleanupTransientCaches(now + 600_000);
+        assertEquals(1, playerDestructions);
+        assertEquals(0, service.musicResources().players());
+        for (long id = 1; id <= 500; id++) {
+            long guildId = id;
+            Guild idle = (Guild) Proxy.newProxyInstance(Guild.class.getClassLoader(), new Class<?>[]{Guild.class},
+                    (proxy, method, args) -> {
+                        if ("getIdLong".equals(method.getName())) return guildId;
+                        throw new AssertionError("Unexpected idle panel access " + method.getName());
+                    });
+            assertNull(service.getCurrentTitle(idle));
+            assertFalse(service.isPaused(idle));
+            assertEquals("OFF", service.getRepeatMode(idle));
+            assertEquals(0, service.getQueuePreview(idle, 5).total());
+            assertTrue(service.getQueueSnapshot(idle).isEmpty());
+        }
+        assertEquals(0, service.musicResources().players());
+        connected = true;
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var calls = java.util.stream.IntStream.range(0, 32)
+                    .mapToObj(i -> workers.submit(() -> service.getGuildMusicManager(guild))).toList();
+            manager = calls.getFirst().get();
+            for (var call : calls) assertSame(manager, call.get());
+        }
+        assertEquals(1, service.musicResources().players());
+        assertSame(startSeed(), current);
+    }
+
+    @Test void cleanupRetainsDisconnectedPlayerWithPendingLoadOrQueue() {
+        connected = false;
+        long now = System.currentTimeMillis();
+        service.queueTrackByIdentifier(guild, "https://www.youtube.com/watch?v=xfuIlmywvXI", "youtube", ignored -> {});
+        service.cleanupTransientCaches(now);
+        service.cleanupTransientCaches(now + 600_000);
+        assertEquals(0, playerDestructions);
+        loads.getLast().trackLoaded(track("first______", "First"));
+        manager.getScheduler().queue(track("second_____", "Second"));
+        service.cleanupTransientCaches(now + 1_200_000);
+        service.cleanupTransientCaches(now + 1_800_000);
+        assertEquals(0, playerDestructions);
+        assertEquals(1, manager.getScheduler().queueSize());
     }
 
     @Test
@@ -243,7 +294,7 @@ class MusicPlayerServiceAutoplayTest {
         assertEquals(com.norule.musicbot.service.music.PlaylistLoadCoordinator.Status.ACCEPTED, submission.status());
         assertTrue(service.isPlaylistLoading(GUILD_ID));
         assertEquals(com.norule.musicbot.service.music.PlaylistLoadCoordinator.Status.DUPLICATE,
-                service.loadPlaylistAsync(guild, "batch", 1L, "fixture", null).status());
+                service.loadPlaylistAsync(guild, "batch", 1L, "fixture", "Playlist").status());
         for (int i = 0; i < trackCount; i++) {
             AudioLoadResultHandler callback = submittedLoads.poll(5, java.util.concurrent.TimeUnit.SECONDS);
             org.junit.jupiter.api.Assertions.assertNotNull(callback);
@@ -297,6 +348,57 @@ class MusicPlayerServiceAutoplayTest {
                                 com.norule.musicbot.domain.music.bilibili.BilibiliFailureStage.METADATA, 403, "unavailable")));
         var result = submission.completion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
         assertEquals(1, result.loaded()); assertEquals(1, result.queued()); assertEquals(2, result.failed());
+    }
+
+    @Test void cooldownSkipsEntireYoutubePlaylistBeforeLavaPlayerSubmission() throws Exception {
+        saveYoutubePlaylist(false);
+        youtubeAvailable = false;
+        var batch = service.loadPlaylistAsync(guild, "Batch", 1L, "fixture", null);
+        var result = batch.completion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(100, result.skipped());
+        assertEquals(0, result.submitted());
+        assertEquals(0, result.pending());
+        assertEquals("SOURCE_UNAVAILABLE", result.state().name());
+        assertTrue(submittedLoads.isEmpty());
+        youtubeAvailable = true;
+        var next = service.loadPlaylistAsync(guild, "Batch", 1L, "fixture", null);
+        assertEquals("ACCEPTED", next.status().name());
+        service.cancelLoads(GUILD_ID);
+    }
+
+    @Test void batchRetainsSuccessAndLoadsOtherSourcesAfterBotDetection() throws Exception {
+        startSeed();
+        saveYoutubePlaylist(true);
+        var batch = service.loadPlaylistAsync(guild, "Batch", 1L, "fixture", null);
+        var timeout = java.util.concurrent.TimeUnit.SECONDS;
+        submittedLoads.poll(5, timeout).trackLoaded(track("first______", "First"));
+        submittedLoads.poll(5, timeout).loadFailed(new FriendlyException("fixture", FriendlyException.Severity.COMMON,
+                new YouTubePlaybackException(YoutubeFailureCategory.BOT_DETECTED, "challenge", 200, null)));
+        var remaining = submittedLoads.poll(5, timeout);
+        assertTrue(searches.getLast().contains("soundcloud.com"));
+        remaining.trackLoaded(track("other______", "Other"));
+        var result = batch.completion().toCompletableFuture().get(5, timeout);
+        assertEquals(3, result.submitted());
+        assertEquals(2, result.queued());
+        assertEquals(2, manager.getScheduler().queueSize());
+        assertEquals(1, result.failed());
+        assertEquals(97, result.skipped());
+        assertEquals(0, result.pending());
+        assertEquals("PARTIAL_SUCCESS", result.state().name());
+        assertEquals("YOUTUBE_BOT_DETECTED", result.errorKey());
+    }
+
+    private void saveYoutubePlaylist(boolean mixed) throws Exception {
+        var field = MusicPlayerService.class.getDeclaredField("musicDataService");
+        field.setAccessible(true);
+        var data = (MusicDataService) field.get(service);
+        var entries = java.util.stream.IntStream.range(0, 100).mapToObj(i -> {
+            boolean other = mixed && i == 99;
+            return new MusicDataService.PlaybackEntry(0, "Song " + i, "fixture", other ? "soundcloud" : "youtube",
+                    other ? "https://soundcloud.com/fixture/song" : "https://www.youtube.com/watch?v=xfuIlmywv" + String.format("%02d", i),
+                    "", 180_000, 1L, "fixture");
+        }).toList();
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS, data.savePlaylist(123, "Batch", entries, 1L, "fixture").status());
     }
 
     private void saveBilibiliPlaylist(int count) throws Exception {

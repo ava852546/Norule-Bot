@@ -46,7 +46,7 @@ class PlaylistLoadCoordinatorTest {
                 return future;
             });
             var submission = coordinator.submit(1, 5L, "Example", tracks);
-            assertEquals(25, submission.initial().submitted());
+            assertEquals(0, submission.initial().submitted());
             assertEquals(0, submission.initial().queued());
             assertEquals(25, submission.initial().pending());
             timer.runReady();
@@ -75,6 +75,42 @@ class PlaylistLoadCoordinatorTest {
             assertEquals(PlaylistLoadCoordinator.Status.ACCEPTED, coordinator.submit(1, 5L, "Different", tracks).status());
             timer.runReady();
             assertEquals(PlaylistLoadCoordinator.Status.ACCEPTED, coordinator.submit(1, 5L, "Example", tracks).status());
+        }
+    }
+
+    @Test void duplicatesReportLiveProgressAndLateEntryCallbacksCannotMutateNextEntry() {
+        var timer = new ManualLoadTimer();
+        try (var coordinator = new PlaylistLoadCoordinator(timer.clock, timer)) {
+            var contexts = new ArrayList<PlaylistLoadCoordinator.EntryContext>();
+            var tracks = tasks(3, i -> new CompletableFuture<>());
+            tracks.set(0, context -> {
+                contexts.add(context);
+                context.progress().accept(1, 1);
+                context.progress().accept(1, 1);
+                return CompletableFuture.completedFuture(new PlaylistLoadCoordinator.TrackResult(3, 3, false, false));
+            });
+            var first = coordinator.submit(1, 2L, "List", tracks, "2:append", i -> true);
+            timer.runReady();
+            var duplicate = coordinator.submit(1, 2L, "list", tracks, "2:append", i -> true);
+            assertEquals(PlaylistLoadCoordinator.Status.DUPLICATE, duplicate.status());
+            assertEquals(1, duplicate.initial().queued());
+            assertEquals(2, duplicate.initial().submitted());
+            assertEquals(2, duplicate.initial().pending());
+            assertEquals(PlaylistLoadCoordinator.State.RUNNING, duplicate.initial().state());
+            assertEquals(PlaylistLoadCoordinator.Status.ACCEPTED,
+                    coordinator.submit(1, 3L, "list", tracks, "3:append", i -> true).status());
+            contexts.getFirst().commit().accept(() -> fail("stale commit"));
+            var notices = new java.util.concurrent.atomic.AtomicInteger();
+            first.completion().thenRun(notices::incrementAndGet);
+            coordinator.cancelGuild(1);
+            coordinator.cancelGuild(1);
+            timer.runReady();
+            var result = first.completion().toCompletableFuture().join();
+            assertEquals(1, notices.get());
+            assertEquals(PlaylistLoadCoordinator.State.CANCELLED, result.state());
+            assertEquals(1, result.loaded());
+            assertEquals(2, result.cancelled());
+            assertEquals(0, result.pending());
         }
     }
 

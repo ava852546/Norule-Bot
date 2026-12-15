@@ -28,6 +28,31 @@ class CompanionMetadataRoutingTest {
             """;
 
     @Test
+    void rateLimitedSourceIsNotAvailableAsFallback() {
+        var direct = new WebWithThumbnail() {
+            @Override public boolean requirePlayerScript() { return false; }
+            @Override public boolean supportsFormatLoading() { return true; }
+            @Override public AudioItem loadVideo(YoutubeAudioSourceManager manager, HttpInterface http, String id) {
+                throw new IllegalStateException(new org.apache.http.client.HttpResponseException(429, "limited"));
+            }
+        };
+        var source = new BackendYoutubeAudioSourceManager(YouTubePlaybackTrackFactory.youtubeSource(), direct);
+        try {
+            assertTrue(source.sourceAvailable());
+            assertThrows(RuntimeException.class, () -> source.loadItem(null, new AudioReference(INFO.uri, null)));
+            assertFalse(source.sourceAvailable());
+            for (String identifier : List.of(INFO.uri, "ytsearch:test")) {
+                var error = assertThrows(RuntimeException.class,
+                        () -> source.loadItem(null, new AudioReference(identifier, null)));
+                var report = new YoutubeFailureClassifier().classify(error);
+                assertEquals(YoutubeFailureCategory.SOURCE_COOLDOWN, report.category());
+                assertNull(report.httpStatus());
+            }
+            assertNull(source.loadItem(null, new AudioReference("https://soundcloud.com/artist/song", null)));
+        } finally { source.shutdown(); }
+    }
+
+    @Test
     void temporaryMetadataFailureUsesSourceOnlyWithExplicitFallbackPermission() {
         for (boolean enabled : new boolean[]{false, true}) {
             var requests = new AtomicInteger();

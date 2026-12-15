@@ -363,6 +363,26 @@ class MusicCommandChannelProvisionerTest {
     }
 
     @Test
+    void permissionLossDuringCreationKeepsSettingsAndAllowsManualRetry() {
+        var fixture = new GuildFixture(898L, true, false);
+        var state = new TestChannelState();
+        var provisioner = provisioner(state, 0L);
+        var first = provisioner.ensureCommandChannel(fixture.guild());
+        var original = new net.dv8tion.jda.api.exceptions.InsufficientPermissionException(
+                fixture.guild(), Permission.MANAGE_CHANNEL);
+        fixture.failCreation(original);
+        var failed = assertThrows(java.util.concurrent.CompletionException.class, first::join);
+        var missing = assertInstanceOf(MusicCommandChannelProvisioner.MissingPermissionException.class, failed.getCause());
+        assertSame(original, missing.getSuppressed()[0]);
+        assertEquals(Permission.MANAGE_CHANNEL, missing.permission());
+        assertNull(state.configuredChannelId(898L));
+        var retry = provisioner.reconfigureCommandChannel(fixture.guild());
+        fixture.completeCreation();
+        assertSame(fixture.createdChannel(), retry.join());
+        assertEquals(2, fixture.createCalls());
+    }
+
+    @Test
     void manualReconfigurationRecoversPermissionWithoutRepeatingAutomaticFailures() throws Exception {
         var fixture = new GuildFixture(899L, false, true);
         var other = new GuildFixture(900L, false, true);

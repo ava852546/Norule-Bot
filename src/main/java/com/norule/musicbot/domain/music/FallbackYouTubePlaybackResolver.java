@@ -5,6 +5,17 @@ import java.util.Objects;
 public final class FallbackYouTubePlaybackResolver implements YouTubePlaybackResolver {
     private final YouTubePlaybackResolver primary;
     private final YouTubePlaybackResolver fallback;
+    private java.util.function.BooleanSupplier available = () -> true;
+
+    public void setSourceAvailable(java.util.function.BooleanSupplier available) {
+        this.available = Objects.requireNonNull(available);
+    }
+
+    public boolean sourceAvailable() { return available.getAsBoolean(); }
+
+    @Override public void streamFailed(long guildId, YouTubePlaybackException failure) {
+        primary.streamFailed(guildId, failure);
+    }
 
     public FallbackYouTubePlaybackResolver(YouTubePlaybackResolver primary,
                                            YouTubePlaybackResolver fallback) {
@@ -41,7 +52,7 @@ public final class FallbackYouTubePlaybackResolver implements YouTubePlaybackRes
     public ResolvedYouTubePlayback fallback(String videoId,
                                             YouTubePlaybackException primaryFailure)
             throws YouTubePlaybackException {
-        if (primaryFailure == null || !primaryFailure.allowsSourceFallback()) {
+        if (primaryFailure == null || !primaryFailure.allowsSourceFallback() || !sourceAvailable()) {
             throw primaryFailure == null
                     ? new YouTubePlaybackException(
                     YoutubeFailureCategory.COMPANION_STREAM_UNAVAILABLE,

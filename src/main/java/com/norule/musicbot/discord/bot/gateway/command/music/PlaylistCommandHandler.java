@@ -428,14 +428,24 @@ public final class PlaylistCommandHandler implements AutoCloseable {
             case FULL -> "playlist_load_full";
             case EMPTY -> "playlist_load_missing";
         };
-        return owner.musicText(lang, key, Map.of("name", name, "count",
-                String.valueOf(submission.initial() == null ? 0 : submission.initial().totalTracks())));
+        var snapshot = submission.initial();
+        return owner.musicText(lang, key, Map.of("name", name,
+                "count", String.valueOf(snapshot == null ? 0 : snapshot.totalTracks()),
+                "done", String.valueOf(snapshot == null ? 0 : snapshot.totalTracks() - snapshot.pending()),
+                "queued", String.valueOf(snapshot == null ? 0 : snapshot.queued())));
     }
 
     private String batchCompleteText(String lang, String name, PlaylistLoadCoordinator.Snapshot result) {
-        return owner.musicText(lang, "playlist_load_complete", Map.of("name", name,
+        String key = switch (result.state()) {
+            case PARTIAL_SUCCESS -> "playlist_load_partial";
+            case CANCELLED -> "playlist_load_cancelled";
+            default -> "playlist_load_complete";
+        };
+        String summary = owner.musicText(lang, key, Map.of("name", name,
                 "queued", String.valueOf(result.queued()), "failed", String.valueOf(result.failed()),
                 "skipped", String.valueOf(result.skipped()), "cancelled", String.valueOf(result.cancelled())));
+        if (result.errorKey() == null || result.cancelled() > 0) return summary;
+        return summary + "\n" + owner.mapMusicLoadError(lang, result.errorKey());
     }
 
     private void logBatchNotificationFailure(PlaylistLoadCoordinator.Snapshot result, Throwable error) {

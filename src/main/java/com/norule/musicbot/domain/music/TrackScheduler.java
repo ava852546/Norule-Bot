@@ -48,7 +48,8 @@ public class TrackScheduler extends AudioEventAdapter {
     private long lastSourceFailure;
 
     public synchronized boolean shouldHoldSource(YoutubeFailureCategory category) {
-        if (category == YoutubeFailureCategory.BOT_DETECTED || category == YoutubeFailureCategory.HTTP_RATE_LIMITED
+        if (category == YoutubeFailureCategory.SOURCE_COOLDOWN || category == YoutubeFailureCategory.ADMISSION_BUSY
+                || category == YoutubeFailureCategory.BOT_DETECTED || category == YoutubeFailureCategory.HTTP_RATE_LIMITED
                 || category == YoutubeFailureCategory.COMPANION_AUTH_FAILED || category == YoutubeFailureCategory.COMPANION_BAD_REQUEST) return true;
         if (category != YoutubeFailureCategory.COMPANION_TIMEOUT && category != YoutubeFailureCategory.COMPANION_UNAVAILABLE) return false;
         long now = clock.millis();

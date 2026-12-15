@@ -40,7 +40,28 @@ class FallbackYouTubePlaybackResolverTest {
     }
 
     @Test
+    void transportCooldownRequiresUsableSourceAndAccessCooldownNeverFallsBack() throws Exception {
+        var primary = YouTubePlaybackException.cooldown(true);
+        var attempts = new AtomicInteger();
+        var resolver = new FallbackYouTubePlaybackResolver(id -> { throw primary; }, id -> {
+            attempts.incrementAndGet();
+            return ResolvedYouTubePlayback.youtubeSource(id);
+        });
+        resolver.setSourceAvailable(() -> false);
+        assertEquals(primary, assertThrows(YouTubePlaybackException.class, () -> resolver.resolve(VIDEO_ID)));
+        assertEquals(0, attempts.get());
+        resolver.setSourceAvailable(() -> true);
+        assertEquals(YouTubePlaybackBackend.YOUTUBE_SOURCE, resolver.resolve(VIDEO_ID).backend());
+        assertThrows(YouTubePlaybackException.class, () -> resolver.fallback(VIDEO_ID, YouTubePlaybackException.cooldown(false)));
+        assertEquals(1, attempts.get());
+    }
+
+    @Test
     void configurationFailuresDoNotFallback() {
+        assertNoFallback(YoutubeFailureCategory.BOT_DETECTED);
+        assertNoFallback(YoutubeFailureCategory.LOGIN_REQUIRED);
+        assertNoFallback(YoutubeFailureCategory.HTTP_RATE_LIMITED);
+        assertNoFallback(YoutubeFailureCategory.SOURCE_COOLDOWN);
         assertNoFallback(YoutubeFailureCategory.COMPANION_AUTH_FAILED);
         assertNoFallback(YoutubeFailureCategory.COMPANION_BAD_REQUEST);
     }

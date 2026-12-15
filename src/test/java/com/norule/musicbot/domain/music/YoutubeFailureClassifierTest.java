@@ -92,6 +92,14 @@ class YoutubeFailureClassifierTest {
     }
 
     @Test
+    void numericIdentifiersAndLocalCooldownDoNotInventHttpStatus() {
+        assertEquals(YoutubeFailureCategory.UNKNOWN, classifier.classify(new RuntimeException("track 429 failed")).category());
+        var local = classifier.classify(new RuntimeException("HTTP 429", YouTubePlaybackException.cooldown(false)));
+        assertEquals(YoutubeFailureCategory.SOURCE_COOLDOWN, local.category());
+        org.junit.jupiter.api.Assertions.assertNull(local.httpStatus());
+    }
+
+    @Test
     void httpResponseIsNotMisclassifiedAsGenericNetworkIo() {
         for (int status : List.of(400, 403)) {
             YoutubeFailureCategory expected = status == 400
@@ -142,7 +150,7 @@ class YoutubeFailureClassifierTest {
 
         assertTrue(fallback.allowsPlaybackRecovery(MusicConfig.Youtube.AuthMode.NONE));
         assertFalse(auth.allowsPlaybackRecovery(MusicConfig.Youtube.AuthMode.NONE));
-        assertTrue(auth.allowsPlaybackRecovery(MusicConfig.Youtube.AuthMode.POT));
+        assertFalse(auth.allowsPlaybackRecovery(MusicConfig.Youtube.AuthMode.POT));
         assertFalse(permanent.allowsPlaybackRecovery(MusicConfig.Youtube.AuthMode.OAUTH));
     }
 

@@ -28,15 +28,19 @@ class CompanionAudioTrackFailureTest {
         } finally { source.shutdown(); }
     }
 
-    @Test void signedStream403CanFallbackWithoutMisreportingApiCredentials() {
+    @Test void signedStream403DoesNotBypassRestrictionsOrMisreportApiCredentials() {
         var failure = CompanionAudioTrack.classifyStreamFailure(new HttpResponseException(403, "Forbidden"));
         assertEquals(YoutubeFailureCategory.HTTP_FORBIDDEN, failure.category());
         assertEquals(403, failure.httpStatus());
-        assertTrue(failure.allowsSourceFallback());
+        assertFalse(failure.allowsSourceFallback());
     }
 
     @Test void transportFailuresRetainHttpStatusAndTimeoutClassification() {
-        for (int status : new int[]{429, 500, 503}) {
+        var limited = CompanionAudioTrack.classifyStreamFailure(new HttpResponseException(429, "limited"));
+        assertEquals(YoutubeFailureCategory.HTTP_RATE_LIMITED, limited.category());
+        assertEquals(429, limited.httpStatus());
+        assertFalse(limited.allowsSourceFallback());
+        for (int status : new int[]{500, 503}) {
             var failure = CompanionAudioTrack.classifyStreamFailure(new HttpResponseException(status, "rejected"));
             assertEquals(YoutubeFailureCategory.COMPANION_UNAVAILABLE, failure.category());
             assertEquals(status, failure.httpStatus());

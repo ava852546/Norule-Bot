@@ -164,13 +164,20 @@ public class MusicPlayerService {
             createYoutubeFailureCounters();
     private final Map<Long, GuildMusicManager> musicManagers = new ConcurrentHashMap<>();
     private final Object playerLifecycle = new Object();
+    private static final long IDLE_PLAYER_MILLIS = Duration.ofMinutes(10).toMillis();
+    // Accessed under playerLifecycle. A new music operation cancels retirement.
+    private final Map<Long, Long> idlePlayers = new java.util.HashMap<>();
     private boolean stoppingPlayback;
     private boolean loadsClosed;
     private final List<BiConsumer<Long, MusicStateChange>> stateChangeListeners = new CopyOnWriteArrayList<>();
     private final Map<Long, Set<PlaybackLoad>> pendingPlaybackLoads = new ConcurrentHashMap<>();
     private static final class PlaybackLoad {
         private final Request observation;
-        private PlaybackLoad(Request observation) { this.observation = observation; }
+        private final String batchId;
+        private PlaybackLoad(LoadProgress progress) {
+            observation = progress == null ? null : progress.observation;
+            batchId = progress == null || progress.context == null ? null : progress.context.batchId();
+        }
         private void cancelObservation() { if (observation != null) observation.cancel(false); }
     }
     private final Map<Long, Consumer<MusicStateChange>> guildStateListeners = new ConcurrentHashMap<>();
@@ -402,6 +409,14 @@ public class MusicPlayerService {
         if (bilibiliSourceLifecycle != null) {
             bilibiliSourceLifecycle.cleanupExpiredMetadata();
         }
+        musicManagers.forEach((id, manager) -> {
+            try {
+                releaseIdlePlayer(id, manager, now);
+            } catch (net.dv8tion.jda.api.exceptions.DetachedEntityException detached) {
+                // Guild removal owns cleanup. A stale JDA entity must not interrupt other guilds.
+                LOGGER.debug("Idle player check skipped for detached guildId={}", id);
+            }
+        });
         musicDataService.cleanupTransientCaches();
     }
 
@@ -758,11 +773,32 @@ public class MusicPlayerService {
 
     public GuildMusicManager getGuildMusicManager(Guild guild) {
         long guildId = guild.getIdLong();
-        GuildMusicManager existing = musicManagers.get(guildId);
-        if (existing != null) return existing;
         synchronized (playerLifecycle) {
+            idlePlayers.remove(guildId);
             if (stoppingPlayback) throw new IllegalStateException("Music playback is shutting down");
             return musicManagers.computeIfAbsent(guildId, id -> createGuildMusicManager(guild, id));
+        }
+    }
+
+    private void releaseIdlePlayer(long id, GuildMusicManager manager, long now) {
+        var scheduler = manager.getScheduler();
+        synchronized (scheduler) {
+            synchronized (playerLifecycle) {
+                if (stoppingPlayback || musicManagers.get(id) != manager) return;
+                if (manager.isConnected() || !scheduler.isIdle(scheduler.getPlaybackGeneration())
+                        || !"OFF".equals(scheduler.getRepeatModeName()) || manager.getPlayer().isPaused()
+                        || pendingPlaybackLoads.containsKey(id) || playlistLoads.hasPending(id)
+                        || deferredAutoplaySeeds.containsKey(id) || trackRecoveryService.isRecoveryInProgress(id)) {
+                    idlePlayers.remove(id);
+                    return;
+                }
+                long since = idlePlayers.computeIfAbsent(id, ignored -> now);
+                if (now - since < IDLE_PLAYER_MILLIS) return;
+                idlePlayers.remove(id);
+                if (!musicManagers.remove(id, manager)) return;
+            }
+            // Keep guild data, panel listeners and settings. close detaches only our own handler.
+            manager.close();
         }
     }
 
@@ -779,7 +815,9 @@ public class MusicPlayerService {
                 (track, thresholdMs) -> handleTrackStuck(id, track, thresholdMs),
                 () -> audio.getConnectedChannel() != null,
                 handler -> {
-                    if (audio.getSendingHandler() == handler) audio.setSendingHandler(null);
+                    synchronized (playerLifecycle) {
+                        if (audio.getSendingHandler() == handler) audio.setSendingHandler(null);
+                    }
                 }
         );
         manager.getScheduler().setGuildId(id);
@@ -851,6 +889,7 @@ public class MusicPlayerService {
             var observed = trace.observation();
             var backend = observed.backend() == null ? playbackBackend(track) : observed.backend();
             observed.audioFrame(backend);
+            if (backend == Backend.COMPANION) youtubePlaybackTrackFactory.audioFrame(guildId, track);
             if (backend == Backend.BILIBILI_CDN || backend == Backend.COMPANION) {
                 playbackMetrics.observe(backend, MusicPlaybackMetrics.Stage.CDN, null, guildId);
             }
@@ -911,7 +950,7 @@ public class MusicPlayerService {
     }
 
     private PlaybackLoad beginPlaybackLoad(long guildId, LoadProgress progress) {
-        var token = new PlaybackLoad(progress == null ? null : progress.observation);
+        var token = new PlaybackLoad(progress);
         pendingPlaybackLoads.compute(guildId, (id, loads) -> {
             if (loads == null) loads = ConcurrentHashMap.newKeySet();
             loads.add(token);
@@ -979,7 +1018,8 @@ public class MusicPlayerService {
         };
         if (progress != null) progress.commit = commit;
         Consumer<Runnable> deliver = action -> {
-            if (isPlaybackLoadCurrent(guildId, token)) action.run();
+            if (isPlaybackLoadCurrent(guildId, token) && (progress == null || progress.context == null
+                    || progress.context.isCurrent().getAsBoolean())) action.run();
             else token.cancelObservation();
         };
         try {
@@ -1016,7 +1056,9 @@ public class MusicPlayerService {
                     try {
                         deliver.accept(() -> {
                             diagnosticErrors.put(guildId, new MusicDiagnostics.Error(java.time.Instant.now(), "LOAD_FAILED",
-                                    FAILURE_CLASSIFIER.classify(error).name()));
+                                    YOUTUBE_FAILURE_CLASSIFIER.isYoutubeSourceFailure(error)
+                                            ? YOUTUBE_FAILURE_CLASSIFIER.classify(error).category().name()
+                                            : FAILURE_CLASSIFIER.classify(error).name()));
                             handler.loadFailed(error);
                         });
                     } finally {
@@ -1275,6 +1317,13 @@ public class MusicPlayerService {
             public void trackLoaded(AudioTrack track) {
                 observation.metadata(metadataBackend, true);
                 if (progress != null) progress.markLoaded();
+                if (progress != null && progress.context != null && requiresYoutubePlayback(track)
+                        && !youtubePlaybackAvailable(guildId)) {
+                    observation.error(Backend.valueOf(youtubePlaybackTrackFactory.backend().name()),
+                            Stage.STREAM, YoutubeFailureCategory.SOURCE_COOLDOWN.name(), false);
+                    reply.accept("LOAD_FAILED:YOUTUBE_SOURCE_COOLDOWN");
+                    return;
+                }
                 YouTubePlaybackPrecheckResult precheck = precheckTrack(track, sourceLabel);
                 if (!precheck.allowsQueue()) {
                     reply.accept("LOAD_FAILED:" + mapYouTubePrecheckFailure(precheck));
@@ -1402,7 +1451,9 @@ public class MusicPlayerService {
                         exception
                 );
                 if (isSpotifyPlaylistUrl(userInput)
-                        && category == AudioLoadFailureClassifier.Category.SPOTIFY_GENERATED_PLAYLIST_UNAVAILABLE) {
+                        && (category == AudioLoadFailureClassifier.Category.SPOTIFY_GENERATED_PLAYLIST_UNAVAILABLE
+                        || category == AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_PRIVATE
+                        || category == AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_UNAVAILABLE)) {
                     reply.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
                     return;
                 }
@@ -1496,7 +1547,7 @@ public class MusicPlayerService {
                                     inspection,
                                     guildId,
                                     requesterId,
-                                    messageSender
+                                    messageSender, progress.observation
                             )) {
                                 return;
                             }
@@ -1527,30 +1578,19 @@ public class MusicPlayerService {
     }
 
     private boolean handleSpotifyPlaylistInspection(SpotifyPlaylistInspector.Inspection inspection,
-                                                    long guildId,
-                                                    Long requesterId,
-                                                    Consumer<String> messageSender) {
-        if (inspection == null || inspection.outcome() == SpotifyPlaylistInspector.Outcome.UNAVAILABLE) {
-            return false;
-        }
-        switch (inspection.outcome()) {
-            case READABLE -> {
-                return false;
-            }
-            case SPOTIFY_PLAYLIST_EMPTY ->
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_EMPTY_PLAYLIST_ERROR_KEY);
-            case SPOTIFY_RESTRICTED_OR_PERSONALIZED ->
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_RESTRICTED_PLAYLIST_ERROR_KEY);
-            case SPOTIFY_AUTH_FAILED ->
-                    messageSender.accept("LOAD_FAILED:" + SPOTIFY_AUTH_FAILED_ERROR_KEY);
-            case SPOTIFY_RATE_LIMITED -> {
-                applySpotifyRateLimitCooldown(guildId, requesterId);
-                messageSender.accept("LOAD_FAILED:" + SPOTIFY_RATE_LIMIT_ERROR_KEY);
-            }
-            case UNAVAILABLE -> {
-                return false;
-            }
-        }
+                                                    long guildId, Long requesterId,
+                                                    Consumer<String> messageSender, Request observation) {
+        if (inspection == null || inspection.outcome() == SpotifyPlaylistInspector.Outcome.UNAVAILABLE
+                || inspection.outcome() == SpotifyPlaylistInspector.Outcome.READABLE) return false;
+        var category = resolveLoadFailureCategory(null, inspection);
+        if (category == AudioLoadFailureClassifier.Category.SPOTIFY_RATE_LIMITED)
+            applySpotifyRateLimitCooldown(guildId, requesterId);
+        boolean affectsHealth = category == AudioLoadFailureClassifier.Category.SPOTIFY_RATE_LIMITED
+                || category == AudioLoadFailureClassifier.Category.SPOTIFY_AUTH_FAILED;
+        reportObservedFailure(guildId, "-", Backend.SPOTIFY_API, Backend.SPOTIFY_API, Stage.METADATA,
+                category.name(), inspection.statusCode() > 0 ? inspection.statusCode() : null,
+                false, null, observation, affectsHealth);
+        messageSender.accept("LOAD_FAILED:" + FAILURE_CLASSIFIER.errorKey(category));
         return true;
     }
 
@@ -1558,6 +1598,14 @@ public class MusicPlayerService {
             Throwable failure,
             SpotifyPlaylistInspector.Inspection inspection) {
         AudioLoadFailureClassifier.Category throwableCategory = FAILURE_CLASSIFIER.classify(failure);
+        if (inspection != null && inspection.outcome() == SpotifyPlaylistInspector.Outcome.UNAVAILABLE
+                && (throwableCategory == AudioLoadFailureClassifier.Category.UNKNOWN
+                    || throwableCategory == AudioLoadFailureClassifier.Category.HTTP_NOT_FOUND
+                    || throwableCategory == AudioLoadFailureClassifier.Category.HTTP_FORBIDDEN)
+                && (inspection.statusCode() == 403 || inspection.statusCode() == 404)) {
+            // Spotify also hides private playlists behind 404. Do not infer ownership.
+            return AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_UNAVAILABLE;
+        }
         if (throwableCategory != AudioLoadFailureClassifier.Category.UNKNOWN) {
             return throwableCategory;
         }
@@ -1567,7 +1615,9 @@ public class MusicPlayerService {
         return switch (inspection.outcome()) {
             case SPOTIFY_PLAYLIST_EMPTY -> AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_EMPTY;
             case SPOTIFY_RESTRICTED_OR_PERSONALIZED ->
-                    AudioLoadFailureClassifier.Category.SPOTIFY_RESTRICTED_OR_PERSONALIZED;
+                    inspection.metadata() != null && Boolean.FALSE.equals(inspection.metadata().publicPlaylist())
+                            ? AudioLoadFailureClassifier.Category.SPOTIFY_PLAYLIST_PRIVATE
+                            : AudioLoadFailureClassifier.Category.SPOTIFY_RESTRICTED_OR_PERSONALIZED;
             case SPOTIFY_AUTH_FAILED -> AudioLoadFailureClassifier.Category.SPOTIFY_AUTH_FAILED;
             case SPOTIFY_RATE_LIMITED -> AudioLoadFailureClassifier.Category.SPOTIFY_RATE_LIMITED;
             case READABLE, UNAVAILABLE -> AudioLoadFailureClassifier.Category.UNKNOWN;
@@ -1890,7 +1940,11 @@ public class MusicPlayerService {
     public void releaseGuild(long guildId) {
         guildStateListeners.remove(guildId);
         cancelLoads(guildId);
-        GuildMusicManager manager = musicManagers.remove(guildId);
+        GuildMusicManager manager;
+        synchronized (playerLifecycle) {
+            idlePlayers.remove(guildId);
+            manager = musicManagers.remove(guildId);
+        }
         if (manager != null) manager.close();
         lastCommandChannelByGuild.remove(guildId);
         autoplayNoticeByGuild.remove(guildId);
@@ -1949,7 +2003,7 @@ public class MusicPlayerService {
     }
 
     public String getRepeatMode(Guild guild) {
-        return getGuildMusicManager(guild).getScheduler().getRepeatModeName();
+        return getRepeatModeByGuildId(guild.getIdLong());
     }
 
     public String getRepeatModeByGuildId(long guildId) {
@@ -2021,7 +2075,8 @@ public class MusicPlayerService {
     }
 
     public AudioTrack getCurrentTrack(Guild guild) {
-        return getGuildMusicManager(guild).getPlayer().getPlayingTrack();
+        GuildMusicManager manager = musicManagers.get(guild.getIdLong());
+        return manager == null ? null : manager.getPlayer().getPlayingTrack();
     }
 
     public boolean togglePause(Guild guild) {
@@ -2033,7 +2088,8 @@ public class MusicPlayerService {
     }
 
     public boolean isPaused(Guild guild) {
-        return getGuildMusicManager(guild).getPlayer().isPaused();
+        GuildMusicManager manager = musicManagers.get(guild.getIdLong());
+        return manager != null && manager.getPlayer().isPaused();
     }
 
     public int getActivePlaybackGuildCount() {
@@ -2045,11 +2101,13 @@ public class MusicPlayerService {
     }
 
     public TrackScheduler.QueuePreview getQueuePreview(Guild guild, int limit) {
-        return getGuildMusicManager(guild).getScheduler().previewQueue(limit);
+        GuildMusicManager manager = musicManagers.get(guild.getIdLong());
+        return manager == null ? new TrackScheduler.QueuePreview(List.of(), 0) : manager.getScheduler().previewQueue(limit);
     }
 
     public List<AudioTrack> getQueueSnapshot(Guild guild) {
-        return getGuildMusicManager(guild).getScheduler().snapshotQueue();
+        GuildMusicManager manager = musicManagers.get(guild.getIdLong());
+        return manager == null ? List.of() : manager.getScheduler().snapshotQueue();
     }
 
     public int findQueuePosition(Guild guild, String title, Long requesterId) {
@@ -2072,7 +2130,8 @@ public class MusicPlayerService {
     }
 
     public int getVolume(Guild guild) {
-        return getGuildMusicManager(guild).getPlayer().getVolume();
+        GuildMusicManager manager = musicManagers.get(guild.getIdLong());
+        return manager == null ? musicDataService.getVolume(guild.getIdLong()) : manager.getPlayer().getVolume();
     }
 
     public int setVolume(Guild guild, int volume) {
@@ -2306,6 +2365,13 @@ public class MusicPlayerService {
         return submission.status() == PlaylistLoadCoordinator.Status.ACCEPTED ? submission.initial().totalTracks() : 0;
     }
 
+    private boolean youtubePlaybackAvailable(long guildId) {
+        if (!youtubePlaybackTrackFactory.available(guildId)) return false;
+        if (youtubePlaybackTrackFactory.backend() != YouTubePlaybackBackend.YOUTUBE_SOURCE) return true;
+        var youtube = playerManager.source(YoutubeAudioSourceManager.class);
+        return !(youtube instanceof SourceLoadTracing source) || source.sourceAvailable();
+    }
+
     public PlaylistLoadCoordinator.Submission loadPlaylistAsync(Guild guild, String playlistName,
                             Long requesterId, String requesterName, String sourceLabelOverride) {
         long guildId = guild.getIdLong();
@@ -2313,29 +2379,61 @@ public class MusicPlayerService {
         if (entries.isEmpty()) return playlistLoads.submit(guildId, requesterId, playlistName, List.of());
         GuildMusicManager manager = getGuildMusicManager(guild);
         List<Function<PlaylistLoadCoordinator.EntryContext, CompletionStage<PlaylistLoadCoordinator.TrackResult>>> tasks = new ArrayList<>();
+        var youtubeEntries = new java.util.BitSet(entries.size());
+        var youtubeStopped = new java.util.concurrent.atomic.AtomicBoolean();
         for (MusicDataService.PlaybackEntry entry : entries) {
+            String identifier = playlistIdentifier(entry);
+            // Prefer the effective URL/search over a saved label (including Spotify mirrors).
+            if (identifier != null && (requestSource(null, identifier) == Source.YOUTUBE
+                    || identifier.startsWith("ytmsearch:") || YouTubePlaybackPrecheckService.isValidVideoId(identifier))) {
+                youtubeEntries.set(tasks.size());
+            }
             tasks.add(context -> {
                 if (!context.isCurrent().getAsBoolean()) return CompletableFuture.completedFuture(
                         new PlaylistLoadCoordinator.TrackResult(0, 0, false, true));
-                String identifier = playlistIdentifier(entry);
                 if (identifier == null || identifier.isBlank()) return CompletableFuture.completedFuture(
-                        new PlaylistLoadCoordinator.TrackResult(0, 0, false, true));
+                        new PlaylistLoadCoordinator.TrackResult(0, 0, true, false, "AUDIO_INVALID_INPUT"));
                 var completed = new CompletableFuture<PlaylistLoadCoordinator.TrackResult>();
                 var progress = new LoadProgress(context);
                 progress.mediaSource = requestSource(entry.source(), identifier);
                 clearAutoplayNotice(guildId);
-                load(guildId, manager, message -> completed.complete(new PlaylistLoadCoordinator.TrackResult(
-                                progress.loaded, progress.queued, progress.queued == 0, false)),
+                load(guildId, manager, message -> {
+                    String key = progress.queued == 0 && message != null && message.startsWith("LOAD_FAILED:")
+                            ? message.substring("LOAD_FAILED:".length()) : null;
+                    boolean skipped = "YOUTUBE_SOURCE_COOLDOWN".equals(key);
+                    if (skipped || "YOUTUBE_HTTP_RATE_LIMITED".equals(key) || "YOUTUBE_BOT_DETECTED".equals(key)
+                            || "YOUTUBE_COMPANION_AUTH_FAILED".equals(key)) youtubeStopped.set(true);
+                    completed.complete(new PlaylistLoadCoordinator.TrackResult(progress.loaded, progress.queued,
+                            progress.queued == 0 && !skipped, skipped, key));
+                },
                         identifier, identifier,
                         sourceLabelOverride == null || sourceLabelOverride.isBlank() ? entry.source() : sourceLabelOverride,
                         true, requesterId, requesterName, 0, null, progress);
                 return completed;
             });
         }
-        var submission = playlistLoads.submit(guildId, requesterId, playlistName, tasks);
+        // Slash and prefix loads append to the same queue. A translated label is not an operation.
+        String operation = "append:" + requesterId;
+        var submission = playlistLoads.submit(guildId, requesterId, playlistName, tasks, operation,
+                index -> {
+                    if (!youtubeEntries.get(index)) return true;
+                    if (youtubeStopped.get()) return false;
+                    if (!youtubePlaybackAvailable(guildId)) youtubeStopped.set(true);
+                    return !youtubeStopped.get();
+                });
         if (submission.status() == PlaylistLoadCoordinator.Status.ACCEPTED) {
             resumeIfPaused(manager.getPlayer(), guildId);
             submission.completion().thenAccept(result -> {
+                if (result.cancelled() > 0) {
+                    pendingPlaybackLoads.computeIfPresent(guildId, (id, loads) -> {
+                        loads.removeIf(load -> {
+                            if (!result.batchId().equals(load.batchId)) return false;
+                            load.cancelObservation();
+                            return true;
+                        });
+                        return loads.isEmpty() ? null : loads;
+                    });
+                }
                 if (musicManagers.get(guildId) != manager) return;
                 notifyStateChanged(guildId, MusicStateChange.BATCH_COMPLETE);
                 if (playlistLoads.hasPending(guildId)) return;
@@ -2437,8 +2535,7 @@ public class MusicPlayerService {
                 GuildMusicManager manager = musicManagers.get(guildId);
                 if (manager != null) {
                     var scheduler = manager.getScheduler();
-                    scheduler.holdSource(candidate -> isYoutubeTrack(candidate)
-                            || (candidate.getSourceManager() != null && "spotify".equals(candidate.getSourceManager().getSourceName())), 60_000);
+                    scheduler.holdSource(this::isYoutubeTrack, 60_000);
                     scheduler.stopIfCurrent(track, scheduler.getPlaybackGeneration());
                 }
                 logFinalYoutubePlaybackFailure(guildId, track, exception);
@@ -2962,7 +3059,8 @@ public class MusicPlayerService {
                                           AudioLoadFailureClassifier.Category category, Throwable cause, Request observation) {
         boolean affectsHealth = switch (category) {
             case INVALID_INPUT, UNSUPPORTED_SOURCE, UNSUPPORTED_FORMAT, HTTP_NOT_FOUND, SPOTIFY_GENERATED_PLAYLIST_UNAVAILABLE,
-                    SPOTIFY_RESTRICTED_OR_PERSONALIZED, SPOTIFY_PLAYLIST_EMPTY, UNKNOWN -> false;
+                    SPOTIFY_RESTRICTED_OR_PERSONALIZED, SPOTIFY_PLAYLIST_EMPTY, SPOTIFY_PLAYLIST_PRIVATE,
+                    SPOTIFY_PLAYLIST_UNAVAILABLE, UNKNOWN -> false;
             default -> true;
         };
         reportObservedFailure(guildId, id, backend, backend, stage, category.name(), FAILURE_CLASSIFIER.httpStatus(cause),
@@ -2979,7 +3077,8 @@ public class MusicPlayerService {
                     : observation != null && observation.backend() != null ? observation.backend() : configured;
         };
         boolean affectsHealth = switch (report.category()) {
-            case VIDEO_UNAVAILABLE, VIDEO_PRIVATE, VIDEO_AGE_RESTRICTED, REGION_RESTRICTED, UNKNOWN -> false;
+            case VIDEO_UNAVAILABLE, VIDEO_PRIVATE, VIDEO_AGE_RESTRICTED, REGION_RESTRICTED,
+                    SOURCE_COOLDOWN, ADMISSION_BUSY, LOGIN_REQUIRED, UNKNOWN -> false;
             default -> true;
         };
         if (report.category() == YoutubeFailureCategory.COMPANION_AUTH_FAILED) stage = Stage.AUTHENTICATION;
@@ -3101,14 +3200,19 @@ public class MusicPlayerService {
         LOGGER.warn(summary);
     }
 
+    private boolean requiresYoutubePlayback(AudioTrack track) {
+        // Both configured Spotify mirror queries use ytsearch. Previews play on Spotify itself.
+        if (track instanceof com.github.topi314.lavasrc.mirror.MirroringAudioTrack mirror)
+            return !mirror.isPreview();
+        return isYoutubeTrack(track);
+    }
+
     private boolean isYoutubeTrack(AudioTrack track) {
         if (track == null) {
             return false;
         }
         AudioSourceManager sourceManager = track.getSourceManager();
-        if (sourceManager != null && "youtube".equalsIgnoreCase(sourceManager.getSourceName())) {
-            return true;
-        }
+        if (sourceManager != null) return "youtube".equalsIgnoreCase(sourceManager.getSourceName());
         AudioTrackInfo info = track.getInfo();
         if (info != null && (looksLikeYouTubeUrl(info.uri)
                 || YouTubePlaybackPrecheckService.isValidVideoId(info.identifier))) {
@@ -3984,8 +4088,8 @@ public class MusicPlayerService {
         if (track == null) {
             return null;
         }
-        String videoId = youtubeVideoId(track);
-        return youtubePlaybackTrackFactory.prepare(videoId, track);
+        if (!requiresYoutubePlayback(track)) return track;
+        return youtubePlaybackTrackFactory.prepare(youtubeVideoId(track), track);
     }
 
     void cacheYoutubePlaylistTracks(String sourceUrl, List<AudioTrack> tracks) {

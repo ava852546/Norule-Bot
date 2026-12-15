@@ -149,6 +149,58 @@ class PolicyCipherManagerTest {
         }
     }
 
+    @Test
+    void concurrentScriptFailureIsBoundedAndNextProbeRecovers() throws Exception {
+        var calls = new AtomicInteger();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var clock = new java.time.Clock() {
+            @Override public java.time.Instant instant() { return java.time.Instant.ofEpochMilli(now.get()); }
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+        };
+        var guard = new PolicyCipherManager(new CipherPolicy(true), () -> new CipherManager() {
+            public URI resolveFormatUrl(HttpInterface http, String script, StreamFormat format) { return format.getUrl(); }
+            public CachedPlayerScript getCachedPlayerScript(HttpInterface http) {
+                if (calls.incrementAndGet() == 1) throw new IllegalStateException("player script unavailable");
+                return new CachedPlayerScript("/s/player/new/base.js", "123") {};
+            }
+            public String getTimestamp(HttpInterface http, String script) throws java.io.IOException {
+                if ("limited".equals(script)) throw new org.apache.http.client.HttpResponseException(429, "limited");
+                if ("timeout".equals(script)) throw new java.net.SocketTimeoutException();
+                if ("offline".equals(script)) throw new java.net.ConnectException();
+                return "";
+            }
+        }, null, null, clock);
+        var classifier = new YoutubeFailureClassifier();
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var attempts = java.util.stream.IntStream.range(0, 32).mapToObj(i -> workers.submit(() ->
+                    classifier.classify(assertThrows(RuntimeException.class,
+                            () -> guard.getCachedPlayerScript(null))).category())).toList();
+            for (var attempt : attempts) assertEquals(YoutubeFailureCategory.CIPHER_PLAYER_SCRIPT_FAILED, attempt.get());
+        }
+        assertEquals(1, calls.get());
+        assertFalse(guard.scriptAvailable());
+        assertEquals(format(null, null).getUrl(), guard.resolveFormatUrl(null, null, format(null, null)));
+        now.set(60_000);
+        assertEquals("123", guard.getPlayerScript(null).signatureTimestamp);
+        assertTrue(guard.scriptAvailable());
+        assertEquals(2, calls.get());
+        var limited = classifier.classify(assertThrows(java.io.IOException.class,
+                () -> guard.getTimestamp(null, "limited")));
+        assertEquals(YoutubeFailureCategory.HTTP_RATE_LIMITED, limited.category());
+        assertEquals(429, limited.httpStatus());
+        var cached = classifier.classify(assertThrows(RuntimeException.class,
+                () -> guard.getTimestamp(null, "limited")));
+        assertEquals(YoutubeFailureCategory.SOURCE_COOLDOWN, cached.category());
+        assertNull(cached.httpStatus());
+        assertEquals(YoutubeFailureCategory.CIPHER_TIMEOUT, classifier.classify(assertThrows(java.io.IOException.class,
+                () -> guard.getTimestamp(null, "timeout"))).category());
+        assertEquals(YoutubeFailureCategory.CIPHER_UNAVAILABLE, classifier.classify(assertThrows(java.io.IOException.class,
+                () -> guard.getTimestamp(null, "offline"))).category());
+        assertEquals(YoutubeFailureCategory.CIPHER_INVALID_RESPONSE, classifier.classify(assertThrows(RuntimeException.class,
+                () -> guard.getTimestamp(null, "other"))).category());
+    }
+
     private static StreamFormat format(String signature, String n) {
         return new StreamFormat(ContentType.parse("audio/webm; codecs=opus"), 251, 1000, 1000, 2,
                 "https://fixture.googlevideo.com/audio", n, signature, "sig", true, false);

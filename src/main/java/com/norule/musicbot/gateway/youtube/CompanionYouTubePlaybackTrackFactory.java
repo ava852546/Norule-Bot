@@ -68,6 +68,25 @@ public final class CompanionYouTubePlaybackTrackFactory implements YouTubePlayba
         }
     }
 
+    void bindSource(java.util.function.BooleanSupplier available) {
+        if (resolver instanceof com.norule.musicbot.domain.music.FallbackYouTubePlaybackResolver fallback)
+            fallback.setSourceAvailable(available);
+    }
+
+    @Override public boolean available(long guildId) {
+        if (metadataClient != null && !metadataClient.blocked(guildId)) return true;
+        return (metadataClient == null || metadataClient.transportOnly(guildId))
+                && resolver instanceof com.norule.musicbot.domain.music.FallbackYouTubePlaybackResolver fallback
+                && fallback.sourceAvailable();
+    }
+
+    @Override public void audioFrame(long guildId, AudioTrack track) {
+        if (metadataClient == null) return;
+        String videoId = track instanceof CompanionMirroredAudioTrack mirror
+                ? mirror.resolvedIdentifier() : track.getIdentifier();
+        if (videoId != null) metadataClient.audioFrame(guildId, videoId);
+    }
+
     void cancelGuild(long guildId) { if (metadataClient != null) metadataClient.cancelGuild(guildId); }
     void close() {
         mirrorWorkers.shutdownNow();

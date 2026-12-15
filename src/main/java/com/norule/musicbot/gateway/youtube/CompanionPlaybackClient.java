@@ -118,8 +118,8 @@ public final class CompanionPlaybackClient implements AutoCloseable {
             throw new YouTubePlaybackException(
                     category,
                     "Companion player request failed with HTTP " + response.statusCode() + ": " + reason,
-                    response.statusCode(),
-                    null
+                    response.statusCode(), null, YouTubePlaybackBackend.COMPANION,
+                    retryAfterMillis(response.retryAfter(), Instant.now())
             );
         }
         LOGGER.debug(
@@ -174,7 +174,7 @@ public final class CompanionPlaybackClient implements AutoCloseable {
                     YoutubeFailureCategory.COMPANION_STREAM_UNAVAILABLE,
                     failure.getClass().getSimpleName()
             );
-            throw streamUnavailable("Invalid Invidious Companion player response.", null, failure);
+            throw streamUnavailable("Invalid Invidious Companion player response.", response.statusCode(), failure);
         }
     }
 
@@ -226,6 +226,10 @@ public final class CompanionPlaybackClient implements AutoCloseable {
     }
 
     @Override public void close() { requests.close(); }
+    boolean blocked(long guild) { return requests.coolingDown(guild); }
+    boolean transportOnly(long guild) { return requests.transportOnly(guild); }
+    void audioFrame(long guild, String video) { requests.audioFrame(guild, video); }
+    void streamFailed(long guild, YouTubePlaybackException failure) { requests.recordFailure(guild, failure); }
     void cancelGuild(long guildId) { requests.cancelGuild(guildId); }
 
     private ResolvedYouTubePlayback resolvePlayer(String videoId) throws YouTubePlaybackException {
@@ -559,7 +563,8 @@ public final class CompanionPlaybackClient implements AutoCloseable {
         if (status == 408) {
             return YoutubeFailureCategory.COMPANION_TIMEOUT;
         }
-        if (status == 429 || status >= 500) {
+        if (status == 429) return YoutubeFailureCategory.HTTP_RATE_LIMITED;
+        if (status >= 500) {
             return YoutubeFailureCategory.COMPANION_UNAVAILABLE;
         }
         return YoutubeFailureCategory.COMPANION_STREAM_UNAVAILABLE;
@@ -574,7 +579,8 @@ public final class CompanionPlaybackClient implements AutoCloseable {
         if (normalized.contains("private")) {
             return YoutubeFailureCategory.VIDEO_PRIVATE;
         }
-        if (normalized.contains("age") || normalized.contains("confirm your age")) {
+        if (normalized.contains("age_restricted") || normalized.contains("age restricted")
+                || normalized.contains("age-restricted") || normalized.contains("confirm your age")) {
             return YoutubeFailureCategory.VIDEO_AGE_RESTRICTED;
         }
         if (normalized.contains("country") || normalized.contains("region")) {
@@ -692,7 +698,7 @@ public final class CompanionPlaybackClient implements AutoCloseable {
             return new HttpResponseData(
                     response.statusCode(),
                     response.headers().firstValue("Content-Type").orElse(null),
-                    response.body()
+                    response.body(), response.headers().firstValue("Retry-After").orElse(null)
             );
         };
     }
@@ -704,7 +710,26 @@ public final class CompanionPlaybackClient implements AutoCloseable {
         HttpResponseData send(HttpRequest request) throws IOException, InterruptedException;
     }
 
-    record HttpResponseData(int statusCode, String contentType, String body) {
+    static long retryAfterMillis(String header, Instant now) {
+        if (header == null || header.isBlank()) return 0;
+        try {
+            long seconds = Long.parseLong(header.trim());
+            return java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(0, seconds));
+        } catch (NumberFormatException notSeconds) {
+            try {
+                var deadline = java.time.ZonedDateTime.parse(header.trim(),
+                        java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+                return Math.max(0, Duration.between(now, deadline.toInstant()).toMillis());
+            } catch (java.time.DateTimeException | ArithmeticException invalidDate) {
+                return 0; // Invalid headers use the scheduler's ordinary cooldown.
+            }
+        }
+    }
+
+    record HttpResponseData(int statusCode, String contentType, String body, String retryAfter) {
+        HttpResponseData(int statusCode, String contentType, String body) {
+            this(statusCode, contentType, body, null);
+        }
         HttpResponseData(int statusCode, String body) {
             this(statusCode, null, body);
         }

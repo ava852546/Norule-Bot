@@ -8,6 +8,8 @@ public interface SourceLoadTracing {
                              MusicPlaybackMetrics.Request observation) {
         return traceLoad(identifier, guildId, requestId, source);
     }
+    default boolean sourceAvailable() { return true; }
+
     void cancelGuildLoads(long guildId);
     void closeLoads();
 }

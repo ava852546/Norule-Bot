@@ -28,6 +28,8 @@ public final class AudioLoadFailureClassifier {
         SPOTIFY_RATE_LIMITED,
         SPOTIFY_RESTRICTED_OR_PERSONALIZED,
         SPOTIFY_PLAYLIST_EMPTY,
+        SPOTIFY_PLAYLIST_PRIVATE,
+        SPOTIFY_PLAYLIST_UNAVAILABLE,
         TRACK_STUCK,
         TEMPORARY_SOURCE_FAILURE,
         UNKNOWN
@@ -118,8 +120,8 @@ public final class AudioLoadFailureClassifier {
     private boolean isSpotifyGeneratedPlaylistUnavailable(Throwable failure) {
         for (Throwable current = failure; current != null; current = current.getCause()) {
             String message = normalizedMessage(current);
-            if (message.contains("spotify generated playlists")
-                    && message.contains("anonymous token")) {
+            if (message.contains("spotify_generated_playlist_unavailable")
+                    || message.contains("spotify generated playlist") && message.contains("anonymous token")) {
                 return true;
             }
         }

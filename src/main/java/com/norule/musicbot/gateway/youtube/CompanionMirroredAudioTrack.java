@@ -29,7 +29,7 @@ final class CompanionMirroredAudioTrack extends DelegatedAudioTrack implements P
         cancelled = false;
         try { task = workers.submit(() -> resolveMirror(guildId)); }
         catch (RejectedExecutionException full) {
-            pending.completeExceptionally(new YouTubePlaybackException(YoutubeFailureCategory.HTTP_RATE_LIMITED, "MIRROR_QUEUE_FULL"));
+            pending.completeExceptionally(new YouTubePlaybackException(YoutubeFailureCategory.ADMISSION_BUSY, "MIRROR_QUEUE_FULL"));
         }
         pending.orTimeout(30, TimeUnit.SECONDS).whenComplete((value, failure) -> {
             if (failure instanceof TimeoutException) cancelPreparation();
@@ -53,7 +53,7 @@ final class CompanionMirroredAudioTrack extends DelegatedAudioTrack implements P
                 selected = track;
                 selected.setUserData(getUserData());
                 if (context != null && context.observation() != null && !(track instanceof CompanionAudioTrack)
-                        && "youtube".equalsIgnoreCase(track.getSourceManager().getSourceName())) {
+                        && track.getSourceManager() != null && "youtube".equalsIgnoreCase(track.getSourceManager().getSourceName())) {
                     context.observation().attempt(MusicPlaybackMetrics.Backend.YOUTUBE_SOURCE);
                 }
                 prepared = track instanceof PlaybackPreparation preparation ? preparation.preparePlayback(guildId)
@@ -77,6 +77,11 @@ final class CompanionMirroredAudioTrack extends DelegatedAudioTrack implements P
         if (work != null) work.cancel(true);
         if (workers instanceof ThreadPoolExecutor pool && work instanceof Runnable runnable) pool.remove(runnable);
         if (track instanceof PlaybackPreparation preparation) preparation.cancelPreparation();
+    }
+
+    String resolvedIdentifier() {
+        var track = selected;
+        return track == null ? null : track.getIdentifier();
     }
 
     @Override public void process(LocalAudioTrackExecutor executor) throws Exception {

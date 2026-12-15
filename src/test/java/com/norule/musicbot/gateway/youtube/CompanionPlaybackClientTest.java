@@ -28,6 +28,19 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CompanionPlaybackClientTest {
+    @Test void player429PreservesStatusAndDoesNotPermitFallback() {
+        try (var client = client(request -> new CompanionPlaybackClient.HttpResponseData(429, null, "{}", "120"))) {
+            var failure = assertThrows(YouTubePlaybackException.class, () -> client.resolve(VIDEO_ID));
+            assertEquals(429, failure.httpStatus());
+            assertEquals(120000, failure.retryAfterMillis());
+            assertEquals(YoutubeFailureCategory.HTTP_RATE_LIMITED, failure.category());
+            assertFalse(failure.allowsSourceFallback());
+            assertEquals(YoutubeFailureCategory.SOURCE_COOLDOWN,
+                    assertThrows(YouTubePlaybackException.class, () -> client.loadMetadata(VIDEO_ID)).category());
+        }
+        assertEquals(90000, CompanionPlaybackClient.retryAfterMillis("Thu, 1 Jan 1970 00:01:30 GMT", Instant.EPOCH));
+    }
+
     @Test void botVerificationTakesPrecedenceOverLoginStatus() {
         try (var client = client(request -> response(200,
                 "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"Sign in to confirm you’re not a bot\"}}"))) {

@@ -9,6 +9,8 @@ public interface YouTubePlaybackResolver {
         catch (YouTubePlaybackException failure) { return java.util.concurrent.CompletableFuture.failedFuture(failure); }
     }
 
+    default void streamFailed(long guildId, YouTubePlaybackException failure) { }
+
     default ResolvedYouTubePlayback fallback(String videoId,
                                              YouTubePlaybackException primaryFailure)
             throws YouTubePlaybackException {

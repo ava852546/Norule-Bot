@@ -39,6 +39,25 @@ public final class MusicPlaybackText {
         if ("music.youtube_login_required".equals(YoutubePlaybackErrorMapper.toMessageKey(rawError))) {
             return youtubeLoginRequired(lang);
         }
+        String specific = switch (rawError == null ? "" : rawError.trim().toUpperCase(java.util.Locale.ROOT)) {
+            case "YOUTUBE_SOURCE_COOLDOWN" -> "youtube_source_cooldown";
+            case "YOUTUBE_HTTP_RATE_LIMITED" -> "audio_source_rate_limited";
+            case "YOUTUBE_ADMISSION_BUSY" -> "playlist_load_full";
+            case "YOUTUBE_COMPANION_UNAVAILABLE" -> "youtube_companion_unavailable";
+            case "YOUTUBE_COMPANION_TIMEOUT" -> "youtube_companion_timeout";
+            case "YOUTUBE_COMPANION_STREAM_UNAVAILABLE" -> "youtube_companion_stream_unavailable";
+            case "YOUTUBE_CIPHER_PLAYER_SCRIPT_FAILED", "YOUTUBE_CIPHER_SCRIPT_PARSE_FAILED",
+                    "YOUTUBE_CIPHER_INVALID_RESPONSE", "YOUTUBE_CIPHER_TIMEOUT", "YOUTUBE_CIPHER_UNAVAILABLE" ->
+                    "youtube_source_temporary_failure";
+            case "SPOTIFY_PLAYLIST_PRIVATE" -> "spotify_playlist_private";
+            case "SPOTIFY_PLAYLIST_UNAVAILABLE" -> "spotify_playlist_unavailable";
+            default -> null;
+        };
+        if (specific != null) {
+            String key = "music." + specific;
+            String translated = i18n().t(lang, key);
+            return key.equals(translated) ? playbackAdminRequired(lang) : translated;
+        }
         if (isInternalPlaybackFailure(rawError)) {
             return playbackAdminRequired(lang);
         }

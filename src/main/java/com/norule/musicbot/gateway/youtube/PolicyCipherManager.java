@@ -1,6 +1,10 @@
 package com.norule.musicbot.gateway.youtube;
 
 import com.norule.musicbot.domain.music.CipherPolicy;
+import com.norule.musicbot.domain.music.YouTubePlaybackBackend;
+import com.norule.musicbot.domain.music.YouTubePlaybackException;
+import com.norule.musicbot.domain.music.YoutubeFailureCategory;
+import com.norule.musicbot.domain.music.YoutubeFailureClassifier;
 import com.norule.musicbot.domain.music.MusicPlaybackMetrics;
 import com.sedmelluq.discord.lavaplayer.tools.io.HttpInterface;
 import dev.lavalink.youtube.cipher.CipherManager;
@@ -22,6 +26,12 @@ final class PolicyCipherManager implements CipherManager {
     private final CipherDiagnosticTrace diagnostic;
     private final MusicPlaybackMetrics metrics;
     private CipherManager delegate;
+    private final java.time.Clock clock;
+    private record Block(long until, YoutubeFailureCategory category, Integer status) { }
+    // Keep only negative results here. youtube-source owns the script version and expiry.
+    private final java.util.LinkedHashMap<String, Block> blocked = new java.util.LinkedHashMap<>();
+    private volatile Block discoveryFailure;
+    private static final String DISCOVERY = "player";
     private static final ThreadLocal<Scope> CURRENT_SCOPE = new ThreadLocal<>();
 
     static Scope metadataScope() {
@@ -74,6 +84,12 @@ final class PolicyCipherManager implements CipherManager {
 
     PolicyCipherManager(CipherPolicy policy, Supplier<CipherManager> factory, CipherDiagnosticTrace diagnostic,
                         MusicPlaybackMetrics metrics) {
+        this(policy, factory, diagnostic, metrics, java.time.Clock.systemUTC());
+    }
+
+    PolicyCipherManager(CipherPolicy policy, Supplier<CipherManager> factory, CipherDiagnosticTrace diagnostic,
+                        MusicPlaybackMetrics metrics, java.time.Clock clock) {
+        this.clock = clock;
         this.policy = Objects.requireNonNull(policy);
         this.factory = Objects.requireNonNull(factory);
         this.diagnostic = diagnostic;
@@ -89,6 +105,57 @@ final class PolicyCipherManager implements CipherManager {
             if (scope != null) scope.blocked = true;
         }
         policy.requireAllowed();
+    }
+
+    boolean scriptAvailable() {
+        Block failure = discoveryFailure;
+        return policy.isAllowed() && (failure == null || failure.until() <= clock.millis());
+    }
+
+    private void check(String key) {
+        Block failure = blocked.get(key);
+        if (failure == null) return;
+        if (failure.until() > clock.millis()) {
+            if (failure.category() == YoutubeFailureCategory.HTTP_RATE_LIMITED)
+                throw classified(new Block(failure.until(), YoutubeFailureCategory.SOURCE_COOLDOWN, null), null);
+            throw classified(failure, null);
+        }
+        blocked.remove(key);
+    }
+
+    private IllegalStateException classified(Block failure, Throwable cause) {
+        return new IllegalStateException(new YouTubePlaybackException(failure.category(),
+                "YouTube cipher " + failure.category(), failure.status(), cause, YouTubePlaybackBackend.YOUTUBE_SOURCE));
+    }
+
+    private IllegalStateException failed(String key, Throwable error, YoutubeFailureCategory fallback) {
+        var report = new YoutubeFailureClassifier().classify(error);
+        var category = switch (report.category()) {
+            case HTTP_RATE_LIMITED -> YoutubeFailureCategory.HTTP_RATE_LIMITED;
+            case NETWORK_TIMEOUT -> YoutubeFailureCategory.CIPHER_TIMEOUT;
+            case SIGNATURE_FAILURE, CIPHER_FAILURE -> YoutubeFailureCategory.CIPHER_SCRIPT_PARSE_FAILED;
+            default -> fallback;
+        };
+        int depth = 0;
+        for (Throwable cause = error; cause != null && depth++ < 32; cause = cause.getCause()) {
+            if (cause instanceof java.net.ConnectException || cause instanceof java.net.UnknownHostException) {
+                category = YoutubeFailureCategory.CIPHER_UNAVAILABLE;
+                break;
+            }
+            if (cause instanceof com.fasterxml.jackson.core.JsonProcessingException
+                    || cause instanceof IllegalArgumentException || cause.getMessage() != null
+                    && (cause.getMessage().contains("did not return a resolved URL")
+                    || cause.getMessage().contains("empty successful response"))) {
+                category = YoutubeFailureCategory.CIPHER_INVALID_RESPONSE;
+                break;
+            }
+        }
+        var failure = new Block(clock.millis() + 60_000, category, report.httpStatus());
+        if (blocked.size() >= 32) blocked.pollFirstEntry();
+        blocked.put(key, failure);
+        if (DISCOVERY.equals(key)) discoveryFailure = failure;
+        observeCipher(category.name());
+        return classified(failure, error);
     }
 
     private CipherManager delegate() {
@@ -109,16 +176,20 @@ final class PolicyCipherManager implements CipherManager {
                 return format.getUrl();
             }
             CipherManager active = delegate();
+            String key = "resolve:" + script;
+            check(key);
             if (diagnostic != null) diagnostic.resolving(format);
             try {
                 URI result = active.resolveFormatUrl(http, script, format);
+                if (result == null || result.getHost() == null) throw new IllegalArgumentException("Invalid cipher URL");
                 if (diagnostic != null) diagnostic.resolved(format, result);
                 observeCipher(null);
                 return result;
             } catch (IOException | RuntimeException failure) {
                 if (diagnostic != null) diagnostic.resolveFailed();
-                observeCipher("CIPHER_FAILURE");
-                throw failure;
+                var classified = failed(key, failure, YoutubeFailureCategory.CIPHER_FAILURE);
+                if (failure instanceof IOException) throw new IOException(classified.getCause());
+                throw classified;
             }
         }
     }
@@ -132,49 +203,45 @@ final class PolicyCipherManager implements CipherManager {
     public CachedPlayerScript getCachedPlayerScript(HttpInterface http) {
         synchronized (policy) {
             CipherManager active = delegate();
+            check(DISCOVERY);
             if (diagnostic != null) diagnostic.scriptRequested();
             try {
                 CachedPlayerScript result = active.getCachedPlayerScript(http);
+                if (result == null || empty(result.url) || empty(result.signatureTimestamp))
+                    throw new IllegalArgumentException("Invalid player script metadata");
                 if (diagnostic != null) diagnostic.scriptMetadata(result);
+                discoveryFailure = null;
+                observeCipher(null);
                 return result;
             } catch (RuntimeException failure) {
                 if (diagnostic != null) diagnostic.scriptFailed();
-                observeCipher("PLAYER_SCRIPT_FAILED");
-                throw failure;
+                throw failed(DISCOVERY, failure, YoutubeFailureCategory.CIPHER_PLAYER_SCRIPT_FAILED);
             }
         }
     }
 
     @Override
     public CachedPlayerScript getPlayerScript(HttpInterface http) {
-        synchronized (policy) {
-            CipherManager active = delegate();
-            if (diagnostic != null) diagnostic.scriptRequested();
-            try {
-                CachedPlayerScript result = active.getPlayerScript(http);
-                if (diagnostic != null) diagnostic.scriptMetadata(result);
-                return result;
-            } catch (RuntimeException failure) {
-                if (diagnostic != null) diagnostic.scriptFailed();
-                observeCipher("PLAYER_SCRIPT_FAILED");
-                throw failure;
-            }
-        }
+        return getCachedPlayerScript(http);
     }
 
     @Override
     public String getTimestamp(HttpInterface http, String script) throws IOException {
         synchronized (policy) {
             CipherManager active = delegate();
+            String key = "timestamp:" + script;
+            check(key);
             if (diagnostic != null) diagnostic.scriptRequested();
             try {
                 String result = active.getTimestamp(http, script);
+                if (empty(result)) throw new IllegalArgumentException("Invalid cipher timestamp");
                 if (diagnostic != null) diagnostic.timestamp(result);
                 return result;
             } catch (IOException | RuntimeException failure) {
                 if (diagnostic != null) diagnostic.scriptFailed();
-                observeCipher("TIMESTAMP_LOOKUP_FAILED");
-                throw failure;
+                var classified = failed(key, failure, YoutubeFailureCategory.CIPHER_SCRIPT_PARSE_FAILED);
+                if (failure instanceof IOException) throw new IOException(classified.getCause());
+                throw classified;
             }
         }
     }

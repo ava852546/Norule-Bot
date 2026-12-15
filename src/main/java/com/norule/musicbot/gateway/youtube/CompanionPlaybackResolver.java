@@ -18,6 +18,11 @@ public final class CompanionPlaybackResolver implements YouTubePlaybackResolver 
     }
 
     @Override
+    public void streamFailed(long guildId, YouTubePlaybackException failure) {
+        client.streamFailed(guildId, failure);
+    }
+
+    @Override
     public ResolvedYouTubePlayback resolve(String videoId) throws YouTubePlaybackException {
         // No immediate transport retry: every new attempt must pass shared admission.
         return client.resolve(videoId);

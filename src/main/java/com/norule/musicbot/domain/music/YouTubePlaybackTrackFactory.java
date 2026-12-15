@@ -6,6 +6,9 @@ import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 public interface YouTubePlaybackTrackFactory {
     AudioTrack prepare(String videoId, AudioTrack youtubeSourceTrack);
 
+    default boolean available(long guildId) { return true; }
+    default void audioFrame(long guildId, AudioTrack track) { }
+
     default YouTubePlaybackBackend backend() {
         return YouTubePlaybackBackend.YOUTUBE_SOURCE;
     }

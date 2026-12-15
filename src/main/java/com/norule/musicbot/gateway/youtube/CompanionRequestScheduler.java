@@ -47,7 +47,9 @@ final class CompanionRequestScheduler implements AutoCloseable {
 
     /** Lazy third-party track delegates cannot await quota on an audio thread. Fail fast instead. */
     synchronized <T> CompletableFuture<T> submitImmediate(String video, Request<T> request) {
-        if (active != null || !waiting.isEmpty() || clock.millis() < nextStart)
+        long guild = CompanionRequestTrace.current(0).guildId();
+        if (coolingDown(guild)) return submit(guild, video, true, request);
+        if (blocked(guild) || active != null || !waiting.isEmpty() || clock.millis() < nextStart)
             return reject(CompanionRequestTrace.current(0), video, true, "PLAYBACK_ADMISSION_BUSY");
         var result = submit(0L, video, true, request);
         tick();
@@ -59,9 +61,10 @@ final class CompanionRequestScheduler implements AutoCloseable {
         guild = trace.guildId();
         final long targetGuild = guild;
         long now = clock.millis();
-        Breaker breaker = breakers.get(guild);
-        if (closed || global.until > now || (breaker != null && breaker.until > now))
-            return reject(trace, video, playback, "SOURCE_COOLDOWN");
+        if (coolingDown(guild)) {
+            log(trace, video, playback, 0, "SOURCE_COOLDOWN");
+            return CompletableFuture.failedFuture(YouTubePlaybackException.cooldown(transportOnly(guild)));
+        }
         // Merge only simultaneous metadata in the same guild. Never share stream URLs.
         if (!playback) {
             List<Job<?>> jobs = new ArrayList<>(waiting);
@@ -103,39 +106,48 @@ final class CompanionRequestScheduler implements AutoCloseable {
 
     void tick() {
         List<Job<?>> expired = new ArrayList<>();
-        Job<?> cooldownRejected = null;
+        List<Job<?>> rejected = new ArrayList<>();
         synchronized (this) {
             if (closed) return;
             long now = clock.millis();
             var iterator = waiting.iterator();
             while (iterator.hasNext()) {
                 Job<?> job = iterator.next();
-                if (job.result.isDone() || now - job.enqueued >= WAIT_MS) {
+                if (coolingDown(job.guild)) {
+                    iterator.remove();
+                    job.transportOnly = transportOnly(job.guild);
+                    rejected.add(job);
+                } else if (job.result.isDone() || now - job.enqueued >= WAIT_MS) {
                     iterator.remove();
                     expired.add(job);
                 }
             }
             if (active == null && now >= nextStart && !waiting.isEmpty()) {
-                boolean playback = waiting.stream().anyMatch(j -> j.playback);
-                Job<?> selected = waiting.stream().filter(j -> j.playback == playback && j.guild != lastGuild)
-                        .findFirst().orElseGet(() -> waiting.stream().filter(j -> j.playback == playback).findFirst().orElseThrow());
-                waiting.remove(selected);
-                var sameGuild = waiting.stream().filter(job -> job.guild == selected.guild).toList();
-                waiting.removeAll(sameGuild);
-                waiting.addAll(sameGuild);
-                Breaker breaker = breakers.get(selected.guild);
-                if (global.until > now || (breaker != null && breaker.until > now)) cooldownRejected = selected;
-                else {
-                    active = selected;
-                    lastGuild = selected.guild;
-                    nextStart = now + INTERVAL_MS;
-                    worker.execute(() -> execute(selected));
-                }
+                Job<?> selected = waiting.stream().filter(j -> ready(j, now))
+                        .min(Comparator.<Job<?>, Boolean>comparing(j -> !j.playback)
+                                .thenComparing(j -> j.guild == lastGuild)).orElse(null);
+                if (selected != null) start(selected, now);
             }
         }
         // Completion callbacks may acquire a guild scheduler lock. Never run them under this lock.
         expired.forEach(job -> rejectJob(job, "REQUEST_WAIT_TIMEOUT"));
-        if (cooldownRejected != null) rejectJob(cooldownRejected, "SOURCE_COOLDOWN");
+        rejected.forEach(job -> rejectJob(job, "SOURCE_COOLDOWN"));
+    }
+
+    private boolean ready(Job<?> job, long now) {
+        Breaker local = breakers.get(job.guild);
+        return global.ready(job, now) && (local == null || local.ready(job, now));
+    }
+
+    private void start(Job<?> selected, long now) {
+        waiting.remove(selected);
+        var sameGuild = waiting.stream().filter(job -> job.guild == selected.guild).toList();
+        waiting.removeAll(sameGuild);
+        waiting.addAll(sameGuild);
+        active = selected;
+        lastGuild = selected.guild;
+        nextStart = now + INTERVAL_MS;
+        worker.execute(() -> execute(selected));
     }
 
     private <T> void execute(Job<T> job) {
@@ -144,25 +156,14 @@ final class CompanionRequestScheduler implements AutoCloseable {
         try { value = job.request.run(); }
         catch (YouTubePlaybackException | RuntimeException e) { failure = e; }
         synchronized (this) {
-            long now = clock.millis();
-            if (failure instanceof YouTubePlaybackException e && sourceFailure(e.category())) {
-                // Bound dormant guild state as well as waiting work.
-                breakers.entrySet().removeIf(entry -> entry.getValue().until <= now && now - entry.getValue().last > COOLDOWN_MS);
-                if (breakers.size() < 4096 || breakers.containsKey(job.guild)) {
-                    Breaker breaker = breakers.computeIfAbsent(job.guild, ignored -> new Breaker());
-                    breaker.failures = now - breaker.last <= 30_000 ? breaker.failures + 1 : 1;
-                    breaker.last = now;
-                    if (e.category() == YoutubeFailureCategory.BOT_DETECTED
-                            || e.category() == YoutubeFailureCategory.HTTP_RATE_LIMITED || breaker.failures >= 3)
-                        breaker.until = now + COOLDOWN_MS;
-                }
-                failedGuilds.entrySet().removeIf(entry -> now - entry.getValue() > 30_000);
-                if (failedGuilds.size() < 4096) failedGuilds.put(job.guild, now);
-                if (failedGuilds.size() >= 3 || global.until > 0) global.until = now + COOLDOWN_MS;
-            } else if (failure == null) {
-                breakers.remove(job.guild);
-                failedGuilds.remove(job.guild);
-                if (global.until <= now) global.until = 0;
+            if (!closed && failure instanceof YouTubePlaybackException e) {
+                recordFailure(job.guild, e);
+            } else if (!closed && failure == null && !job.result.isCancelled()) {
+                // A successful player response is not proof that the CDN can deliver audio.
+                Breaker local = breakers.get(job.guild);
+                long now = clock.millis();
+                if (local != null) local.probe(job, now);
+                global.probe(job, now);
             }
             active = null;
         }
@@ -172,13 +173,79 @@ final class CompanionRequestScheduler implements AutoCloseable {
         else job.result.completeExceptionally(failure);
     }
 
+    // A probe awaiting its first frame delays queued jobs without failing their batches.
+    synchronized boolean coolingDown(long guild) {
+        long now = clock.millis();
+        Breaker local = breakers.get(guild);
+        return closed || global.coolingDown(now) || (local != null && local.coolingDown(now));
+    }
+
+    synchronized boolean blocked(long guild) {
+        long now = clock.millis();
+        Breaker local = breakers.get(guild);
+        return closed || global.until > now || (local != null && local.until > now);
+    }
+
+    synchronized boolean transportOnly(long guild) {
+        if (closed) return false;
+        long now = clock.millis();
+        Breaker local = breakers.get(guild);
+        return (global.until <= now || global.transportOnly)
+                && (local == null || local.until <= now || local.transportOnly);
+    }
+
+    synchronized void audioFrame(long guild, String video) {
+        Breaker local = breakers.get(guild);
+        if (local != null && local.confirmed(guild, video)) {
+            breakers.remove(guild);
+            failedGuilds.remove(guild);
+        }
+        if (global.until != 0 && global.confirmed(guild, video)) {
+            global.until = 0;
+            global.probeVideo = null;
+            failedGuilds.clear();
+        }
+    }
+
+    synchronized void recordFailure(long guild, YouTubePlaybackException failure) {
+        var category = failure.category();
+        if (closed || !sourceFailure(category) || category == YoutubeFailureCategory.SOURCE_COOLDOWN
+                || category == YoutubeFailureCategory.ADMISSION_BUSY) return;
+        long now = clock.millis();
+        breakers.entrySet().removeIf(e -> now - e.getValue().until > COOLDOWN_MS && now - e.getValue().last > COOLDOWN_MS);
+        boolean restricted = category == YoutubeFailureCategory.BOT_DETECTED
+                || category == YoutubeFailureCategory.HTTP_RATE_LIMITED;
+        long delay = Math.max(COOLDOWN_MS, failure.retryAfterMillis());
+        long deadline = now + Math.min(delay, Long.MAX_VALUE - now);
+        if (breakers.size() < 4096 || breakers.containsKey(guild)) {
+            Breaker local = breakers.computeIfAbsent(guild, ignored -> new Breaker());
+            local.failures = now - local.last <= 30_000 ? local.failures + 1 : 1;
+            local.last = now;
+            if (restricted || local.failures >= 3 || local.until != 0 || failure.retryAfterMillis() > 0)
+                local.open(deadline, !restricted);
+            else {
+                long backoff = INTERVAL_MS << (local.failures - 1);
+                nextStart = Math.max(nextStart, now + backoff + ThreadLocalRandom.current().nextLong(250));
+            }
+        }
+        failedGuilds.entrySet().removeIf(entry -> now - entry.getValue() > 30_000);
+        if (failedGuilds.size() < 4096) failedGuilds.put(guild, now);
+        // A Retry-After from the shared endpoint applies to the whole Companion client.
+        if (failedGuilds.size() >= 3 || global.until != 0 || failure.retryAfterMillis() > 0
+                || category == YoutubeFailureCategory.HTTP_RATE_LIMITED) {
+            global.open(deadline, !restricted && breakers.values().stream()
+                    .noneMatch(b -> b.until > now && !b.transportOnly));
+        }
+    }
+
     static boolean sourceFailure(YoutubeFailureCategory category) {
-        return category == YoutubeFailureCategory.BOT_DETECTED || category == YoutubeFailureCategory.HTTP_RATE_LIMITED
+        return category == YoutubeFailureCategory.SOURCE_COOLDOWN || category == YoutubeFailureCategory.ADMISSION_BUSY
+                || category == YoutubeFailureCategory.BOT_DETECTED || category == YoutubeFailureCategory.HTTP_RATE_LIMITED
                 || category == YoutubeFailureCategory.COMPANION_TIMEOUT || category == YoutubeFailureCategory.COMPANION_UNAVAILABLE;
     }
 
     private static YouTubePlaybackException rejected(String reason) {
-        return new YouTubePlaybackException(YoutubeFailureCategory.HTTP_RATE_LIMITED, reason);
+        return new YouTubePlaybackException(YoutubeFailureCategory.ADMISSION_BUSY, reason);
     }
 
     private static <T> CompletableFuture<T> reject(CompanionRequestTrace trace, String video, boolean playback, String reason) {
@@ -189,7 +256,8 @@ final class CompanionRequestScheduler implements AutoCloseable {
     private static void rejectJob(Job<?> job, String reason) {
         if (job.result.isDone()) return;
         log(job.trace, job.video, job.playback, 0, reason);
-        job.result.completeExceptionally(rejected(reason));
+        job.result.completeExceptionally("SOURCE_COOLDOWN".equals(reason)
+                ? YouTubePlaybackException.cooldown(job.transportOnly) : rejected(reason));
     }
 
     private static void log(CompanionRequestTrace trace, String video, boolean playback, int requests, Object result) {
@@ -226,7 +294,46 @@ final class CompanionRequestScheduler implements AutoCloseable {
         worker.shutdownNow();
     }
 
-    private static final class Breaker { long until; long last; int failures; }
+    private static final class Breaker {
+        long until;
+        long last;
+        int failures;
+        boolean transportOnly;
+        String probeVideo;
+        long probeGuild;
+        long nextMetadata;
+
+        boolean coolingDown(long now) {
+            return until > now && probeVideo == null;
+        }
+
+        boolean ready(Job<?> job, long now) {
+            return until <= now && (until == 0 || job.playback || nextMetadata <= now);
+        }
+
+        void open(long deadline, boolean transport) {
+            transportOnly = transport && (until == 0 || transportOnly);
+            until = Math.max(until, deadline);
+            probeVideo = null;
+        }
+
+        void probe(Job<?> job, long now) {
+            if (until == 0 || until > now) return;
+            // Keep recovery traffic paced until a matching frame arrives. A cancelled
+            // probe expires without a timer or an automatic replay.
+            if (job.playback) {
+                probeGuild = job.guild;
+                probeVideo = job.video;
+                until = now + 5_000;
+            } else {
+                nextMetadata = now + 3_000;
+            }
+        }
+
+        boolean confirmed(long guild, String video) {
+            return until == 0 || (probeGuild == guild && probeVideo != null && probeVideo.equals(video));
+        }
+    }
     private static final class Job<T> {
         final long guild;
         final String video;
@@ -236,6 +343,7 @@ final class CompanionRequestScheduler implements AutoCloseable {
         final CompanionRequestTrace trace;
         final CompletableFuture<T> result = new CompletableFuture<>();
         int observers;
+        boolean transportOnly;
         Job(long guild, String video, boolean playback, Request<T> request, long enqueued, CompanionRequestTrace trace) {
             this.guild = guild; this.video = video; this.playback = playback; this.request = request; this.enqueued = enqueued;
             this.trace = trace;

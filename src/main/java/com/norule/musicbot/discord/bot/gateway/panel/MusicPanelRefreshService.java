@@ -585,14 +585,17 @@ public final class MusicPanelRefreshService {
     }
 
     public void refreshPanelPeriodic(long guildId) {
+        if (closed || stateStore.getPanelRef(guildId) == null || coordinator.hasScheduledWork(guildId)) return;
+        long now = System.currentTimeMillis();
+        long lastRefresh = stateStore.getLastRefreshAt(guildId);
+        if (now - lastRefresh < panelPeriodicRefreshMs) return;
         JDA jda = owner.currentJda();
         Guild guild = jda == null ? null : jda.getGuildById(guildId);
         if (guild == null) {
             // A cache miss during an outage is not evidence that the bot left the guild.
             return;
         }
-        if (!coordinator.hasScheduledWork(guildId) && progressRefreshDue(isProgressActive(guild), stateStore.getLastRefreshAt(guildId),
-                System.currentTimeMillis(), panelPeriodicRefreshMs)) {
+        if (isProgressActive(guild)) {
             requestRefresh(guildId, RefreshReason.PERIODIC_REFRESH);
         }
     }
@@ -878,6 +881,8 @@ public final class MusicPanelRefreshService {
         var delivered = new MusicPanelRefreshCoordinator.Update(ref.channelId, ref.messageId, latest, null);
         if (coordinator.sameContent(guildId, delivered)) {
             coordinator.recordUnchanged(guildId);
+            // A frozen position needs no further render until the next progress interval.
+            stateStore.markRefreshed(guildId, ref, System.currentTimeMillis());
             coordinator.recordCreated(guildId, delivered);
             return CompletableFuture.completedFuture(null);
         }

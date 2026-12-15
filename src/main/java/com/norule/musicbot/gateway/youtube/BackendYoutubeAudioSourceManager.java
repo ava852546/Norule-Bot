@@ -4,6 +4,8 @@ import com.norule.musicbot.domain.music.YouTubePlaybackBackend;
 import com.norule.musicbot.domain.music.YouTubePlaybackTrackFactory;
 import com.norule.musicbot.domain.music.TrackLoadContext;
 import com.norule.musicbot.domain.music.YoutubeFailureClassifier;
+import com.norule.musicbot.domain.music.YoutubeFailureCategory;
+import com.norule.musicbot.domain.music.YoutubeFailureReport;
 import com.norule.musicbot.domain.music.YouTubePlaybackException;
 import com.sedmelluq.discord.lavaplayer.tools.FriendlyException;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
@@ -31,6 +33,33 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
     private static final java.util.regex.Pattern SPOTIFY_TRACK = java.util.regex.Pattern.compile(
             "open\\.spotify\\.com/(?:intl-[a-z]{2}/)?track/([A-Za-z0-9]+)");
     private final YouTubePlaybackTrackFactory trackFactory;
+    private final java.util.concurrent.atomic.AtomicLong sourceCooldownUntil = new java.util.concurrent.atomic.AtomicLong();
+
+    @Override public boolean sourceAvailable() {
+        if (sourceCooldownUntil.get() > System.currentTimeMillis()) return false;
+        boolean scriptAvailable = !(getCipherManager() instanceof PolicyCipherManager guard) || guard.scriptAvailable();
+        return java.util.Arrays.stream(super.getClients())
+                .anyMatch(client -> client.supportsFormatLoading() && (scriptAvailable || !client.requirePlayerScript()));
+    }
+
+    private void requireSourceReady() {
+        if (sourceCooldownUntil.get() > System.currentTimeMillis()) {
+            throw new FriendlyException("YouTube source is cooling down.", FriendlyException.Severity.COMMON,
+                    new YouTubePlaybackException(YoutubeFailureCategory.SOURCE_COOLDOWN, "SOURCE_COOLDOWN",
+                            null, null, YouTubePlaybackBackend.YOUTUBE_SOURCE));
+        }
+    }
+
+    private void observeSourceFailure(YoutubeFailureReport report) {
+        if (restricted(report.category()) || report.clientFailures().stream().anyMatch(c -> restricted(c.category()))) {
+            sourceCooldownUntil.accumulateAndGet(System.currentTimeMillis() + CompanionRequestScheduler.COOLDOWN_MS,
+                    Math::max);
+        }
+    }
+
+    private static boolean restricted(YoutubeFailureCategory category) {
+        return category == YoutubeFailureCategory.HTTP_RATE_LIMITED || category == YoutubeFailureCategory.BOT_DETECTED;
+    }
     private final java.util.Map<String, TracedLoad> tracedLoads = new java.util.concurrent.ConcurrentHashMap<>();
     private record TracedLoad(String identifier, CompanionRequestTrace trace, long expires) { }
 
@@ -98,6 +127,7 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         var diagnostics = new YoutubeClientDiagnostics(super.getClients(), "METADATA_DISCOVERY", trace == null ? "-" : trace.requestId());
         try (diagnostics) {
             try (var scope = PolicyCipherManager.metadataScope()) {
+                if (!"-".equals(search)) requireSourceReady();
                 return super.loadItem(manager, reference);
             } catch (RuntimeException failure) {
                 diagnostics.failed(failure);
@@ -106,6 +136,7 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         } catch (RuntimeException failure) {
             var classifier = new YoutubeFailureClassifier();
             var report = classifier.classify(failure);
+            if ("YOUTUBE_SOURCE".equals(classifier.provider(failure))) observeSourceFailure(report);
             var log = report.recoveryClass() == com.norule.musicbot.domain.music.YoutubeRecoveryClass.PERMANENT
                     ? LOGGER.atInfo() : LOGGER.atWarn();
             log.log("[NoRule] YouTube candidate discovery failed: configuredBackend={} provider={} "
@@ -194,6 +225,8 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
                         videoId, failure.category(), failure.httpStatus(), trace == null ? "-" : trace.requestId());
             }
         }
+        // A queued load can outlive its preflight. Only guard the source client path.
+        requireSourceReady();
         Router route = super.routeFromVideoId(http, videoId, url);
         if (route == Router.none || !isSingleVideo(url)) {
             return route;
@@ -261,6 +294,12 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
         private AudioTrack prepared;
 
         @Override public java.util.concurrent.CompletableFuture<Void> preparePlayback(long guildId) {
+            if (trackFactory.backend() == YouTubePlaybackBackend.YOUTUBE_SOURCE
+                    && sourceCooldownUntil.get() > System.currentTimeMillis()) {
+                return java.util.concurrent.CompletableFuture.failedFuture(new YouTubePlaybackException(
+                        YoutubeFailureCategory.SOURCE_COOLDOWN, "SOURCE_COOLDOWN", null, null,
+                        YouTubePlaybackBackend.YOUTUBE_SOURCE));
+            }
             prepared = trackFactory.prepare(trackInfo.identifier, sourceTrack);
             prepared.setUserData(getUserData());
             return prepared instanceof com.norule.musicbot.domain.music.PlaybackPreparation async
@@ -308,6 +347,8 @@ final class BackendYoutubeAudioSourceManager extends YoutubeAudioSourceManager i
                     throw failure;
                 }
             } catch (Exception failure) {
+                var classifier = new YoutubeFailureClassifier();
+                if ("YOUTUBE_SOURCE".equals(classifier.provider(failure))) observeSourceFailure(classifier.classify(failure));
                 LOGGER.debug("[NoRule] YouTube playback attempt ended: source={} sourceTrackId={} videoId={} "
                                 + "configuredBackend={} failureType={}",
                         source, sourceTrackId, trackInfo.identifier, trackFactory.backend(), failure.getClass().getSimpleName());

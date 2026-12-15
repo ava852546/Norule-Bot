@@ -178,7 +178,7 @@ public final class YouTubePlaybackRuntimeFactory {
         );
         // Version 1.18.2 always constructs a local cipher; replace it before publication.
         // No remote client is constructed here, and the unused local instance performs no I/O.
-        YoutubeAudioSourceManager source = new BackendYoutubeAudioSourceManager(trackFactory, clientArray);
+        var source = new BackendYoutubeAudioSourceManager(trackFactory, clientArray);
         source.getContextFilter().setCipherConfig(remoteCipherPassword, remoteCipherUserAgent,
                 dev.lavalink.youtube.YoutubeSource.VERSION);
         if (metrics != null) metrics.setEnabled(MusicPlaybackMetrics.Backend.EJS_CIPHER,
@@ -186,6 +186,9 @@ public final class YouTubePlaybackRuntimeFactory {
         source.setCipherManager(new PolicyCipherManager(policy, () -> remoteCipherUrl == null
                 ? new LocalSignatureCipherManager() : new RemoteCipherManager(remoteCipherUrl), null,
                 remoteCipherUrl == null ? null : metrics));
+        if (trackFactory instanceof CompanionYouTubePlaybackTrackFactory companion) {
+            companion.bindSource(source::sourceAvailable);
+        }
         return source;
     }
 

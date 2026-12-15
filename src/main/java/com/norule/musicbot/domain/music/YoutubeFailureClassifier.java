@@ -18,7 +18,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class YoutubeFailureClassifier {
-    private static final Pattern HTTP_STATUS = Pattern.compile("(?<!\\d)([45]\\d{2})(?!\\d)");
+    private static final Pattern HTTP_STATUS = Pattern.compile(
+            "(?i)\\b(?:http(?: status)?[ :=]*|status code[^\\r\\n:]{0,80}:[ ]*)([45]\\d{2})\\b");
     private static final Pattern SECRET_ASSIGNMENT = Pattern.compile(
             "(?i)(authorization|oauth(?:2)?(?:[_ -]?token)?|refresh[_ -]?token|po[_ -]?token|potoken|"
                     + "visitor[_ -]?data|sp_dc)\\s*[=:]\\s*([^\\s&,;]+)"
@@ -26,6 +27,14 @@ public final class YoutubeFailureClassifier {
     private static final int MAX_SAFE_MESSAGE_LENGTH = 240;
 
     public YoutubeFailureReport classify(Throwable failure) {
+        // A suppressed primary attempt must not mask the final backend failure.
+        for (Throwable cause : throwableGraph(failure)) {
+            if (cause instanceof AllClientsFailedException) break;
+            if (cause instanceof YouTubePlaybackException playback) {
+                return new YoutubeFailureReport(playback.category(), recoveryClass(playback.category()),
+                        playback.httpStatus(), List.of(), false);
+            }
+        }
         AllClientsFailedException aggregate = findAllClientsFailure(failure);
         if (aggregate != null) {
             List<YoutubeClientFailure> clientFailures = aggregate.getClientExceptions().stream()
@@ -277,7 +286,9 @@ public final class YoutubeFailureClassifier {
             case CIPHER_REQUIRED_BUT_DISABLED, COMPANION_AUTH_FAILED, COMPANION_BAD_REQUEST -> YoutubeRecoveryClass.CONFIGURATION_ERROR;
             case BOT_DETECTED, LOGIN_REQUIRED -> YoutubeRecoveryClass.AUTH_MAY_HELP;
             // Rate limiting is not evidence of a broken cipher or an invitation to rotate clients.
-            case HTTP_RATE_LIMITED -> YoutubeRecoveryClass.UNKNOWN;
+            case SOURCE_COOLDOWN, ADMISSION_BUSY, HTTP_RATE_LIMITED, CIPHER_PLAYER_SCRIPT_FAILED,
+                    CIPHER_SCRIPT_PARSE_FAILED, CIPHER_INVALID_RESPONSE, CIPHER_TIMEOUT, CIPHER_UNAVAILABLE ->
+                    YoutubeRecoveryClass.UNKNOWN;
             case NO_SUPPORTED_AUDIO_STREAM, PLAYER_CONFIGURATION_ERROR,
                     HTTP_FORBIDDEN, HTTP_BAD_REQUEST, SIGNATURE_FAILURE, CIPHER_FAILURE ->
                     YoutubeRecoveryClass.CLIENT_FALLBACK_MAY_HELP;
@@ -297,10 +308,13 @@ public final class YoutubeFailureClassifier {
             case DECODER_FAILURE -> 900;
             case BOT_DETECTED -> 850;
             case HTTP_RATE_LIMITED -> 860;
+            case SOURCE_COOLDOWN, ADMISSION_BUSY -> 855;
             case LOGIN_REQUIRED -> 840;
             case NO_SUPPORTED_AUDIO_STREAM -> 800;
             case SIGNATURE_FAILURE -> 790;
             case CIPHER_FAILURE -> 780;
+            case CIPHER_PLAYER_SCRIPT_FAILED, CIPHER_SCRIPT_PARSE_FAILED, CIPHER_INVALID_RESPONSE,
+                    CIPHER_TIMEOUT, CIPHER_UNAVAILABLE -> 785;
             case PLAYER_CONFIGURATION_ERROR -> 770;
             case NETWORK_TIMEOUT -> 700;
             case NETWORK_IO -> 690;

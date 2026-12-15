@@ -40,9 +40,11 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
     private final YouTubePlaybackResolver resolver;
     private final HttpAudioSourceManager companionHttpSource;
     private final java.time.Clock clock;
+    private volatile long playbackGuild;
     private volatile java.util.concurrent.CompletableFuture<ResolvedYouTubePlayback> preparation;
 
     @Override public java.util.concurrent.CompletableFuture<Void> preparePlayback(long guildId) {
+        playbackGuild = guildId;
         var context = getUserData() instanceof com.norule.musicbot.domain.music.TrackLoadContext value ? value : null;
         CompanionRequestTrace previous = CompanionRequestTrace.CURRENT.get();
         CompanionRequestTrace.CURRENT.set(new CompanionRequestTrace(guildId,
@@ -117,6 +119,7 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
                 throw streamFailure;
             }
             YouTubePlaybackException classified = classifyStreamFailure(streamFailure);
+            resolver.streamFailed(playbackGuild, classified);
             var request = observation();
             if (request != null) request.error(Backend.COMPANION, Stage.CDN, classified.category().name(), true, videoId);
             LOGGER.warn(
@@ -230,7 +233,11 @@ public final class CompanionAudioTrack extends DelegatedAudioTrack implements co
                         failure
                 );
             }
-            if (status != null && (status == 429 || status >= 500)) {
+            if (Integer.valueOf(429).equals(status)) {
+                return new YouTubePlaybackException(YoutubeFailureCategory.HTTP_RATE_LIMITED,
+                        "Companion playback proxy returned HTTP 429.", status, failure);
+            }
+            if (status != null && status >= 500) {
                 return new YouTubePlaybackException(
                         YoutubeFailureCategory.COMPANION_UNAVAILABLE,
                         "Companion playback proxy returned HTTP " + status + ".",

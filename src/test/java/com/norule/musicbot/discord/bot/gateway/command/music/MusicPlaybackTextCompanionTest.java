@@ -31,11 +31,8 @@ class MusicPlaybackTextCompanionTest {
         String expected = "This video cannot be played right now. Please contact an administrator.";
 
         for (String error : new String[] {
-                "YOUTUBE_COMPANION_UNAVAILABLE",
-                "YOUTUBE_COMPANION_TIMEOUT",
                 "YOUTUBE_COMPANION_AUTH_FAILED",
-                "YOUTUBE_COMPANION_BAD_REQUEST",
-                "YOUTUBE_COMPANION_STREAM_UNAVAILABLE"
+                "YOUTUBE_COMPANION_BAD_REQUEST"
         }) {
             assertEquals(expected, text.mapMusicLoadError("en", error));
         }
@@ -43,6 +40,27 @@ class MusicPlaybackTextCompanionTest {
                 "This video cannot be played right now. Please contact an administrator.",
                 text.companionPlaybackSkipped("en")
         );
+    }
+
+    @Test
+    void localizedFailuresAndDuplicateProgressKeepTheirMeaning() {
+        var i18n = I18nService.load(languageDir, "en");
+        var text = new MusicPlaybackText(() -> i18n);
+        var resolver = new MusicTextResolver(() -> i18n);
+        for (String lang : new String[]{"zh-TW", "zh-CN", "en"}) {
+            var messages = new java.util.HashSet<String>();
+            for (String category : new String[]{"YOUTUBE_COMPANION_TIMEOUT", "YOUTUBE_COMPANION_UNAVAILABLE",
+                    "YOUTUBE_COMPANION_STREAM_UNAVAILABLE", "YOUTUBE_SOURCE_COOLDOWN", "YOUTUBE_HTTP_RATE_LIMITED",
+                    "SPOTIFY_PLAYLIST_PRIVATE", "SPOTIFY_PLAYLIST_UNAVAILABLE"}) {
+                String message = text.mapMusicLoadError(lang, category);
+                org.junit.jupiter.api.Assertions.assertTrue(messages.add(message));
+                org.junit.jupiter.api.Assertions.assertFalse(message.contains("music.") || message.contains("COMPANION"));
+            }
+            String duplicate = resolver.musicText(lang, "playlist_load_duplicate",
+                    java.util.Map.of("name", "Test", "count", "100", "done", "13", "queued", "11"));
+            org.junit.jupiter.api.Assertions.assertTrue(duplicate.contains("13") && duplicate.contains("100")
+                    && duplicate.contains("11") && !duplicate.contains("{"));
+        }
     }
 
     @Test

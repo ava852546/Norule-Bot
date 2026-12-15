@@ -250,7 +250,7 @@ public final class MusicCommandChannelProvisioner {
                 creation = startProvisioning(guild);
             }
         } catch (RuntimeException failure) {
-            creation = CompletableFuture.failedFuture(failure);
+            creation = CompletableFuture.failedFuture(creationFailure(failure));
         }
         return creation.thenApply(channel -> {
             // A callback from an earlier membership must not affect a new attempt.
@@ -258,7 +258,12 @@ public final class MusicCommandChannelProvisioner {
                 throw new AlreadyAttemptedException();
             }
             Permission missing = missingPanelPermission(guild, channel);
-            if (missing != null) throw new MissingPermissionException(missing);
+            if (missing != null) {
+                // A channel can become usable again. Preserve it for adoption instead of deleting messages.
+                LOGGER.warn("Music channel left unbound: guildId={} channelId={} category=PERMISSION_DENIED permission={}",
+                        guild.getIdLong(), channel.getIdLong(), missing);
+                throw new MissingPermissionException(missing);
+            }
             if (!channelState.bindIfCurrent(guild.getIdLong(), expectedChannel, channel.getIdLong())) {
                 throw new AlreadyAttemptedException();
             }
@@ -292,8 +297,27 @@ public final class MusicCommandChannelProvisioner {
                             channel.getIdLong()
                     );
                     result.complete(channel);
-                }, result::completeExceptionally);
+                }, failure -> result.completeExceptionally(creationFailure(failure)));
         return result;
+    }
+
+    private Throwable creationFailure(Throwable failure) {
+        Throwable cause = rootCause(failure);
+        Permission missing = null;
+        if (cause instanceof net.dv8tion.jda.api.exceptions.InsufficientPermissionException denied) {
+            missing = denied.getPermission();
+        } else if (cause instanceof net.dv8tion.jda.api.exceptions.ErrorResponseException response) {
+            missing = switch (response.getErrorResponse()) {
+                case MISSING_PERMISSIONS -> Permission.MANAGE_CHANNEL;
+                case MISSING_ACCESS -> Permission.VIEW_CHANNEL;
+                default -> null;
+            };
+        }
+        if (missing == null) return failure;
+        // Preserve the stable reason used by manual reconfiguration, and the original REST evidence.
+        var denied = new MissingPermissionException(missing);
+        denied.addSuppressed(failure);
+        return denied;
     }
 
     private TextChannel configuredChannel(Guild guild, Long channelId) {

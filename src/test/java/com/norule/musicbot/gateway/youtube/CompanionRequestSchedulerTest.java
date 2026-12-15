@@ -127,7 +127,20 @@ class CompanionRequestSchedulerTest {
             clock.advance(60_000);
             var probe = scheduler.submit(1, "probe", true, calls::incrementAndGet);
             scheduler.tick(); assertEquals(2, probe.get(2, TimeUnit.SECONDS));
-            assertFalse(scheduler.submit(1, "healthy", false, calls::incrementAndGet).isDone());
+            assertTrue(scheduler.blocked(1));
+            var pending = scheduler.submit(1, "healthy", false, calls::incrementAndGet);
+            var other = scheduler.submit(2, "other", false, calls::incrementAndGet);
+            clock.advance(750);
+            scheduler.tick();
+            assertEquals(3, other.get(2, TimeUnit.SECONDS));
+            scheduler.audioFrame(1, "stale");
+            assertTrue(scheduler.blocked(1));
+            clock.advance(750);
+            scheduler.tick();
+            assertFalse(pending.isDone());
+            scheduler.audioFrame(1, "probe");
+            scheduler.tick();
+            assertEquals(4, pending.get(2, TimeUnit.SECONDS));
         }
     }
 
@@ -140,6 +153,54 @@ class CompanionRequestSchedulerTest {
         assertTrue(pending.isCompletedExceptionally()); assertEquals(0, calls.get());
         var next = scheduler.submit(1, "next", false, calls::incrementAndGet);
         scheduler.close(); assertTrue(next.isCancelled()); assertEquals(0, scheduler.pending());
+    }
+
+    @Test void queuedAndNewRequestsAreDrainedLocallyAndRetryAfterSurvivesMetadata() throws Exception {
+        var clock = new TestClock();
+        try (var scheduler = new CompanionRequestScheduler(clock, false)) {
+            var first = scheduler.submit(1, "first", true, () -> {
+                throw new YouTubePlaybackException(YoutubeFailureCategory.HTTP_RATE_LIMITED, "limited", 429,
+                        null, com.norule.musicbot.domain.music.YouTubePlaybackBackend.COMPANION, 120_000);
+            });
+            var waiting = scheduler.submit(2, "next", false, () -> fail("queued request ran"));
+            scheduler.tick();
+            assertThrows(ExecutionException.class, () -> first.get(2, TimeUnit.SECONDS));
+            scheduler.tick();
+            var denied = scheduler.submit(1, "other", false, () -> fail("new request ran"));
+            for (var job : List.of(waiting, denied)) {
+                var cause = assertInstanceOf(YouTubePlaybackException.class,
+                        assertThrows(ExecutionException.class, () -> job.get(2, TimeUnit.SECONDS)).getCause());
+                assertEquals(YoutubeFailureCategory.SOURCE_COOLDOWN, cause.category());
+                assertNull(cause.httpStatus());
+                assertFalse(cause.allowsSourceFallback());
+            }
+            assertEquals(0, scheduler.pending());
+            clock.advance(90_000);
+            assertTrue(scheduler.blocked(2));
+            clock.advance(30_000);
+            var metadata = scheduler.submit(2, "probe", false, () -> 1);
+            scheduler.tick();
+            assertEquals(1, metadata.get(2, TimeUnit.SECONDS));
+            scheduler.recordFailure(2, new YouTubePlaybackException(YoutubeFailureCategory.COMPANION_TIMEOUT, "cdn"));
+            assertTrue(scheduler.blocked(3));
+            assertFalse(scheduler.transportOnly(3));
+        }
+    }
+
+    @Test void transientOutageAllowsConfiguredFallbackButContentErrorsDoNotOpenBreaker() {
+        var clock = new TestClock();
+        try (var scheduler = new CompanionRequestScheduler(clock, false)) {
+            for (var category : List.of(YoutubeFailureCategory.LOGIN_REQUIRED,
+                    YoutubeFailureCategory.VIDEO_AGE_RESTRICTED, YoutubeFailureCategory.VIDEO_UNAVAILABLE)) {
+                scheduler.recordFailure(1, new YouTubePlaybackException(category, "restricted"));
+            }
+            assertFalse(scheduler.blocked(1));
+            for (int i = 0; i < 3; i++) scheduler.recordFailure(1,
+                    new YouTubePlaybackException(YoutubeFailureCategory.COMPANION_TIMEOUT, "timeout"));
+            assertTrue(scheduler.blocked(1));
+            assertTrue(scheduler.transportOnly(1));
+            assertFalse(scheduler.blocked(2));
+        }
     }
 
     private static final class TestClock extends Clock {
