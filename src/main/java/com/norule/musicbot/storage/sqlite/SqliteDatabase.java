@@ -42,6 +42,10 @@ public final class SqliteDatabase {
         return coordinator.path();
     }
 
+    public SqliteWriteJournal openJournal(String feature) {
+        return coordinator.openJournal(feature);
+    }
+
     public <T> T write(String feature, String operation, Priority priority, Work<T> work) throws SQLException {
         try {
             return submit(feature, operation, priority, work).get();
@@ -101,7 +105,7 @@ public final class SqliteDatabase {
     public record Metrics(String name, boolean initialized, int queueDepth, long committed, long failed, long busy,
                           long interrupted, com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample queueWait,
                           com.norule.musicbot.domain.monitoring.LatencyHistogram.Sample transactionTime,
-                          long bytes, long walBytes) { }
+                          long bytes, long walBytes, java.util.List<SqliteWriteJournal.Metrics> journals) { }
 
     public enum Priority {
         CRITICAL, HIGH, NORMAL, LOW

@@ -16,13 +16,9 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.LongAdder;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public class SqliteMessageStatsRepository implements MessageStatsRepository {
-    private static final Logger LOG = LoggerFactory.getLogger(SqliteMessageStatsRepository.class);
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(SqliteMessageStatsRepository.class);
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SQL_CREATE_COUNTS = """
             CREATE TABLE IF NOT EXISTS guild_user_message_counts (
@@ -66,7 +62,6 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
     private final SqliteDatabase database;
     private final JdbcGuildActivityRepository activity;
     private final SqliteWriteJournal journal;
-    private final LongAdder deduplicated = new LongAdder();
     private long nextReport;
 
     public SqliteMessageStatsRepository(Path dbFilePath) {
@@ -77,7 +72,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
         this.database = new SqliteDatabase(dbFilePath);
         this.activity = new JdbcGuildActivityRepository(database);
         initializeSchema();
-        this.journal = durableEvents ? new SqliteWriteJournal(database.path(), "stats") : null;
+        this.journal = durableEvents ? database.openJournal("stats") : null;
     }
 
     public GuildActivityRepository activity() {
@@ -178,7 +173,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
         if (now - nextReport >= 0) {
             nextReport = now + TimeUnit.MINUTES.toNanos(1);
             journal.report("DB_STATS_JOURNAL");
-            LOG.debug("event=DB_STATS_METRICS DB_DEDUPLICATED={}", deduplicated.sum());
+            LOG.debug("event=DB_STATS_METRICS DB_DEDUPLICATED={}", journal.metrics().DB_DEDUPLICATED());
         }
     }
 
@@ -230,7 +225,7 @@ public class SqliteMessageStatsRepository implements MessageStatsRepository {
                 }
                 return skipped;
             });
-            deduplicated.add(duplicates);
+            if (journal != null) journal.recordDeduplicated(duplicates);
         } catch (SQLException failure) {
             throw new IllegalStateException("Failed to commit stats events", failure);
         }

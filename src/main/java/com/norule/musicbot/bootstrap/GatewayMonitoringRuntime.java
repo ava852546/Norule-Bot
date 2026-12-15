@@ -43,6 +43,7 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     private final MonitoringCollector<GatewaySnapshot> gateway = new MonitoringCollector<>("discord.gateway", 120);
     private final MonitoringCollector<RestSnapshot> rest = new MonitoringCollector<>("discord.rest", 120);
     private final MonitoringCollector<String> panels = new MonitoringCollector<>("discord.panels", 120);
+    private final MonitoringCollector<String> leveling = new MonitoringCollector<>("discord.leveling", 120);
     private final MonitoringCollector<Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health>> health =
             new MonitoringCollector<>("music.backends", 10);
     private final MonitoringCollector<MusicPlaybackMetrics.Snapshot> musicMetrics = new MonitoringCollector<>("music.sources", 120);
@@ -78,7 +79,8 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
         return operationalLogs;
     }
 
-    void watch(JDA jda, MusicPlayerService player, MusicCommandListener commands) {
+    void watch(JDA jda, MusicPlayerService player, MusicCommandListener commands,
+               com.norule.musicbot.discord.bot.service.leveling.DiscordLevelingEvents levelingEvents) {
         operationalLogs.connected(jda);
         musicHistory.restore(player.playbackMetrics());
         scheduler.scheduleWithFixedDelay(() -> safely(() -> {
@@ -101,6 +103,8 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
             gateway.collect(() -> gatewaySnapshot(jda), ignored -> false);
             rest.collect(() -> restSnapshot(commands), ignored -> false);
             panels.collect(() -> commands.panelRuntimeMetrics().toString(), ignored -> false);
+            leveling.collect(() -> levelingEvents == null ? "disabled" : levelingEvents.deliveryMetrics(),
+                    ignored -> levelingEvents == null);
             LOGGER.atDebug().addArgument(musicMetrics::describe).log("event=MUSIC_METRICS_SAMPLE period=1h {}");
             LOGGER.atDebug().addArgument(health::describe).log("event=MUSIC_BACKEND_HEALTH_SAMPLE {}");
             LOGGER.atDebug().addArgument(gateway::describe).addArgument(rest::describe)
@@ -133,7 +137,7 @@ final class GatewayMonitoringRuntime implements AutoCloseable {
     String musicStatus() { return music.describe(); }
     String sqliteStatus() { return sqliteSamples.describe(); }
     String healthStatus() { return health.describe(); }
-    List<String> discordStatus() { return List.of(gateway.describe(), rest.describe(), panels.describe()); }
+    List<String> discordStatus() { return List.of(gateway.describe(), rest.describe(), panels.describe(), leveling.describe()); }
     JvmResourceMonitor.MusicThreads musicThreads() { return jvm.musicThreads(); }
     Map<MusicPlaybackMetrics.Backend, MusicPlaybackMetrics.Health> lastHealth() {
         var value = health.value();

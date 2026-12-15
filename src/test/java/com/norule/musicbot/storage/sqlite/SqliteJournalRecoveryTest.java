@@ -25,6 +25,24 @@ class SqliteJournalRecoveryTest {
     @TempDir Path directory;
 
     @Test
+    void distinguishesStartupRecoveryFromNewBatchesAndDeduplicatedEvents() {
+        Path path = directory.resolve("journal-metrics.db");
+        new SqliteMessageStatsRepository(path, true).recordEvents(sampleEvents());
+        var reopened = new SqliteMessageStatsRepository(path, true);
+        reopened.recordEvents(sampleEvents());
+        assertEquals(2, statsMetrics().DB_JOURNAL_PENDING());
+        reopened.replayEvents();
+        assertEquals(new SqliteWriteJournal.Metrics("stats", 0, 1, 1, 3), statsMetrics());
+        reopened.replayEvents();
+        assertEquals(new SqliteWriteJournal.Metrics("stats", 0, 1, 1, 3), statsMetrics());
+    }
+
+    private SqliteWriteJournal.Metrics statsMetrics() {
+        return SqliteDatabase.metrics().stream().filter(db -> db.name().equals("journal-metrics.db"))
+                .flatMap(db -> db.journals().stream()).findFirst().orElseThrow();
+    }
+
+    @Test
     void durableStatsSurviveExternalLockAndRemainIdempotentAfterReopening() throws Exception {
         Path path = directory.resolve("stats.db");
         var store = new SqliteMessageStatsRepository(path, true);

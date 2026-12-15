@@ -7,6 +7,7 @@ import com.norule.musicbot.domain.leveling.LevelRepository.NoticeStatus;
 import com.norule.musicbot.domain.leveling.LevelRepository.RewardWait;
 import com.norule.musicbot.domain.leveling.LevelRepository.SettingsVersion;
 import com.norule.musicbot.domain.leveling.LevelSettings;
+import com.norule.musicbot.domain.monitoring.LatencyHistogram;
 import com.norule.musicbot.i18n.I18nService;
 import com.norule.musicbot.service.leveling.LevelingService;
 import net.dv8tion.jda.api.JDA;
@@ -73,6 +74,14 @@ final class DiscordLevelingDelivery implements AutoCloseable {
     private long sweepCursor;
     private Instant nextSweep = Instant.MIN;
     private Instant nextMetrics = Instant.MIN;
+    private final LatencyHistogram queueWait = new LatencyHistogram();
+    private final LatencyHistogram deliveryTime = new LatencyHistogram();
+    private volatile String pendingStatus = "status=INITIALIZING";
+
+    String metrics() {
+        return "leveling " + pendingStatus + " activeRoles=" + roleGuilds.size() + " activeNotices=" + noticeGuilds.size()
+                + " queueWait=" + queueWait.sample() + " deliveryTime=" + deliveryTime.sample();
+    }
     private boolean reconnectSweep;
     private long lastRoleGuild;
     private long lastNoticeGuild;
@@ -142,6 +151,7 @@ final class DiscordLevelingDelivery implements AutoCloseable {
             Instant now = clock.instant();
             if (!now.isBefore(nextMetrics)) {
                 var counts = leveling.outboxCounts();
+                pendingStatus = "sampledAt=" + now + " queued=" + counts.queued() + " waiting=" + counts.waiting();
                 LOGGER.debug("LEVEL_OUTBOX_PENDING queued={} waiting={} activeRoles={} activeNotices={}",
                         counts.queued(), counts.waiting(), roleGuilds.size(), noticeGuilds.size());
                 nextMetrics = now.plusSeconds(60);
@@ -205,8 +215,11 @@ final class DiscordLevelingDelivery implements AutoCloseable {
                     } catch (RuntimeException failure) {
                         logOutboxFailure(failure);
                     } finally {
+                        long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                        queueWait.record(waitMs);
+                        deliveryTime.record(durationMs);
                         LOGGER.debug("LEVEL_OUTBOX_LATENCY guildId={} eventId={} kind={} waitMs={} durationMs={}", job.guildId(),
-                                job.key(), job.kind(), waitMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                                job.key(), job.kind(), waitMs, durationMs);
                         busy.remove(job.guildId());
                     }
                 });

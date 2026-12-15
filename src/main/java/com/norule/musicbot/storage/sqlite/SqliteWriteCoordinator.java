@@ -57,6 +57,7 @@ final class SqliteWriteCoordinator {
     private boolean slowReported;
     private final Map<Priority, Long> lastRejection = new EnumMap<>(Priority.class);
     private final Map<String, Long> lastFailure = new LinkedHashMap<>();
+    private final Map<String, SqliteWriteJournal> journals = new java.util.concurrent.ConcurrentHashMap<>();
 
     SqliteWriteCoordinator(Path path) {
         this.path = path;
@@ -366,10 +367,17 @@ final class SqliteWriteCoordinator {
 
     void recordInterruptedWait() { interrupted.increment(); }
 
+    SqliteWriteJournal openJournal(String feature) {
+        var journal = new SqliteWriteJournal(path, feature);
+        journals.put(feature, journal);
+        return journal;
+    }
+
     SqliteDatabase.Metrics metrics() {
         return new SqliteDatabase.Metrics(path.getFileName().toString(), initialized, queueDepth(), committed.sum(),
                 failed.sum(), busy.sum(), interrupted.sum(), queueWait.sample(), transactionTime.sample(),
-                fileSize(path), fileSize(path.resolveSibling(path.getFileName() + "-wal")));
+                fileSize(path), fileSize(path.resolveSibling(path.getFileName() + "-wal")),
+                journals.values().stream().map(SqliteWriteJournal::metrics).toList());
     }
 
     private static long fileSize(Path file) {

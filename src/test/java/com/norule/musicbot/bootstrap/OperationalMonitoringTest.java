@@ -15,6 +15,43 @@ class OperationalMonitoringTest {
     @TempDir Path temp;
 
     @Test
+    void allConsoleReportsReadMemoryWithDebugOffAndPlaybackCountsSurviveSwitches() {
+        var context = (ch.qos.logback.classic.LoggerContext) org.slf4j.LoggerFactory.getILoggerFactory();
+        var bot = context.getLogger("com.norule.musicbot");
+        var original = bot.getLevel();
+        var config = com.norule.musicbot.config.domain.MusicConfig.defaultValues();
+        var policy = new com.norule.musicbot.domain.music.CipherPolicy(false);
+        var tracks = com.norule.musicbot.domain.music.YouTubePlaybackTrackFactory.youtubeSource();
+        var player = new com.norule.musicbot.domain.music.MusicPlayerService(temp, id -> 10, id -> 30, id -> 20,
+                config, temp.resolve("console.db"), policy,
+                auth -> com.norule.musicbot.gateway.youtube.YouTubePlaybackRuntimeFactory.createSource(
+                        config.getCipher(), policy, auth, tracks));
+        var i18n = com.norule.musicbot.i18n.I18nService.load(temp.resolve("lang"), "en");
+        try (var runtime = new GatewayMonitoringRuntime(
+                new com.norule.musicbot.config.domain.GatewayMonitoringConfig(1, 300, 300, false, 1800, 1800, 3, 60),
+                temp, com.norule.musicbot.config.domain.OperationalLoggingConfig.disabled())) {
+            RuntimeBootstrap.applyDebug(context, false);
+            for (int i = 0; i < 3; i++) {
+                var request = player.playbackMetrics().begin(MusicPlaybackMetrics.Source.YOUTUBE, 1, null);
+                request.attach();
+                request.audioFrame(MusicPlaybackMetrics.Backend.YOUTUBE_SOURCE);
+            }
+            player.collectPlaybackObservations(false);
+            RuntimeBootstrap.applyDebug(context, true);
+            RuntimeBootstrap.applyDebug(context, false);
+            for (var command : java.util.List.of("health", "stats music", "stats system", "stats discord", "stats sqlite")) {
+                var output = new java.util.ArrayList<String>();
+                assertTrue(ConsoleMonitoringCommands.handle(command, runtime, player, i18n, "en", output::add));
+                assertTrue(output.size() > 1);
+                if (command.equals("stats music")) assertTrue(output.toString().contains("PLAYED=3"));
+            }
+        } finally {
+            bot.setLevel(original);
+            player.shutdown();
+        }
+    }
+
+    @Test
     void stdinContinuesAfterAStatisticsFailureAndStopsAtStop() throws Exception {
         String input = " \n\tstats   system\n" + "stats music\n".repeat(100)
                 + " unknown \nstats\nhelp\nhealth\nstats discord\nstats sqlite\nreload\nstop\nignored";

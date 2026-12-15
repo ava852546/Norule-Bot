@@ -41,7 +41,11 @@ public final class SqliteWriteJournal {
     private boolean directorySyncReported;
     private long nextFailureLog;
     private long nextReplay;
-    private long applied;
+    private final long startupSequence;
+    private long processed;
+    private long replayed;
+    private volatile Metrics metrics;
+    private final java.util.concurrent.atomic.LongAdder deduplicated = new java.util.concurrent.atomic.LongAdder();
     private Long oldestObserved;
     private long oldestObservedAt;
     private long nextBacklogWarning;
@@ -71,6 +75,8 @@ public final class SqliteWriteJournal {
         } catch (IOException failure) {
             throw new IllegalStateException("Could not open SQLite write journal for " + feature, failure);
         }
+        startupSequence = nextSequence;
+        publishMetrics();
         report("DB_RECOVERY_FOUND", pending.size());
     }
 
@@ -100,6 +106,7 @@ public final class SqliteWriteJournal {
                 Files.deleteIfExists(temporary);
             }
             pending.put(sequence, new FileEntry(target, length));
+            publishMetrics();
             occupiedBytes += length;
             retainedFiles++;
             syncDirectory();
@@ -128,17 +135,20 @@ public final class SqliteWriteJournal {
                 synchronized (filesLock) {
                     Files.delete(entry.path());
                     pending.remove(next.getKey());
+                    if (next.getKey() <= startupSequence) replayed++;
+                    else processed++;
+                    publishMetrics();
                     occupiedBytes -= entry.size();
                     retainedFiles--;
                     syncDirectory();
                 }
-                applied++;
                 completed++;
             } catch (InvalidBatch invalid) {
                 try {
                     synchronized (filesLock) {
                         Files.move(entry.path(), directory.resolve(next.getKey() + ".failed"), StandardCopyOption.ATOMIC_MOVE);
                         pending.remove(next.getKey());
+                        publishMetrics();
                         syncDirectory();
                     }
                     LOG.error("event=DB_JOURNAL_QUARANTINED feature={} batchId={}", feature, next.getKey());
@@ -165,9 +175,24 @@ public final class SqliteWriteJournal {
         report(event, pending());
     }
 
+    public void recordDeduplicated(int events) {
+        deduplicated.add(events);
+    }
+
+    // Publish under filesLock. Monitoring must not wait for a commit or disk sync.
+    private void publishMetrics() {
+        metrics = new Metrics(feature, pending.size(), processed, replayed, deduplicated.sum());
+    }
+
+    public Metrics metrics() { return metrics; }
+
+    public record Metrics(String feature, int DB_JOURNAL_PENDING, long DB_JOURNAL_PROCESSED,
+                          long DB_RECOVERY_REPLAYED, long DB_DEDUPLICATED) { }
+
     private void report(String event, int count) {
-        if (count > 0 || applied > 0) {
-            LOG.debug("event={} feature={} DB_JOURNAL_PENDING={} DB_RECOVERY_REPLAYED={}", event, feature, count, applied);
+        if (count > 0 || processed > 0 || replayed > 0) {
+            LOG.debug("event={} feature={} DB_JOURNAL_PENDING={} DB_JOURNAL_PROCESSED={} DB_RECOVERY_REPLAYED={} DB_DEDUPLICATED={}",
+                    event, feature, count, processed, replayed, deduplicated.sum());
         }
     }
 

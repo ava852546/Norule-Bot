@@ -145,6 +145,7 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<WebControlServer> WEB_SERVER = new AtomicReference<>();
     private static final AtomicReference<ShortUrlGatewayServer> SHORT_URL_GATEWAY_SERVER = new AtomicReference<>();
     private static final AtomicReference<SessionFileLog> SESSION_FILE_LOG = new AtomicReference<>();
+    private static final AtomicReference<LogAggregationFilter> LOG_AGGREGATION = new AtomicReference<>();
     private static final AtomicReference<GatewayMonitoringRuntime> GATEWAY_MONITORING = new AtomicReference<>();
     private static final AtomicReference<I18nService> I18N_SERVICE = new AtomicReference<>();
     private static final AtomicReference<TicketService> TICKET_SERVICE = new AtomicReference<>();
@@ -182,7 +183,11 @@ public final class RuntimeBootstrap {
             installSessionFileLogging(baseDir.resolve("logs"));
             throw failure;
         }
+        var logging = (ch.qos.logback.classic.LoggerContext) LoggerFactory.getILoggerFactory();
+        RedactedLogMessage.protect(logging, config);
         installSessionFileLogging(resolveDataPath(baseDir, config.getLogDir()));
+        LOG_AGGREGATION.set(new LogAggregationFilter(logging));
+        applyDebug(logging, config.isDebug());
         if (Thread.getDefaultUncaughtExceptionHandler() == null) {
             Thread.setDefaultUncaughtExceptionHandler((thread, failure) ->
                     LOGGER.error("[NoRule] Uncaught exception: thread={}", thread.getName(), failure));
@@ -404,7 +409,7 @@ public final class RuntimeBootstrap {
                 honeypotService,
                 ticketService
         ));
-        monitoring.watch(jda, playerService, musicCommandListener);
+        monitoring.watch(jda, playerService, musicCommandListener, levelingEvents);
 
         try {
             jda.awaitReady();
@@ -762,10 +767,14 @@ public final class RuntimeBootstrap {
         if (SHUTDOWN_STARTED.get()) {
             return;
         }
+        var previous = RUNTIME_CONFIG.get();
+        var previousSnapshot = RUNTIME_SNAPSHOT.get();
+        var logging = (ch.qos.logback.classic.LoggerContext) LoggerFactory.getILoggerFactory();
         try {
             Path baseDir = resolveBaseDir(context.configPath());
             BotConfig reloaded = new ConfigLoader().reload(context.configPath());
-            var previousYoutube = RUNTIME_CONFIG.get().getMusic().getYoutube();
+            RedactedLogMessage.protect(logging, reloaded);
+            var previousYoutube = previous.getMusic().getYoutube();
             var reloadedYoutube = reloaded.getMusic().getYoutube();
             if (previousYoutube.isClientsConfigured() != reloadedYoutube.isClientsConfigured()
                     || !previousYoutube.getClients().equals(reloadedYoutube.getClients())) {
@@ -810,8 +819,12 @@ public final class RuntimeBootstrap {
                     context.musicCommandListener()
             );
             syncShortUrlGateway();
+            applyDebug(logging, reloaded.isDebug());
             logInfo("[NoRule] Config reloaded successfully.");
         } catch (Exception e) {
+            RUNTIME_CONFIG.set(previous);
+            RUNTIME_SNAPSHOT.set(previousSnapshot);
+            RedactedLogMessage.protect(logging, previous);
             LOGGER.warn("[NoRule] Config reload failed: {}. Check config.yml and runtime settings.", e.getClass().getSimpleName());
         }
     }
@@ -827,6 +840,8 @@ public final class RuntimeBootstrap {
             } catch (RuntimeException | Error failure) {
                 LOGGER.error("[NoRule] Shutdown failed", failure);
             } finally {
+                var aggregation = LOG_AGGREGATION.getAndSet(null);
+                if (aggregation != null) aggregation.stop();
                 closeQuietly(SESSION_FILE_LOG.getAndSet(null), "session log");
             }
         }, "NoRuleShutdownHook"));
@@ -1389,6 +1404,12 @@ public final class RuntimeBootstrap {
             logWarn("[NoRule] Shared sqlite storage disabled: " + e.getMessage(), e);
             return null;
         }
+    }
+
+    static void applyDebug(ch.qos.logback.classic.LoggerContext context, boolean enabled) {
+        var bot = context.getLogger("com.norule.musicbot");
+        bot.setLevel(enabled ? ch.qos.logback.classic.Level.DEBUG : ch.qos.logback.classic.Level.INFO);
+        context.getLogger(RuntimeBootstrap.class).info("[NoRule] event=LOGGING_CONFIG debug={}", bot.isDebugEnabled());
     }
 
     private static void installSessionFileLogging(Path directory) {

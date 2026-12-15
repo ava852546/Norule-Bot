@@ -198,6 +198,10 @@ public final class DiscordLevelingEvents implements AutoCloseable {
                 RewardWait.CONNECTION.bit() | RewardWait.TRANSIENT.bit() | RewardWait.ACCESS.bit());
     }
 
+    public String deliveryMetrics() {
+        return delivery.metrics();
+    }
+
     public void pauseRestAdmissionWhen(BooleanSupplier paused) {
         delivery.pauseAdmissionWhen(paused);
     }

@@ -81,7 +81,7 @@ public final class MusicPlaybackMetrics {
 
     public record Outcome(Instant at, String requestId, long guildId, Source source, Backend backend,
                           Counter result, int retries, int fallbacks, long durationMs, RequestOrigin requestOrigin,
-                          Source resolvedSource, String batchId, String trackId, String correlationId) { }
+                          Source resolvedSource, String batchId, String trackId, String correlationId, String failureCategory) { }
 
     public record Counts(Map<Counter, Long> counters, Map<String, Long> errors, Long averageStartupMs,
                          Long p95StartupMs, int affectedGuildsLowerBound, long startupSamples, Long p50StartupMs,
@@ -179,6 +179,7 @@ public final class MusicPlaybackMetrics {
         private Source resolvedSource;
         private Backend frameBackend;
         private String lastError;
+        private String lastErrorCategory;
 
         private Request(Source source, long guild, String requestId, RequestOrigin origin, String batchId,
                         String correlationId, Counter initialCounter) {
@@ -310,6 +311,7 @@ public final class MusicPlaybackMetrics {
             String identity = service + ":" + stage + ":" + category + ":" + fingerprint(itemId) + ":" + retries + ":" + fallbacks;
             if (identity.equals(lastError)) return;
             lastError = identity;
+            lastErrorCategory = category;
             enqueue(new Event(clock.millis(), source, null, null, null, category, guild, -1));
             enqueue(new Event(clock.millis(), null, service, Counter.BACKEND_FAILED, affectsHealth ? stage : null,
                     category, guild, -1, null, fingerprint(itemId)));
@@ -353,7 +355,8 @@ public final class MusicPlaybackMetrics {
 
         private Outcome outcome(Counter result, long now) {
             return new Outcome(Instant.ofEpochMilli(now), requestId, guild, source, backend, result, retries,
-                    fallbacks, Math.max(0, now - requestedAt), origin, resolvedSource, batchId, trackId, correlationId);
+                    fallbacks, Math.max(0, now - requestedAt), origin, resolvedSource, batchId, trackId, correlationId,
+                    result == Counter.FAILED || result == Counter.TERMINATED_FAILED ? lastErrorCategory : null);
         }
     }
 

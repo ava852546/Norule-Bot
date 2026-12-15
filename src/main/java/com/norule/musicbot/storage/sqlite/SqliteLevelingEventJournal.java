@@ -25,7 +25,7 @@ public final class SqliteLevelingEventJournal implements EventJournal {
     private final SqliteWriteJournal journal;
 
     public SqliteLevelingEventJournal(SqliteDatabase database) {
-        this.journal = new SqliteWriteJournal(database.path(), "leveling");
+        this.journal = database.openJournal("leveling");
     }
 
     @Override

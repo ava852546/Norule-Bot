@@ -2873,10 +2873,10 @@ public class MusicPlayerService {
             };
             log.log("timestamp={} event=MUSIC_PLAYBACK_RESULT requestId={} correlationId={} guildId={} source={} "
                             + "actualBackend={} result={} retryCount={} fallbackCount={} durationMs={} "
-                            + "requestOrigin={} mediaSource={} resolvedSource={} batchId={} trackId={}",
+                            + "requestOrigin={} mediaSource={} resolvedSource={} batchId={} trackId={} failureCategory={}",
                     result.at(), result.requestId(), result.correlationId(), result.guildId(), result.source(), result.backend(),
                     result.result(), result.retries(), result.fallbacks(), result.durationMs(), result.requestOrigin(),
-                    result.source(), result.resolvedSource(), result.batchId(), result.trackId());
+                    result.source(), result.resolvedSource(), result.batchId(), result.trackId(), result.failureCategory());
         }
         failureLog.flush(closing);
     }

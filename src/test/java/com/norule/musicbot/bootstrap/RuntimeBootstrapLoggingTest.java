@@ -32,19 +32,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RuntimeBootstrapLoggingTest {
     @Test
-    void scheduledResourcesReachTheSessionFileAtDefaultConsoleLevel(@TempDir Path directory) throws Exception {
+    void scheduledResourcesContinueWithoutDebugAndResumeOutputOnReload(@TempDir Path directory) throws Exception {
         var context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        var bot = context.getLogger("com.norule.musicbot");
+        var original = bot.getLevel();
+        RuntimeBootstrap.applyDebug(context, false);
         var config = new GatewayMonitoringConfig(1, 300, 300, false, 1800, 1800, 3, 60);
         try (var session = new SessionFileLog(context, directory, LocalDateTime.now());
              var runtime = new GatewayMonitoringRuntime(config, directory, OperationalLoggingConfig.disabled())) {
             var first = awaitNewSample(runtime, null);
-            awaitNewSample(runtime, first);
+            var second = awaitNewSample(runtime, first);
             assertFalse(runtime.sqliteStatus().contains("sampledAt=null"));
+            assertFalse(Files.readString(session.path()).contains("RUNTIME_METRICS_SAMPLE"));
+            RuntimeBootstrap.applyDebug(context, true);
+            awaitNewSample(runtime, second);
+            awaitNewSample(runtime, runtime.currentJvmSample());
             var snapshot = Files.readAllLines(session.path()).stream()
                     .filter(line -> line.contains("event=RUNTIME_METRICS_SAMPLE")).findFirst().orElseThrow();
             assertTrue(snapshot.contains("DEBUG"));
             assertTrue(snapshot.contains("collector=sqlite"));
             assertTrue(snapshot.contains("threadStates="));
+        } finally {
+            bot.setLevel(original);
         }
     }
 
@@ -93,7 +102,7 @@ class RuntimeBootstrapLoggingTest {
     }
 
     @Test
-    void infoConsoleKeepsFullDiagnosticsAndExceptionsInFile(@TempDir Path directory) throws Exception {
+    void consoleAndFileSwitchTogetherWithoutDuplicateAppenders(@TempDir Path directory) throws Exception {
         var context = loggingContext();
         try {
             var sink = (ConsoleAppender<?>) context.getLogger(Logger.ROOT_LOGGER_NAME).getAppender("STDOUT");
@@ -103,7 +112,15 @@ class RuntimeBootstrapLoggingTest {
             try (var session = new SessionFileLog(context, directory, LocalDateTime.now())) {
                 var diagnostics = List.of("RUNTIME_METRICS_SAMPLE", "MUSIC_METRICS_SAMPLE", "DISCORD_METRICS_SAMPLE",
                         "MUSIC_BACKEND_HEALTH_SAMPLE", "DB_WRITE_METRICS");
+                logger.debug("disabled-at-start");
+                var original = session.path();
+                for (int i = 0; i < 3; i++) RuntimeBootstrap.applyDebug(context, true);
+                logger.trace("hidden-trace");
+                context.getLogger("third.party").debug("hidden-library");
                 diagnostics.forEach(event -> logger.debug("event={}", event));
+                RuntimeBootstrap.applyDebug(context, false);
+                logger.debug("disabled-after-reload");
+                assertEquals(original, session.path());
                 logger.info("系統資源｜Bot 已啟動並上線。");
                 logger.warn("event=MONITORING_COLLECTOR_FAILED");
                 var failure = new IllegalStateException("password=must-redact");
@@ -116,7 +133,14 @@ class RuntimeBootstrapLoggingTest {
                 var file = Files.readString(session.path());
                 for (String event : diagnostics) {
                     assertEquals(1, file.lines().filter(line -> line.contains("DEBUG") && line.endsWith(event)).count());
-                    assertFalse(stdout.contains(event));
+                    assertEquals(1, stdout.lines().filter(line -> line.contains("DEBUG") && line.endsWith(event)).count());
+                }
+                for (String output : List.of(stdout, file)) {
+                    assertFalse(output.contains("disabled-"));
+                    assertFalse(output.contains("hidden-"));
+                    assertTrue(output.contains("event=LOGGING_CONFIG debug=true"));
+                    assertTrue(output.contains("event=LOGGING_CONFIG debug=false"));
+                    assertEquals(1, output.lines().filter(line -> line.contains("系統資源")).count());
                 }
                 assertTrue(stdout.contains("INFO 系統資源｜Bot 已啟動並上線。"));
                 assertTrue(stdout.contains("WARN event=MONITORING_COLLECTOR_FAILED"));
@@ -127,6 +151,76 @@ class RuntimeBootstrapLoggingTest {
                 assertFalse(stdout.contains("must-redact"));
             }
             assertEquals(Level.OFF, context.getLogger("org.apache.http.wire").getEffectiveLevel());
+        } finally {
+            context.stop();
+        }
+    }
+
+    @Test
+    void filterCountsEachEventOnceAndFlushesAtTheOriginalSeverity(@TempDir Path directory) throws Exception {
+        var context = loggingContext();
+        var console = new ByteArrayOutputStream();
+        ((ConsoleAppender<?>) context.getLogger(Logger.ROOT_LOGGER_NAME).getAppender("STDOUT")).setOutputStream(console);
+        var filter = new LogAggregationFilter(context);
+        try (var session = new SessionFileLog(context, directory, LocalDateTime.now())) {
+            var logger = context.getLogger(GatewayMonitoringRuntime.class);
+            RuntimeBootstrap.applyDebug(context, true);
+            var failure = new IllegalArgumentException("bad input");
+            for (int i = 0; i < 5; i++) {
+                logger.debug("event=COMPANION_PLAYER guildId={} requestId={} result=SOURCE_COOLDOWN", i % 2 + 1, "id-" + i);
+                logger.atWarn().setCause(failure).log("service failed guildId={}", i + 1);
+                logger.error("service failed guildId={}", i + 1, failure);
+            }
+            logger.warn("service failed guildId=1", new IllegalStateException("new cause"));
+            logger.debug("event=COMPANION_PLAYER guildId=1 requestId=other result=BOT_DETECTED");
+            var initial = Files.readString(session.path());
+            assertTrue(initial.contains("event=LOGGING_CONFIG debug=true"));
+            assertTrue(initial.contains("new cause"));
+            assertTrue(initial.contains("BOT_DETECTED"));
+            assertFalse(initial.contains("LOG_REPEAT_SUMMARY"));
+            filter.stop();
+            for (String output : List.of(Files.readString(session.path()), console.toString(StandardCharsets.UTF_8))) {
+                assertEquals(3, output.lines().filter(line -> line.contains("LOG_REPEAT_SUMMARY")).count(), output);
+                assertEquals(2, output.lines().filter(line -> line.contains("bad input")).count());
+                assertEquals(1, output.lines().filter(line -> line.contains("event=COMPANION_PLAYER")
+                        && line.contains("SOURCE_COOLDOWN")).count());
+                assertTrue(output.contains("result=SOURCE_COOLDOWN count=5 affectedGuilds=2"));
+                assertTrue(output.contains("correlationId=id-0 windowSeconds=60"));
+                for (String level : List.of("DEBUG", "WARN", "ERROR")) {
+                    assertTrue(output.lines().anyMatch(line -> line.contains(level) && line.contains("LOG_REPEAT_SUMMARY")));
+                }
+            }
+        } finally {
+            context.stop();
+        }
+    }
+
+    @Test
+    void reloadUsesRealConfigurationAndRedactsCredentialsInBothDestinations(@TempDir Path directory) throws Exception {
+        var context = loggingContext();
+        var console = new ByteArrayOutputStream();
+        ((ConsoleAppender<?>) context.getLogger(Logger.ROOT_LOGGER_NAME).getAppender("STDOUT")).setOutputStream(console);
+        var loader = new com.norule.musicbot.config.loader.ConfigLoader();
+        var path = directory.resolve("config.yml");
+        Files.writeString(directory.resolve("token"), "fixture-discord-credential");
+        Files.writeString(path, "debug: true\nmusic:\n  spotify:\n    clientSecret: fixture-spotify-credential\n");
+        try (var session = new SessionFileLog(context, directory.resolve("logs"), LocalDateTime.now())) {
+            var config = loader.reload(path);
+            RedactedLogMessage.protect(context, config);
+            RuntimeBootstrap.applyDebug(context, config.isDebug());
+            var logger = context.getLogger(RuntimeBootstrap.class);
+            logger.debug("credential values {} {}", config.getToken(), config.getMusic().getSpotify().getClientSecret());
+            var library = context.getLogger("third.party");
+            library.error("X-API-Key: fixture-key\nspDc=fixture-cookie\nCookie: session=fixture-session",
+                    new IllegalStateException("https://example.org/api/webhooks/42/fixture-webhook "
+                            + "apiKey=fixture-api \"refresh_token\":\"fixture-refresh\" accessToken=fixture-access"));
+            Files.writeString(path, "debug: invalid\n");
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> loader.reload(path));
+            assertTrue(logger.isDebugEnabled());
+            for (String output : List.of(console.toString(StandardCharsets.UTF_8), Files.readString(session.path()))) {
+                assertTrue(output.contains("credential values"));
+                assertFalse(output.contains("fixture-"));
+            }
         } finally {
             context.stop();
         }
@@ -145,7 +239,7 @@ class RuntimeBootstrapLoggingTest {
             for (int start = 1; start <= 3; start++) {
                 try (var session = new SessionFileLog(context, directory, startedAt)) {
                     assertEquals("console-2026-12-08_12-00-0" + start + ".log", session.path().getFileName().toString());
-                    logger.debug("session-start={}", start);
+                    logger.info("session-start={}", start);
                     assertEquals(1, Files.readString(session.path()).lines().count());
                     assertTrue(Files.readString(session.path()).contains("session-start=" + start));
                 }

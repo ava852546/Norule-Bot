@@ -50,7 +50,7 @@ class MusicFailureLogTest {
     }
 
     @Test
-    void capacityEvictsOldestAndUnknownAndDebugAlwaysHaveFullTraces() {
+    void capacityEvictsOldestAndDuplicatesKeepOnlyFirstTraceEvenInDebug() {
         var log = new MusicFailureLog(new TestClock(), 1, Duration.ofMinutes(5));
         var logger = (Logger) LoggerFactory.getLogger(MusicFailureLog.class);
         var capture = new ListAppender<ILoggingEvent>();
@@ -65,12 +65,15 @@ class MusicFailureLogTest {
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
             log.report(failure(null, "UNKNOWN"), context(1), error);
             log.report(failure(null, "UNKNOWN"), context(1), error);
-            assertEquals(5, traces(capture));
+            assertEquals(4, traces(capture));
             logger.setLevel(Level.DEBUG);
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
             log.report(failure(567, "BILIBILI_PLAYBACK_FAILED"), context(1), error);
-            assertEquals(7, traces(capture));
-            assertEquals(Level.DEBUG, capture.list.getLast().getLevel());
+            assertEquals(5, traces(capture));
+            log.flush(true);
+            assertEquals(Level.WARN, capture.list.getLast().getLevel());
+            assertTrue(capture.list.getLast().getFormattedMessage().contains("occurrences=2"));
+            assertTrue(capture.list.getLast().getFormattedMessage().contains("correlationId=one"));
         } finally {
             logger.setLevel(original);
             logger.detachAppender(capture);

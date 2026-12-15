@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration>
     <conversionRule conversionWord="safeMessage" class="com.norule.musicbot.bootstrap.RedactedLogMessage" />
+    <conversionRule conversionWord="safeMetadata" class="com.norule.musicbot.bootstrap.RedactedLogMessage$Metadata" />
     <conversionRule conversionWord="safeException" class="com.norule.musicbot.bootstrap.RedactedLogMessage$ThrowableChain" />
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
-            <level>INFO</level>
+            <level>DEBUG</level>
         </filter>
         <filter class="com.norule.musicbot.discord.bot.infra.DiscordGlobalRateLimitLogFilter" />
         <encoder>
@@ -27,8 +28,8 @@
     <logger name="org.apache.http.wire" level="OFF" />
     <logger name="org.apache.http.headers" level="OFF" />
 
-    <!-- Capture application diagnostics in the session file independently of console verbosity. -->
-    <logger name="com.norule.musicbot" level="DEBUG" />
+    <!-- Safe before configuration loads. RuntimeBootstrap changes only the Bot logger. -->
+    <logger name="com.norule.musicbot" level="INFO" />
 
     <!-- Configure root logger to output to console -->
     <root level="INFO">
