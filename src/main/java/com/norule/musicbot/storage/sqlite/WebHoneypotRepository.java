@@ -47,18 +47,18 @@ public final class WebHoneypotRepository {
             long boundary = now - scoring.windowSeconds();
             if (eligible) {
                 score = update(db, """
-                        INSERT INTO honeypot_risk_scores(ip, verified, fingerprint, occurred, score)
+                        INSERT INTO web_honeypot_risk_scores(ip, verified, fingerprint, occurred, score)
                         VALUES (?, ?, ?, ?, ?) ON CONFLICT(ip, verified, fingerprint) DO UPDATE SET
                         occurred=excluded.occurred, score=excluded.score WHERE occurred <= ?
                         """, ip, verified, fingerprint, now, rule.score(), boundary) == 0 ? 0 : rule.score();
             }
             int total = (int) scalar(db, """
-                    SELECT COALESCE(SUM(score),0) FROM honeypot_risk_scores WHERE ip=? AND verified=? AND occurred>?
+                    SELECT COALESCE(SUM(score),0) FROM web_honeypot_risk_scores WHERE ip=? AND verified=? AND occurred>?
                     """, ip, verified, boundary);
             String action = total >= scoring.threshold() && score > 0 && eligible && (rule.score() >= 80 || total > score)
                     ? (enforceEligible ? "candidate" : "would-block") : "recorded";
             update(db, """
-                    INSERT INTO honeypot_events(occurred,ip,verified,method,path,rule,score,total,action,drop_listed)
+                    INSERT INTO web_honeypot_events(occurred,ip,verified,method,path,rule,score,total,action,drop_listed)
                     VALUES (?,?,?,?,?,?,?,?,?,?)
                     """, now, ip, verified, method, safePath, rule.id(), score, total, action, dropListed);
             long id = scalar(db, "SELECT last_insert_rowid()");
@@ -68,40 +68,40 @@ public final class WebHoneypotRepository {
 
     public boolean reserve(Block block, int perMinute, int capacity, long now) throws SQLException {
         return database.write(FEATURE, "block-reserve", SqliteDatabase.Priority.NORMAL, db -> {
-            if (scalar(db, "SELECT COUNT(*) FROM honeypot_blocks WHERE state IN " + LIVE) >= capacity
-                    || scalar(db, "SELECT COUNT(*) FROM honeypot_blocks WHERE created > ?", now - 60) >= perMinute) {
+            if (scalar(db, "SELECT COUNT(*) FROM web_honeypot_blocks WHERE state IN " + LIVE) >= capacity
+                    || scalar(db, "SELECT COUNT(*) FROM web_honeypot_blocks WHERE created > ?", now - 60) >= perMinute) {
                 return false;
             }
             boolean added = update(db, """
-                    INSERT OR IGNORE INTO honeypot_blocks
+                    INSERT OR IGNORE INTO web_honeypot_blocks
                     (id,ip,zone,expression,source,reason,event_id,created,expires,changed,state)
                     VALUES (?,?,?,?,?,?,?,?,?,?,'pending')
                     """, block.id(), block.ip(), block.zone(), block.expression(), block.source(), block.reason(),
                     block.eventId() == 0 ? null : block.eventId(), block.created(), block.expires(), now) == 1;
             if (added && block.eventId() != 0) {
-                update(db, "UPDATE honeypot_events SET action='pending' WHERE id=?", block.eventId());
+                update(db, "UPDATE web_honeypot_events SET action='pending' WHERE id=?", block.eventId());
             }
             return added;
         });
     }
 
     public void attachRuleset(Block block, String ruleset, long now) throws SQLException {
-        write("block-ruleset", "UPDATE honeypot_blocks SET ruleset=?, changed=? WHERE id=?", ruleset, now, block.id());
+        write("block-ruleset", "UPDATE web_honeypot_blocks SET ruleset=?, changed=? WHERE id=?", ruleset, now, block.id());
     }
 
     public void transition(Block block, String state, String remoteId, int attempts, long retryAt, long now,
                            Notice notice) throws SQLException {
         database.write(FEATURE, "block-state", SqliteDatabase.Priority.NORMAL, db -> {
             update(db, """
-                    UPDATE honeypot_blocks SET state=?,remote_id=?,attempts=?,retry_at=?,changed=?,
+                    UPDATE web_honeypot_blocks SET state=?,remote_id=?,attempts=?,retry_at=?,changed=?,
                         confirmed=CASE WHEN ?='active' AND confirmed=0 THEN ? ELSE confirmed END WHERE id=?
                     """, state, remoteId, attempts, retryAt, now, state, now, block.id());
             if (block.eventId() != 0) {
-                update(db, "UPDATE honeypot_events SET action=? WHERE id=?", state, block.eventId());
+                update(db, "UPDATE web_honeypot_events SET action=? WHERE id=?", state, block.eventId());
             }
             Notice delivery = notice;
             if (delivery != null && block.eventId() != 0) {
-                try (var query = statement(db, "SELECT path,total FROM honeypot_events WHERE id=?", block.eventId());
+                try (var query = statement(db, "SELECT path,total FROM web_honeypot_events WHERE id=?", block.eventId());
                      var row = query.executeQuery()) {
                     if (row.next()) {
                         delivery = new Notice(0, delivery.kind(), delivery.ip(), delivery.rule(), row.getString("path"),
@@ -116,13 +116,13 @@ public final class WebHoneypotRepository {
 
     public long activeCount() throws SQLException {
         try (var db = database.open()) {
-            return scalar(db, "SELECT COUNT(*) FROM honeypot_blocks WHERE state IN ('active','removing') AND confirmed<>0");
+            return scalar(db, "SELECT COUNT(*) FROM web_honeypot_blocks WHERE state IN ('active','removing') AND confirmed<>0");
         }
     }
 
     public boolean hasManaged() throws SQLException {
         try (var db = database.open()) {
-            return scalar(db, "SELECT EXISTS(SELECT 1 FROM honeypot_blocks WHERE state IN " + LIVE + ")") == 1;
+            return scalar(db, "SELECT EXISTS(SELECT 1 FROM web_honeypot_blocks WHERE state IN " + LIVE + ")") == 1;
         }
     }
 
@@ -135,7 +135,7 @@ public final class WebHoneypotRepository {
     }
 
     private List<Block> blocks(String where, String order, Object... args) throws SQLException {
-        try (var db = database.open(); var query = statement(db, "SELECT * FROM honeypot_blocks " + where + " " + order, args);
+        try (var db = database.open(); var query = statement(db, "SELECT * FROM web_honeypot_blocks " + where + " " + order, args);
              var rows = query.executeQuery()) {
             List<Block> blocks = new ArrayList<>();
             while (rows.next()) {
@@ -158,7 +158,7 @@ public final class WebHoneypotRepository {
     }
 
     public List<Event> events(long from, long to, String ip, String rule, int limit, int offset) throws SQLException {
-        StringBuilder sql = new StringBuilder("SELECT * FROM honeypot_events WHERE occurred>=? AND occurred<=?");
+        StringBuilder sql = new StringBuilder("SELECT * FROM web_honeypot_events WHERE occurred>=? AND occurred<=?");
         List<Object> params = new ArrayList<>(List.of(from, to));
         if (!ip.isEmpty()) {
             sql.append(" AND ip=?");
@@ -183,20 +183,20 @@ public final class WebHoneypotRepository {
 
     public long blockCount(long from) throws SQLException {
         try (var db = database.open()) {
-            return scalar(db, "SELECT COUNT(DISTINCT ip) FROM honeypot_blocks WHERE confirmed>=? AND confirmed<>0", from);
+            return scalar(db, "SELECT COUNT(DISTINCT ip) FROM web_honeypot_blocks WHERE confirmed>=? AND confirmed<>0", from);
         }
     }
 
     public List<Bucket> trend(long from, int bucketSeconds) throws SQLException {
         return buckets("""
-                SELECT CAST(occurred / ? * ? AS TEXT), COUNT(*) FROM honeypot_events WHERE occurred>=?
+                SELECT CAST(occurred / ? * ? AS TEXT), COUNT(*) FROM web_honeypot_events WHERE occurred>=?
                 GROUP BY 1 ORDER BY occurred
                 """, bucketSeconds, bucketSeconds, from);
     }
 
     public List<Bucket> top(long from, boolean sources) throws SQLException {
         String field = sources ? "ip" : "rule";
-        return buckets("SELECT " + field + ", COUNT(*) FROM honeypot_events WHERE occurred>=? GROUP BY "
+        return buckets("SELECT " + field + ", COUNT(*) FROM web_honeypot_events WHERE occurred>=? GROUP BY "
                 + field + " ORDER BY 2 DESC, 1 LIMIT 10", from);
     }
 
@@ -209,7 +209,7 @@ public final class WebHoneypotRepository {
     }
 
     public void audit(long now, String actor, String operation, String target) throws SQLException {
-        write("audit", "INSERT INTO honeypot_audit_logs(occurred,actor,operation,target) VALUES (?,?,?,?)",
+        write("audit", "INSERT INTO web_honeypot_audit_logs(occurred,actor,operation,target) VALUES (?,?,?,?)",
                 now, actor, operation, target);
     }
 
@@ -222,8 +222,8 @@ public final class WebHoneypotRepository {
     public void syncWhitelist(List<String> networks) throws SQLException {
         database.write(FEATURE, "whitelist-sync", SqliteDatabase.Priority.NORMAL, db -> {
             if (networks.equals(whitelist(db))) return null;
-            update(db, "DELETE FROM honeypot_whitelist");
-            try (var change = statement(db, "INSERT INTO honeypot_whitelist(network) VALUES (?)")) {
+            update(db, "DELETE FROM web_honeypot_whitelist");
+            try (var change = statement(db, "INSERT INTO web_honeypot_whitelist(network) VALUES (?)")) {
                 for (String network : networks) {
                     change.setString(1, network);
                     change.addBatch();
@@ -236,7 +236,7 @@ public final class WebHoneypotRepository {
 
     private static List<String> whitelist(Connection db) throws SQLException {
         var networks = new ArrayList<String>();
-        try (var query = statement(db, "SELECT network FROM honeypot_whitelist ORDER BY network");
+        try (var query = statement(db, "SELECT network FROM web_honeypot_whitelist ORDER BY network");
              var rows = query.executeQuery()) {
             while (rows.next()) networks.add(rows.getString("network"));
         }
@@ -252,22 +252,22 @@ public final class WebHoneypotRepository {
 
     private static void insertNotice(Connection db, Notice notice, long now) throws SQLException {
         // Bound the outbox during remote failure. Confirmed operations take priority over detection notices.
-        if (scalar(db, "SELECT COUNT(*) FROM honeypot_notification_jobs") >= 1000) {
+        if (scalar(db, "SELECT COUNT(*) FROM web_honeypot_notification_jobs") >= 1000) {
             if ("detected".equals(notice.kind())) return;
             update(db, """
-                    DELETE FROM honeypot_notification_jobs WHERE id=(
-                        SELECT id FROM honeypot_notification_jobs ORDER BY (kind='detected') DESC,id LIMIT 1)
+                    DELETE FROM web_honeypot_notification_jobs WHERE id=(
+                        SELECT id FROM web_honeypot_notification_jobs ORDER BY (kind='detected') DESC,id LIMIT 1)
                     """);
         }
         update(db, """
-                INSERT INTO honeypot_notification_jobs(kind,ip,rule,path,score,expires,due,scope) VALUES (?,?,?,?,?,?,?,?)
+                INSERT INTO web_honeypot_notification_jobs(kind,ip,rule,path,score,expires,due,scope) VALUES (?,?,?,?,?,?,?,?)
                 """, notice.kind(), notice.ip(), notice.rule(), notice.path(), notice.score(), notice.expires(), now,
                 notice.scope());
     }
 
     public Notice nextNotice(long now) throws SQLException {
         try (var db = database.open(); var query = statement(db,
-                "SELECT * FROM honeypot_notification_jobs WHERE due<=? ORDER BY (kind='detected'),id LIMIT 1", now);
+                "SELECT * FROM web_honeypot_notification_jobs WHERE due<=? ORDER BY (kind='detected'),id LIMIT 1", now);
              var rows = query.executeQuery()) {
             return rows.next() ? new Notice(rows.getLong("id"), rows.getString("kind"), rows.getString("ip"),
                     rows.getString("rule"), rows.getString("path"), rows.getInt("score"), rows.getLong("expires"),
@@ -276,18 +276,18 @@ public final class WebHoneypotRepository {
     }
 
     public void finishNotice(Notice notice, boolean done, long retryAt) throws SQLException {
-        if (done) write("notification-finish", "DELETE FROM honeypot_notification_jobs WHERE id=?", notice.id());
-        else write("notification-retry", "UPDATE honeypot_notification_jobs SET attempts=attempts+1,due=? WHERE id=?",
+        if (done) write("notification-finish", "DELETE FROM web_honeypot_notification_jobs WHERE id=?", notice.id());
+        else write("notification-retry", "UPDATE web_honeypot_notification_jobs SET attempts=attempts+1,due=? WHERE id=?",
                 retryAt, notice.id());
     }
 
     public void prune(long now, int eventDays, int blockDays, int reset) throws SQLException {
         database.write(FEATURE, "retention", SqliteDatabase.Priority.LOW, db -> {
-            update(db, "DELETE FROM honeypot_events WHERE occurred < ?", now - eventDays * 86_400L);
-            update(db, "DELETE FROM honeypot_events WHERE id <= (SELECT MAX(id)-100000 FROM honeypot_events)");
-            update(db, "DELETE FROM honeypot_risk_scores WHERE occurred <= ?", now - reset);
-            update(db, "DELETE FROM honeypot_blocks WHERE state NOT IN " + LIVE + " AND changed < ?", now - blockDays * 86_400L);
-            update(db, "DELETE FROM honeypot_audit_logs WHERE occurred < ?", now - blockDays * 86_400L);
+            update(db, "DELETE FROM web_honeypot_events WHERE occurred < ?", now - eventDays * 86_400L);
+            update(db, "DELETE FROM web_honeypot_events WHERE id <= (SELECT MAX(id)-100000 FROM web_honeypot_events)");
+            update(db, "DELETE FROM web_honeypot_risk_scores WHERE occurred <= ?", now - reset);
+            update(db, "DELETE FROM web_honeypot_blocks WHERE state NOT IN " + LIVE + " AND changed < ?", now - blockDays * 86_400L);
+            update(db, "DELETE FROM web_honeypot_audit_logs WHERE occurred < ?", now - blockDays * 86_400L);
             return null;
         });
     }
