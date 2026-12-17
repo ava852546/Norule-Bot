@@ -38,11 +38,14 @@ jobs:
         run: mvn -B --no-transfer-progress clean package
 
       - name: Verify Runtime Dependency Artifacts
+        id: verify-artifacts
         shell: bash
         run: |
           python3 - <<'PY'
           import hashlib
+          import os
           from pathlib import Path
+          from xml.etree import ElementTree
           from zipfile import ZipFile
 
           target = Path('target')
@@ -56,9 +59,13 @@ jobs:
               name = f'{artifact}-{version}' + (f'-{classifier}' if classifier else '') + f'.{extension}'
               jar = target / 'runtime-libs' / name
               assert hashlib.sha256(jar.read_bytes()).hexdigest() == checksum, name
-          main_jar = target / 'discord-music-bot-1.8.jar'
-          assert main_jar.is_file(), 'Main JAR is missing'
-          
+          project = ElementTree.parse('pom.xml').getroot()
+          artifact_id = project.findtext('{*}artifactId')
+          project_version = project.findtext('{*}version')
+          assert artifact_id and project_version, 'POM must declare artifactId and version'
+          main_jar = target / f'{artifact_id}-{project_version}.jar'
+          assert main_jar.is_file(), f'Main JAR is missing: {main_jar}'
+
           with ZipFile(main_jar) as packaged:
               for source in (manifest, checksums):
                   assert (
@@ -66,12 +73,15 @@ jobs:
                       == source.read_bytes()
                   ), source.name
           print(f'Verified {len(entries)} runtime dependencies and packaged manifests')
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as outputs:
+              outputs.write(f'artifact-name=Norule-Bot-{project_version}\n')
+              outputs.write(f'jar-path={main_jar.as_posix()}\n')
           PY
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: Norule-Bot-1.8
-          path: target/discord-music-bot-1.8.jar
+          name: ${{ steps.verify-artifacts.outputs.artifact-name }}
+          path: ${{ steps.verify-artifacts.outputs.jar-path }}
           if-no-files-found: error
           retention-days: 14

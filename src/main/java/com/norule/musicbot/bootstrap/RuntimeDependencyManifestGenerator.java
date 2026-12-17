@@ -28,11 +28,11 @@ public final class RuntimeDependencyManifestGenerator {
             "^\\s*([^:]+):([^:]+):([^:]+):(?:([^:]+):)?([^:]+):"
                     + "(compile|runtime|provided|system|test):(.+?)(?:\\s+--\\s+module.*)?$");
     private static final Map<String, String> CENTRAL_LIBDAVE_CHECKSUMS = Map.of(
-            "moe.kyokobot.libdave:adapter-jda:0.2.0",
+            "moe.kyokobot.libdave:adapter-jda:0.2.1",
             "d4396348142f75f8a6043d077c130ffa587d6224ef6d947572a9aadf6773b42b",
-            "moe.kyokobot.libdave:api:0.2.0",
+            "moe.kyokobot.libdave:api:0.2.1",
             "50c46b31527378837da11f0d017dabf6abbde9ac6e427cec40a39cba0cdaf78d",
-            "moe.kyokobot.libdave:impl-jni:0.2.0",
+            "moe.kyokobot.libdave:impl-jni:0.2.1",
             "3db8d9a63fc25cf5612a8e0250df3765049867f11853a7ea6aa6e1adaa2c0ce2");
 
     private RuntimeDependencyManifestGenerator() {

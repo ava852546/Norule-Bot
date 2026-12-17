@@ -20,26 +20,23 @@
     "postinstall": "nuxt prepare"
   },
   "dependencies": {
-    "nuxt": "4.6.4",
-    "vue": "3.5.45",
-    "vue-router": "5.4.0"
+    "nuxt": "4.7.1",
+    "vue": "3.5.47",
+    "vue-router": "5.7.2"
   },
   "devDependencies": {
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.5",
     "typescript": "6.0.3",
-    "vite": "^8.3.6",
-    "vitest": "^4.1.12",
-    "vue-tsc": "^3.3.14"
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.3"
   },
   "overrides": {
-    "@vercel/nft@1.11.1": {
-      "glob": {
-        ".": "14.0.2",
-        "minimatch": "11.0.1"
-      }
+    "@mapbox/node-pre-gyp@2.0.3": {
+      "tar": "8.1.9"
     },
     "readdir-glob@3.0.0": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.13"
     }
   }
 }

@@ -150,7 +150,7 @@ class RuntimeDependencyManifestGeneratorTest {
             RuntimeDependencyBootstrap.DependencyArtifact artifact = artifact(
                     checksum.artifactId(), RuntimeRepository.MAVEN_CENTRAL, checksum.central());
             String expected = "https://repo.maven.apache.org/maven2/moe/kyokobot/libdave/"
-                    + checksum.artifactId() + "/0.2.0/" + checksum.artifactId() + "-0.2.0.jar";
+                    + checksum.artifactId() + "/0.2.1/" + checksum.artifactId() + "-0.2.1.jar";
 
             assertEquals(expected, artifact.repository().baseUrl() + "/"
                     + RuntimeDependencyBootstrap.toRelativeArtifactPath(artifact));
@@ -168,7 +168,7 @@ class RuntimeDependencyManifestGeneratorTest {
     private static RuntimeDependencyBootstrap.DependencyArtifact artifact(
             String artifactId, RuntimeRepository repository, String checksum) {
         return new RuntimeDependencyBootstrap.DependencyArtifact(
-                "moe.kyokobot.libdave", artifactId, "0.2.0", "", "jar", repository, checksum);
+                "moe.kyokobot.libdave", artifactId, "0.2.1", "", "jar", repository, checksum);
     }
 
     private record LibdaveChecksum(String artifactId, String central, String previousCentral) {
