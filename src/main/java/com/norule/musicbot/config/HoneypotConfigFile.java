@@ -50,7 +50,7 @@ public final class HoneypotConfigFile {
     }
 
     public HoneypotSettings defaults() throws IOException {
-        return settings(defaultMap());
+        return new HoneypotConfigFile(file, name -> null).settings(defaultMap());
     }
 
     public Path directory() {
@@ -196,17 +196,24 @@ public final class HoneypotConfigFile {
                 || bool(logging, "log-sensitive-headers")) throw invalid();
         var dashboard = section(root, "dashboard");
         if (!bool(dashboard, "owner-only")) throw invalid();
-        String edgeProof = secretReference(string(proxy, "edge-proof"));
-        if (!edgeProof.isEmpty() && !edgeProof.matches("[a-fA-F0-9]{64}")) throw invalid();
-        return new HoneypotSettings(mode, new Proxy(trusted, header, edgeProof), Set.copyOf(rules),
+        String edgeProof = "";
+        boolean invalidEdgeProof;
+        try {
+            edgeProof = secretReference(string(proxy, "edge-proof"));
+            invalidEdgeProof = !edgeProof.isEmpty() && !edgeProof.matches("[a-fA-F0-9]{64}");
+        } catch (IllegalArgumentException invalid) {
+            invalidEdgeProof = true;
+        }
+        return new HoneypotSettings(mode, new Proxy(trusted, header, invalidEdgeProof ? "" : edgeProof, invalidEdgeProof), Set.copyOf(rules),
                 new Scoring(number(scoring, "threshold", 30, 1000), window,
                         number(scoring, "reset-after-seconds", window, 86_400)),
                 new Enforcement(number(enforcement, "ban-duration-seconds", 60, 2_592_000),
                         bool(enforcement, "permanent-ban"), bool(enforcement, "auto-unban"),
                         number(enforcement, "max-blocks-per-minute", 1, 60),
                         number(enforcement, "max-active-blocks", 1, 1000)),
-                new Cloudflare(bool(cloudflare, "enabled"), resolve(string(cloudflare, "api-token"), true),
-                        resolve(string(cloudflare, "zone-id"), false), hosts,
+                new Cloudflare(bool(cloudflare, "enabled"), string(cloudflare, "provider"),
+                        resolve(string(cloudflare, "api-token"), true), resolve(string(cloudflare, "account-id"), false),
+                        string(cloudflare, "list-name"), bool(cloudflare, "auto-create-list"), hosts,
                         number(cloudflare, "timeout-seconds", 1, 30), number(cloudflare, "max-retries", 0, 5)),
                 new Notification(bool(notification, "enabled"), channel, bool(notification, "notify-on-detection"),
                         bool(notification, "notify-on-block"), bool(notification, "notify-on-unblock"),
@@ -226,7 +233,6 @@ public final class HoneypotConfigFile {
         var reference = ENV.matcher(value);
         if (reference.matches()) value = environment.apply(reference.group(1));
         if (value == null || value.isEmpty()) return "";
-        if (!value.matches("[0-9a-f]{32}")) throw invalid();
         return value;
     }
 

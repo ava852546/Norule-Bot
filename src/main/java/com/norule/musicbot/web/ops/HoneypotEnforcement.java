@@ -1,14 +1,17 @@
 package com.norule.musicbot.web.ops;
 
 import com.norule.musicbot.domain.honeypot.HoneypotSettings;
+import com.norule.musicbot.domain.honeypot.HoneypotSettings.Mode;
 import com.norule.musicbot.domain.honeypot.IpNetwork;
+import com.norule.musicbot.domain.honeypot.RequestDetection.Rule;
 import com.norule.musicbot.storage.sqlite.WebHoneypotRepository;
 import com.norule.musicbot.storage.sqlite.WebHoneypotRepository.Block;
 import com.norule.musicbot.storage.sqlite.WebHoneypotRepository.Event;
 import com.norule.musicbot.storage.sqlite.WebHoneypotRepository.Notice;
 import com.norule.musicbot.web.adapter.HoneypotCloudflareClient;
-import com.norule.musicbot.web.adapter.HoneypotCloudflareClient.Ruleset;
-import com.norule.musicbot.web.adapter.HoneypotCloudflareClient.Rule;
+import com.norule.musicbot.web.adapter.HoneypotCloudflareClient.Item;
+import com.norule.musicbot.web.adapter.HoneypotCloudflareClient.Operation;
+import net.dv8tion.jda.api.exceptions.ParsingException;
 
 import java.io.IOException;
 import java.sql.SQLException;
@@ -19,8 +22,10 @@ final class HoneypotEnforcement {
     private final WebHoneypotRepository repository;
     private final HoneypotCloudflareClient client;
     private volatile String health = "CLOUDFLARE_UNCHECKED";
+    private volatile String listHealth = "CLOUDFLARE_UNCHECKED";
     private long retryAt;
     private long nextSync;
+    private String listId = "";
 
     HoneypotEnforcement(WebHoneypotRepository repository, HoneypotCloudflareClient client) {
         this.repository = repository;
@@ -28,15 +33,25 @@ final class HoneypotEnforcement {
     }
 
     String health() { return health; }
+    String listHealth() { return listHealth; }
 
     void changed() {
         health = "CLOUDFLARE_UNCHECKED";
+        listHealth = health;
+        listId = "";
         nextSync = 0;
         // Keep provider-wide Retry-After across reloads.
     }
 
     boolean reserve(HoneypotSettings settings, Event event, String ip, String actor, int seconds, long now)
             throws SQLException {
+        if (settings.mode() != HoneypotSettings.Mode.ENFORCE || !settings.cloudflare().configured()) return false;
+        var address = IpNetwork.literal(ip);
+        if (!IpNetwork.publicAddress(address) || settings.whitelist().stream().anyMatch(network -> network.contains(address))) {
+            return false;
+        }
+        ip = address.getHostAddress();
+        if (event != null && (!event.verified() || !ip.equals(event.ip()))) return false;
         var policy = settings.enforcement();
         if (event == null && seconds != 0 && (seconds < 60 || seconds > 2_592_000)) {
             throw new IllegalArgumentException("INVALID_DURATION");
@@ -45,18 +60,23 @@ final class HoneypotEnforcement {
                 : (seconds == 0 ? 0 : now + seconds);
         if (expires == 0 && !policy.permanent()) throw new IllegalArgumentException("INVALID_DURATION");
         var config = settings.cloudflare();
-        Block block = new Block(UUID.randomUUID().toString().replace("-", ""), ip, config.zone(), "",
-                HoneypotCloudflareClient.expression(ip, config.hosts()), "", event == null ? actor : "automatic",
-                event == null ? "manual" : event.rule(), event == null ? 0 : event.id(), now, expires, now, "pending", 0);
+        Block block = new Block(UUID.randomUUID().toString().replace("-", ""), ip, "", "",
+                scope(settings), "", event == null ? actor : "automatic", event == null ? "manual" : event.rule(),
+                event == null ? 0 : event.id(), now, expires, now, "pending", 0,
+                config.accountId(), config.listName(), "", "", "", 0);
         return repository.reserve(block, policy.perMinute(), policy.maxActive(), now);
     }
 
     boolean requestRemoval(String id, long now) throws SQLException {
         for (Block block : repository.managed()) {
-            if (block.id().equals(id)) {
-                repository.transition(block, "removing", block.remoteId(), 0, 0, now, null);
-                return true;
+            if (!block.id().equals(id) || block.legacy()) continue;
+            if (!block.canRequestRemoval()) return "removing".equals(block.state());
+            if ("pending".equals(block.state())) {
+                mark(block, "cancelled", "", now, null);
+            } else {
+                repository.transition(block, "removing", block.itemId(), 0, 0, now, null);
             }
+            return true;
         }
         return false;
     }
@@ -64,61 +84,84 @@ final class HoneypotEnforcement {
     void probe(HoneypotSettings settings, long now) throws InterruptedException {
         if (now < retryAt) throw new IllegalStateException(health);
         try {
-            client.inspect(settings.cloudflare());
-            health = "OK";
-        } catch (IOException | IllegalArgumentException | net.dv8tion.jda.api.exceptions.ParsingException failure) {
+            inspect(settings, false);
+        } catch (IOException | IllegalArgumentException | ParsingException failure) {
             recordFailure(failure, now, 1);
-            throw new IllegalStateException(health);
         }
+        if (!"READY".equals(health)) throw new IllegalStateException(health);
     }
 
-    void tick(HoneypotSettings settings, boolean canCreate, long now, boolean force)
+    private void inspect(HoneypotSettings settings, boolean allowListCreation) throws IOException, InterruptedException {
+        var config = settings.cloudflare();
+        String status = config.configurationStatus();
+        if (!status.isEmpty()) {
+            listHealth = status;
+            health = status;
+            listId = "";
+            return;
+        }
+        listHealth = "CLOUDFLARE_UNCHECKED";
+        listId = client.findList(config);
+        if (listId.isEmpty() && allowListCreation && config.autoCreateList()) {
+            try {
+                client.createList(config);
+            } catch (HoneypotCloudflareClient.Failure rejected) {
+                if (rejected.status() != 400 && rejected.status() != 409 && rejected.status() != 422) throw rejected;
+                listId = client.findList(config);
+                if (listId.isEmpty()) {
+                    listHealth = "LIST_CREATE_REJECTED";
+                    health = listHealth;
+                    return;
+                }
+            }
+            if (listId.isEmpty()) listId = client.findList(config);
+        }
+        if (listId.isEmpty()) {
+            listHealth = "LIST_NOT_FOUND";
+            health = listHealth;
+            return;
+        }
+        client.checkItems(config, listId);
+        listHealth = "LIST_READY";
+        health = client.wafStatus(config);
+    }
+
+    void tick(HoneypotSettings settings, boolean proxyAndStorageReady, long now, boolean force)
             throws SQLException, InterruptedException {
-        if (!settings.cloudflare().configured() || now < retryAt) return;
-        List<Block> jobs = repository.ready(now, settings.enforcement().autoUnban(), true);
-        if (!force && jobs.isEmpty() && now < nextSync) return;
+        if (now < retryAt) return;
+        var config = settings.cloudflare();
+        boolean allowWrites = proxyAndStorageReady && settings.mode() == Mode.ENFORCE;
         Block job = null;
         try {
-            var config = settings.cloudflare();
-            Ruleset snapshot = client.inspect(config);
-            health = "OK";
-            for (Block block : jobs) {
-                job = block;
-                if (!block.zone().equals(config.zone())) {
-                    mark(block, "ownership_lost", block.remoteId(), now, null);
-                    job = null;
-                    continue;
-                }
-                // Read the current remote state before every write, including retry after an ambiguous response.
-                apply(settings, block, snapshot, canCreate, now);
-                job = null;
-                // Each subsequent operation needs its own fresh snapshot; keep one write per tick.
-                return;
+            boolean sync = force || now >= nextSync;
+            if (sync) {
+                inspect(settings, allowWrites);
+                nextSync = now + 60;
             }
-            nextSync = now + 60;
-            for (Block block : repository.managed()) {
-                if ("active".equals(block.state()) && block.zone().equals(config.zone())) {
-                    job = block;
-                    var owned = find(block, snapshot);
-                    if (owned == null) mark(block, "removed", block.remoteId(), now, notice(settings, block, "unblocked"));
-                    job = null;
-                }
+            if (!"LIST_READY".equals(listHealth)) return;
+            var jobs = repository.ready(now, settings.enforcement().autoUnban(), config.accountId(), config.listName());
+            if (!jobs.isEmpty()) {
+                job = jobs.getFirst();
+                // Resolve the current name-to-ID binding again before touching an item.
+                if (!sync) inspect(settings, false);
+                if ("LIST_READY".equals(listHealth)) apply(settings, job, allowWrites && "READY".equals(health)
+                        && job.attempts() <= config.maxRetries(), now);
+            } else if (sync) {
+                reconcileActive(settings, now);
             }
         } catch (OwnershipChanged mismatch) {
-            if (job != null) mark(job, "ownership_lost", job.remoteId(), now, null);
+            mark(job, "ownership_lost", job.itemId(), now, null);
             health = "CLOUDFLARE_OWNERSHIP";
-            retryAt = now + 60;
-            throw new IllegalStateException(health);
-        } catch (IOException | IllegalArgumentException | net.dv8tion.jda.api.exceptions.ParsingException failure) {
-            int attempts = job == null ? 1 : job.attempts() + 1;
+            nextSync = 0;
+        } catch (IOException | IllegalArgumentException | ParsingException failure) {
+            int attempts = job == null ? 1 : Math.min(100, job.attempts() + 1);
             int status = recordFailure(failure, now, attempts);
+            nextSync = 0;
             if (job != null) {
-                boolean retryable = status == 0 || status == 429 || status >= 500;
-                String state = retryable && attempts <= settings.cloudflare().maxRetries()
-                        ? ("active".equals(job.state()) ? "removing" : job.state()) : "review";
-                repository.transition(job, state, job.remoteId(), attempts, retryAt, now, null);
+                boolean retryable = status == 0 || status == 404 || status == 409 || status == 429 || status >= 500;
+                String state = retryable ? ("active".equals(job.state()) ? "removing" : job.state()) : "review";
+                repository.transition(job, state, job.itemId(), attempts, retryAt, now, null);
             }
-            throw new IllegalStateException(health);
         }
     }
 
@@ -127,83 +170,136 @@ final class HoneypotEnforcement {
         long requested = failure instanceof HoneypotCloudflareClient.Failure response ? response.retryAfter() : 0;
         long delay = Math.max(requested, Math.min(300, 15L << Math.min(attempts - 1, 5)));
         retryAt = now + Math.min(delay, Long.MAX_VALUE - now);
-        health = status == 429 ? "CLOUDFLARE_RATE_LIMIT" : (status == 401 || status == 403
-                ? "CLOUDFLARE_AUTH" : "CLOUDFLARE_UNAVAILABLE");
+        health = switch (status) {
+            case 401, 403 -> "LIST_PERMISSION_DENIED";
+            case 429 -> "CLOUDFLARE_RATE_LIMITED";
+            default -> "CLOUDFLARE_UNAVAILABLE";
+        };
+        if (!"LIST_READY".equals(listHealth) || status == 401 || status == 403) listHealth = health;
         return status;
     }
 
-    private void apply(HoneypotSettings settings, Block block, Ruleset snapshot, boolean canCreate, long now)
+    private void apply(HoneypotSettings settings, Block block, boolean canWrite, long now)
             throws IOException, SQLException, InterruptedException, OwnershipChanged {
-        Rule owned = find(block, snapshot);
         var config = settings.cloudflare();
-        if ("pending".equals(block.state())) {
-            if (owned == null && canCreate && eligible(settings, block, now)) {
-                if (snapshot.rules().stream().anyMatch(rule -> rule.enabled() && "block".equals(rule.action())
-                        && block.expression().equals(rule.expression()))) {
-                    mark(block, "external", "", now, null);
-                    return;
-                }
-                if (block.ruleset().isEmpty()) repository.attachRuleset(block, snapshot.id(), now);
-                client.create(config, snapshot.id(), block.id(), block.expression());
-                owned = find(block, client.inspect(config), snapshot.id());
-                if (owned == null) throw new IOException("CLOUDFLARE_UNCONFIRMED");
+        if (!block.listId().isEmpty() && !block.listId().equals(listId)) throw new OwnershipChanged();
+
+        Operation operation = null;
+        if (!block.operationId().isEmpty()) {
+            try {
+                operation = client.operation(config, block.operationId());
+            } catch (HoneypotCloudflareClient.Failure failure) {
+                if (failure.status() != 404) throw failure;
+                // Cloudflare may no longer know the operation. Reconcile without resubmitting it.
+                operation = Operation.COMPLETED;
             }
-            if (owned == null) {
-                // A temporary degradation must not later replay stale requests.
-                if (!eligible(settings, block, now) || settings.mode() != HoneypotSettings.Mode.ENFORCE) {
-                    mark(block, "cancelled", "", now, null);
-                } else {
-                    repository.transition(block, "pending", "", block.attempts(), now + 15, now, null);
-                }
+            if (operation == Operation.PENDING) {
+                repository.operation(block, block.operationId(), now + 5);
                 return;
             }
-            mark(block, "active", owned.id(), now, notice(settings, block, "blocked"));
+        }
+
+        List<Item> items = client.items(config, listId);
+        Item owned = ownedItem(block, items);
+        var address = IpNetwork.literal(block.ip());
+        boolean covered = items.stream().anyMatch(item -> item != owned && item.network().contains(address));
+        if ("pending".equals(block.state())) {
+            boolean eligible = eligible(settings, block, now);
+            if (owned != null) {
+                if ("READY".equals(health) && eligible) {
+                    mark(block, "active", owned.id(), now, notice(settings, block, "blocked"));
+                } else if (!eligible || settings.mode() != Mode.ENFORCE) {
+                    mark(block, "removing", owned.id(), now, null);
+                } else {
+                    repository.operation(block, block.operationId(), now + 15);
+                }
+            } else if (covered) {
+                mark(block, "external", "", now, null);
+            } else if (operation == Operation.COMPLETED) {
+                throw new IOException("CLOUDFLARE_UNCONFIRMED");
+            } else if (operation == Operation.FAILED) {
+                repository.operation(block, "", now);
+                throw new IOException("CLOUDFLARE_OPERATION_FAILED");
+            } else if (!eligible || settings.mode() != Mode.ENFORCE) {
+                mark(block, block.listId().isEmpty() ? "cancelled" : "review", "", now, null);
+            } else if (canWrite) {
+                if (block.listId().isEmpty()) repository.bindList(block, listId, now);
+                repository.operation(block, client.add(config, listId, block.id(), block.ip()), now + 2);
+            } else {
+                repository.operation(block, "", now + 15);
+            }
             return;
         }
-        if (owned != null) {
-            if (!"removing".equals(block.state())) {
-                repository.transition(block, "removing", owned.id(), 0, 0, now, null);
-            }
-            client.delete(config, snapshot.id(), owned);
-            if (find(block, client.inspect(config)) != null) throw new IOException("CLOUDFLARE_UNCONFIRMED");
+
+        if (owned == null) {
+            Notice notice = covered || block.confirmed() == 0 ? null : notice(settings, block, "unblocked");
+            mark(block, "removed", block.itemId(), now, notice);
+        } else if (operation == Operation.COMPLETED) {
+            throw new IOException("CLOUDFLARE_UNCONFIRMED");
+        } else if (operation == Operation.FAILED) {
+            repository.operation(block, "", now);
+            throw new IOException("CLOUDFLARE_OPERATION_FAILED");
+        } else if (canWrite) {
+            if (!"removing".equals(block.state())) mark(block, "removing", owned.id(), now, null);
+            // The SQLite partial unique index permits only one live reservation per canonical IP.
+            repository.operation(block, client.delete(config, listId, owned.id()), now + 2);
+        } else {
+            repository.operation(block, "", now + 15);
         }
-        mark(block, "removed", block.remoteId().isBlank() && owned != null ? owned.id() : block.remoteId(), now,
-                owned != null || !block.remoteId().isBlank() ? notice(settings, block, "unblocked") : null);
+    }
+
+    private void reconcileActive(HoneypotSettings settings, long now) throws SQLException, IOException, InterruptedException {
+        var config = settings.cloudflare();
+        var active = repository.active(config.accountId(), config.listName());
+        if (active.isEmpty()) return;
+        List<Item> items = client.items(config, listId);
+        for (Block block : active) {
+            try {
+                if (!block.listId().equals(listId)) throw new OwnershipChanged();
+                if (ownedItem(block, items) == null) {
+                    var ip = IpNetwork.literal(block.ip());
+                    boolean covered = items.stream().anyMatch(item -> item.network().contains(ip));
+                    mark(block, "removed", block.itemId(), now, covered ? null : notice(settings, block, "unblocked"));
+                }
+            } catch (OwnershipChanged mismatch) {
+                mark(block, "ownership_lost", block.itemId(), now, null);
+            }
+        }
     }
 
     private static boolean eligible(HoneypotSettings settings, Block block, long now) {
         var ip = IpNetwork.literal(block.ip());
-        boolean enabled = !"automatic".equals(block.source())
-                || settings.rules().contains(com.norule.musicbot.domain.honeypot.RequestDetection.Rule.byId(block.reason()));
+        boolean enabled = !"automatic".equals(block.source()) || settings.rules().contains(Rule.byId(block.reason()));
         return block.created() >= now - 600 && (block.expires() == 0 || block.expires() > now)
                 && enabled && IpNetwork.publicAddress(ip)
                 && settings.whitelist().stream().noneMatch(network -> network.contains(ip))
-                && block.expression().equals(HoneypotCloudflareClient.expression(block.ip(), settings.cloudflare().hosts()));
+                && block.expression().equals(scope(settings));
     }
 
-    private static Rule find(Block block, Ruleset snapshot) throws OwnershipChanged {
-        return find(block, snapshot, block.ruleset());
-    }
-
-    private static Rule find(Block block, Ruleset snapshot, String boundRuleset) throws OwnershipChanged {
-        if (!boundRuleset.isEmpty() && !boundRuleset.equals(snapshot.id())) throw new OwnershipChanged();
-        Rule match = null;
-        for (Rule candidate : snapshot.rules()) {
-            boolean sameRef = candidate.ref().equals("norule-honeypot-" + block.id());
-            boolean sameId = candidate.id().equals(block.remoteId());
-            if (sameRef || sameId) {
-                if (match != null || !candidate.matches(block.id(), block.expression())
-                        || (!block.remoteId().isBlank() && !sameId)) throw new OwnershipChanged();
-                // A local zero-write reservation cannot own any remote object.
-                if (boundRuleset.isEmpty()) throw new OwnershipChanged();
-                match = candidate;
+    private static Item ownedItem(Block block, List<Item> items) throws OwnershipChanged {
+        var canonical = IpNetwork.parse(block.ip()).canonical();
+        String comment = HoneypotCloudflareClient.ownerComment(block.id());
+        Item match = null;
+        for (Item item : items) {
+            boolean sameId = item.id().equals(block.itemId());
+            boolean sameComment = item.comment().equals(comment);
+            if (sameId || sameComment) {
+                if (match != null || block.listId().isEmpty() || !sameComment
+                        || !item.network().canonical().equals(canonical) || (!block.itemId().isEmpty() && !sameId)) {
+                    throw new OwnershipChanged();
+                }
+                match = item;
             }
         }
         return match;
     }
 
-    private void mark(Block block, String state, String remoteId, long now, Notice notice) throws SQLException {
-        repository.transition(block, state, remoteId, 0, 0, now, notice);
+    private static String scope(HoneypotSettings settings) {
+        return String.join(", ", settings.cloudflare().hosts().stream().sorted().toList());
+    }
+
+    private void mark(Block block, String state, String itemId, long now, Notice notice) throws SQLException {
+        repository.transition(block, state, itemId, 0, 0, now, notice);
     }
 
     private static Notice notice(HoneypotSettings settings, Block block, String kind) {
@@ -215,11 +311,8 @@ final class HoneypotEnforcement {
         }
         var rule = "manual".equals(block.reason()) ? null
                 : com.norule.musicbot.domain.honeypot.RequestDetection.Rule.byId(block.reason());
-        // Use the hostname expression's stored scope for a prior configuration's rules.
-        String scope = block.expression().substring("(http.host in {".length(), block.expression().indexOf('}'))
-                .replace("\"", "").replace(" ", ", ");
         return new Notice(0, kind, block.ip(), block.reason(), rule == null ? "" : rule.safePath(),
-                rule == null ? 0 : rule.score(), block.expires(), 0, scope);
+                rule == null ? 0 : rule.score(), block.expires(), 0, block.expression());
     }
 
     private static final class OwnershipChanged extends Exception { }

@@ -14,7 +14,7 @@ type Editable = { mode: string; threshold: number; durationSeconds: number; chan
 type Bucket = { label: string; count: number }
 type Summary = {
   health: {
-    configuredMode: string; effectiveMode: string; reason: string; cloudflare: string
+    configuredMode: string; effectiveMode: string; reason: string; cloudflare: string; cloudflareList: string
     proxyVerified: boolean; discord: string; storage: boolean; dropped: number; lastError: string
   }
   settings?: Editable; whitelist?: string[]; todayEvents?: number; todayBlocks?: number; activeBlocks?: number
@@ -26,7 +26,7 @@ type AttackEvent = {
 }
 type Block = {
   id: string; ip: string; source: string; reason: string; eventId: number; created: number
-  expires: number; state: string; remoteId: string
+  expires: number; state: string; remoteId: string; canRemove: boolean
 }
 type Page<T> = { items: T[]; hasMore: boolean }
 
@@ -205,7 +205,7 @@ onBeforeUnmount(() => lifecycle.abort())
       <dl class="nr-honeypot-status">
         <div><dt>{{ t('configured', 'Configured mode') }}</dt><dd>{{ codeLabel(summary.health.configuredMode) }}</dd></div>
         <div><dt>{{ t('effective', 'Effective mode') }}</dt><dd>{{ codeLabel(summary.health.effectiveMode) }}</dd></div>
-        <div><dt>Cloudflare</dt><dd>{{ codeLabel(summary.health.cloudflare) }}</dd></div>
+        <div><dt>Cloudflare</dt><dd>{{ codeLabel(summary.health.cloudflare) }}<small v-if="summary.health.cloudflareList === 'LIST_READY' && summary.health.cloudflare !== 'READY'"> ? {{ codeLabel(summary.health.cloudflareList) }}</small></dd></div>
         <div><dt>{{ t('proxy', 'Trusted proxy') }}</dt><dd>{{ summary.health.proxyVerified ? t('verified', 'Verified') : t('unverified', 'Unverified') }}</dd></div>
         <div><dt>Discord</dt><dd>{{ codeLabel(summary.health.discord) }}</dd></div>
         <div><dt>{{ t('storage', 'Storage') }}</dt><dd>{{ codeLabel(summary.health.storage ? 'OK' : 'STORAGE_UNAVAILABLE') }}</dd></div>
@@ -297,7 +297,7 @@ onBeforeUnmount(() => lifecycle.abort())
               <td>{{ codeLabel(block.reason) }} <small v-if="block.eventId">#{{ block.eventId }}</small></td>
               <td>{{ formatTime(block.created) }}</td><td>{{ block.expires ? formatTime(block.expires) : t('permanent', 'Permanent') }}</td>
               <td><code>{{ block.remoteId || '—' }}</code></td>
-              <td><button v-if="!['removed', 'cancelled', 'ownership_lost', 'external'].includes(block.state)" class="nr-button is-secondary" type="button" :disabled="busy" @click="pendingRemoval = block">{{ t('unblock', 'Unblock') }}</button></td>
+              <td><button v-if="block.canRemove" class="nr-button is-secondary" type="button" :disabled="busy" @click="pendingRemoval = block">{{ t('unblock', 'Unblock') }}</button></td>
             </tr>
             <tr v-if="!blocks.length"><td colspan="8">{{ t('empty', 'No records') }}</td></tr>
           </tbody>

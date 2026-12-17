@@ -86,7 +86,7 @@ public final class WebHoneypotOps implements AutoCloseable {
 
     public record Observation(HoneypotSettings settings, InetAddress ip, boolean verified, Result result, int status,
                               long occurred, String host) { }
-    public record Health(String configuredMode, String effectiveMode, String reason, String cloudflare,
+    public record Health(String configuredMode, String effectiveMode, String reason, String cloudflare, String cloudflareList,
                          boolean proxyVerified, String discord, boolean storage, long dropped, String lastError) { }
     public record Job(String status, String code) { }
 
@@ -121,7 +121,7 @@ public final class WebHoneypotOps implements AutoCloseable {
     public boolean owner(String user) { return discord.isOwner(user); }
 
     public boolean dashboardEnabled() {
-        return settings == null || settings.dashboard();
+        return settings == null || !configurationError.isEmpty() || settings.dashboard();
     }
 
     public String dashboardHost() {
@@ -164,20 +164,30 @@ public final class WebHoneypotOps implements AutoCloseable {
             else if (detectionErrorAt.get() > now - 60) reason = "DETECTION_ERROR";
             else if (current.proxy().trusted().isEmpty() || current.proxy().edgeProof().isEmpty()
                     || !verified) reason = "PROXY_UNVERIFIED";
-            else if (!scopeReady(current)) reason = "CLOUDFLARE_CONFIG";
-            else if (!"OK".equals(enforcement.health())) reason = enforcement.health();
+            else if (!cloudflareConfig(current).isEmpty()) reason = cloudflareConfig(current);
+            else if (!"READY".equals(enforcement.health())) reason = enforcement.health();
         }
         if (reason.isEmpty() && current != null && current.mode() != Mode.DISABLED && !storageHealthy) {
             reason = "STORAGE_UNAVAILABLE";
         }
         Mode effective = current == null ? Mode.MONITOR : current.mode();
-        if (!configurationError.isEmpty() || (effective == Mode.ENFORCE && !reason.isEmpty())) effective = Mode.MONITOR;
-        return new Health(configuredMode, effective.name().toLowerCase(Locale.ROOT), reason, enforcement.health(),
-                verified, discordState, storageHealthy, dropped.get(), lastError);
+        if (effective == Mode.ENFORCE && !reason.isEmpty()) effective = Mode.MONITOR;
+        String cloudflare = current == null ? "CLOUDFLARE_UNCHECKED" : cloudflareConfig(current);
+        if ("CONFIG_INVALID".equals(configurationError)) cloudflare = "CONFIG_INVALID";
+        return new Health(configuredMode, effective.name().toLowerCase(Locale.ROOT), reason,
+                cloudflare.isEmpty() ? enforcement.health() : cloudflare,
+                cloudflare.isEmpty() ? enforcement.listHealth() : cloudflare, verified, discordState, storageHealthy, dropped.get(), lastError);
     }
 
-    private boolean scopeReady(HoneypotSettings current) {
-        return current.cloudflare().configured() && current.cloudflare().hosts().contains(dashboardHost());
+    private String cloudflareConfig(HoneypotSettings current) {
+        String status = current.cloudflare().configurationStatus();
+        if (!status.isEmpty()) return status;
+        return current.cloudflare().hosts().contains(dashboardHost()) ? "" : "CONFIG_INVALID";
+    }
+
+    private boolean proxyReadyForWrites(HoneypotSettings current, long now) {
+        return configurationError.isEmpty() && storageHealthy && detectionErrorAt.get() <= now - 60
+                && !current.proxy().trusted().isEmpty() && !current.proxy().edgeProof().isEmpty() && health().proxyVerified();
     }
 
     public String submit(String actor, String operation, Map<String, Object> data) {
@@ -216,7 +226,7 @@ public final class WebHoneypotOps implements AutoCloseable {
             if (command != null) run(command, now);
             HoneypotSettings current = settings;
             if (current == null || !storageHealthy) return;
-            if (current.mode() != Mode.DISABLED) {
+            if (current.mode() != Mode.DISABLED || !configurationError.isEmpty()) {
                 checkIntel(current, now);
                 if (current.mode() == Mode.ENFORCE) {
                     String reason = health().reason();
@@ -230,12 +240,10 @@ public final class WebHoneypotOps implements AutoCloseable {
                 drain(current, now);
                 notifications(current, now);
             }
-            if (now >= nextEnforcement && configurationError.isEmpty() && scopeReady(current)) {
+            if (now >= nextEnforcement && configurationError.isEmpty() && cloudflareConfig(current).isEmpty()
+                    && current.mode() != Mode.DISABLED) {
                 nextEnforcement = now + 2;
-                if (current.mode() == Mode.ENFORCE || repository.hasManaged()) {
-                    boolean enforce = "enforce".equals(health().effectiveMode());
-                    runEnforcement(current, enforce, now, false);
-                }
+                enforcement.tick(current, proxyReadyForWrites(current, now), now, false);
             }
         } catch (SQLException unavailable) {
             storageHealthy = false;
@@ -383,7 +391,8 @@ public final class WebHoneypotOps implements AutoCloseable {
             revision = "missing".equals(before) ? file.revision() : before;
         } catch (IOException | RuntimeException invalid) {
             configurationError = "CONFIG_INVALID";
-            if (settings == null || settings.mode() == Mode.DISABLED) settings = file.defaults();
+            lastVerified = null;
+            if (settings == null) settings = file.defaults();
             report("CONFIG_INVALID", now());
         }
     }
@@ -392,7 +401,7 @@ public final class WebHoneypotOps implements AutoCloseable {
         HoneypotSettings previous = settings;
         settings = next;
         configuredMode = next.mode().name().toLowerCase(Locale.ROOT);
-        configurationError = "";
+        configurationError = next.proxy().invalidEdgeProof() ? "EDGE_PROOF_INVALID" : "";
         if (previous == null || !previous.proxy().equals(next.proxy())
                 || !previous.cloudflare().hosts().equals(next.cloudflare().hosts())) {
             lastVerified = null;
@@ -484,10 +493,12 @@ public final class WebHoneypotOps implements AutoCloseable {
                 if (!enforcement.requestRemoval(id, now)) throw new IllegalStateException("BLOCK_NOT_FOUND");
             }
             case "sync" -> {
-                if (!scopeReady(current)) throw new IllegalStateException("CLOUDFLARE_CONFIG");
+                String status = cloudflareConfig(current);
+                if (!configurationError.isEmpty()) throw new IllegalStateException(configurationError);
+                if (!status.isEmpty()) throw new IllegalStateException(status);
                 repository.audit(now, command.actor(), "sync", "");
                 enforcement.tick(current, false, now, true);
-                if (!"OK".equals(enforcement.health())) throw new IllegalStateException(enforcement.health());
+                if (!"READY".equals(enforcement.health())) throw new IllegalStateException(enforcement.health());
             }
             case "test-notification" -> {
                 if (current.mode() == Mode.DISABLED || !current.notification().enabled()
@@ -496,7 +507,9 @@ public final class WebHoneypotOps implements AutoCloseable {
                 repository.notify(new Notice(0, "test", "", "", "", 0, 0, 0, dashboardHost()), now);
             }
             case "test-cloudflare" -> {
-                if (!scopeReady(current)) throw new IllegalStateException("CLOUDFLARE_CONFIG");
+                String status = cloudflareConfig(current);
+                if (!configurationError.isEmpty()) throw new IllegalStateException(configurationError);
+                if (!status.isEmpty()) throw new IllegalStateException(status);
                 repository.audit(now, command.actor(), "test-cloudflare", "");
                 enforcement.probe(current, now);
             }
@@ -514,15 +527,6 @@ public final class WebHoneypotOps implements AutoCloseable {
     private void modeNotice(Mode previous, long now) throws SQLException {
         if (previous != settings.mode() && settings.mode() != Mode.DISABLED) {
             enqueueStatus("mode-changed", settings.mode().name().toLowerCase(Locale.ROOT), now);
-        }
-    }
-
-    private void runEnforcement(HoneypotSettings current, boolean enforce, long now, boolean force)
-            throws SQLException, InterruptedException {
-        try {
-            enforcement.tick(current, enforce, now, force);
-        } catch (IllegalStateException unavailable) {
-            report(enforcement.health(), now);
         }
     }
 

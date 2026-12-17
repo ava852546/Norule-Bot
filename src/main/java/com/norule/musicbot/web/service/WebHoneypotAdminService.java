@@ -24,7 +24,7 @@ public final class WebHoneypotAdminService {
     public DataObject summary(long now) throws SQLException {
         var health = ops.health();
         var state = DataObject.empty().put("configuredMode", health.configuredMode()).put("effectiveMode", health.effectiveMode())
-                .put("reason", health.reason()).put("cloudflare", health.cloudflare()).put("proxyVerified", health.proxyVerified())
+                .put("reason", health.reason()).put("cloudflare", health.cloudflare()).put("cloudflareList", health.cloudflareList()).put("proxyVerified", health.proxyVerified())
                 .put("discord", health.discord()).put("storage", health.storage()).put("dropped", health.dropped())
                 .put("lastError", health.lastError());
         var result = DataObject.empty().put("health", state);
@@ -67,7 +67,8 @@ public final class WebHoneypotAdminService {
     public static DataObject block(Block block) {
         return DataObject.empty().put("id", block.id()).put("ip", block.ip()).put("source", block.source())
                 .put("reason", block.reason()).put("eventId", block.eventId()).put("created", block.created())
-                .put("expires", block.expires()).put("state", block.state()).put("remoteId", block.remoteId())
+                .put("expires", block.expires()).put("state", displayState(block)).put("remoteId", remoteId(block))
+                .put("listId", block.listId()).put("canRemove", block.canRequestRemoval())
                 .put("updated", block.changed());
     }
 
@@ -81,14 +82,23 @@ public final class WebHoneypotAdminService {
     }
 
     public String blockCsv() throws SQLException {
-        StringBuilder csv = new StringBuilder("id,ip,source,reason,event_id,created,expires,state,cloudflare_id\r\n");
+        StringBuilder csv = new StringBuilder("id,ip,source,reason,event_id,created,expires,state,cloudflare_id,list_id,provider\r\n");
         for (Block block : ops.repository().history(EXPORT_LIMIT, 0)) {
             row(csv, block.id(), block.ip(), block.source(), block.reason(), block.eventId(),
                     Instant.ofEpochSecond(block.created()).toString(),
                     block.expires() == 0 ? "" : Instant.ofEpochSecond(block.expires()).toString(),
-                    block.state(), block.remoteId());
+                    displayState(block), remoteId(block), block.listId(), block.legacy() ? "zone-waf" : "account-ip-list");
         }
         return csv.toString();
+    }
+
+    private static String displayState(Block block) {
+        return block.legacy() && List.of("pending", "active", "removing", "review", "ownership_lost").contains(block.state())
+                ? "legacy_review" : block.state();
+    }
+
+    private static String remoteId(Block block) {
+        return block.legacy() ? block.remoteId() : block.itemId();
     }
 
     private static void row(StringBuilder output, Object... fields) {

@@ -33,8 +33,11 @@ honeypot:
     max-active-blocks: 1000
   cloudflare:
     enabled: true
+    provider: account-ip-list
     api-token: "${CF_API_TOKEN}"
-    zone-id: "${CF_ZONE_ID}"
+    account-id: "${CF_ACCOUNT_ID}"
+    list-name: "norule_honeypot"
+    auto-create-list: false
     scope: hostname
     hostnames: []
     timeout-seconds: 10

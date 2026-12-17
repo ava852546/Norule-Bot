@@ -22,7 +22,16 @@ public final class WebHoneypotRepository {
 
     public record Block(String id, String ip, String zone, String ruleset, String expression, String remoteId,
                         String source, String reason, long eventId, long created, long expires, long changed,
-                        String state, int attempts) { }
+                        String state, int attempts, String accountId, String listName, String listId,
+                        String itemId, String operationId, long confirmed) {
+        public boolean legacy() { return accountId.isEmpty(); }
+
+        public boolean canRequestRemoval() {
+            return !legacy() && ("pending".equals(state) && listId.isEmpty()
+                    || !itemId.isEmpty() && ("active".equals(state) || "review".equals(state)
+                            || ("removing".equals(state) && attempts > 0)));
+        }
+    }
 
     public record Notice(long id, String kind, String ip, String rule, String path, int score,
                          long expires, int attempts, String scope) { }
@@ -33,11 +42,29 @@ public final class WebHoneypotRepository {
         this.database = database;
     }
 
-    public void initialize() throws IOException {
+    public void initialize() throws IOException, SQLException {
+        String[] schema;
         try (var input = getClass().getResourceAsStream("/db/honeypot-v1.sql")) {
             if (input == null) throw new IOException("Missing Honeypot schema");
-            database.initializeSchema(new String(input.readAllBytes(), StandardCharsets.UTF_8).split(";"));
+            schema = new String(input.readAllBytes(), StandardCharsets.UTF_8).split(";");
         }
+        database.write(FEATURE, "schema-v2", SqliteDatabase.Priority.CRITICAL, db -> {
+            try (var statement = db.createStatement()) {
+                for (String sql : schema) {
+                    if (!sql.isBlank()) statement.execute(sql);
+                }
+                var columns = new java.util.HashSet<String>();
+                try (var rows = statement.executeQuery("PRAGMA table_info(web_honeypot_blocks)")) {
+                    while (rows.next()) columns.add(rows.getString("name"));
+                }
+                for (String column : List.of("account_id", "list_name", "list_id", "item_id", "operation_id")) {
+                    if (!columns.contains(column)) {
+                        statement.execute("ALTER TABLE web_honeypot_blocks ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''");
+                    }
+                }
+            }
+            return null;
+        });
     }
 
     public Event record(long now, String ip, boolean verified, String method, Rule rule, String safePath, String fingerprint,
@@ -74,10 +101,10 @@ public final class WebHoneypotRepository {
             }
             boolean added = update(db, """
                     INSERT OR IGNORE INTO web_honeypot_blocks
-                    (id,ip,zone,expression,source,reason,event_id,created,expires,changed,state)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,'pending')
-                    """, block.id(), block.ip(), block.zone(), block.expression(), block.source(), block.reason(),
-                    block.eventId() == 0 ? null : block.eventId(), block.created(), block.expires(), now) == 1;
+                    (id,ip,zone,expression,source,reason,event_id,created,expires,changed,account_id,list_name,state)
+                    VALUES (?,?,'',?,?,?,?,?,?,?,?,?,'pending')
+                    """, block.id(), block.ip(), block.expression(), block.source(), block.reason(),
+                    block.eventId() == 0 ? null : block.eventId(), block.created(), block.expires(), now, block.accountId(), block.listName()) == 1;
             if (added && block.eventId() != 0) {
                 update(db, "UPDATE web_honeypot_events SET action='pending' WHERE id=?", block.eventId());
             }
@@ -85,17 +112,24 @@ public final class WebHoneypotRepository {
         });
     }
 
-    public void attachRuleset(Block block, String ruleset, long now) throws SQLException {
-        write("block-ruleset", "UPDATE web_honeypot_blocks SET ruleset=?, changed=? WHERE id=?", ruleset, now, block.id());
+    public void bindList(Block block, String listId, long now) throws SQLException {
+        write("block-bind-list", "UPDATE web_honeypot_blocks SET list_id=?, changed=? WHERE id=?", listId, now, block.id());
     }
 
-    public void transition(Block block, String state, String remoteId, int attempts, long retryAt, long now,
+    public void operation(Block block, String operationId, long retryAt) throws SQLException {
+        write("block-operation", "UPDATE web_honeypot_blocks SET operation_id=?,retry_at=? WHERE id=?",
+                operationId, retryAt, block.id());
+    }
+
+    public void transition(Block block, String state, String itemId, int attempts, long retryAt, long now,
                            Notice notice) throws SQLException {
         database.write(FEATURE, "block-state", SqliteDatabase.Priority.NORMAL, db -> {
             update(db, """
-                    UPDATE web_honeypot_blocks SET state=?,remote_id=?,attempts=?,retry_at=?,changed=?,
+                    UPDATE web_honeypot_blocks SET state=?,item_id=?,attempts=?,retry_at=?,changed=?,
+                        operation_id=CASE WHEN ? AND NOT (state='pending' AND ?='removing') THEN operation_id ELSE '' END,
                         confirmed=CASE WHEN ?='active' AND confirmed=0 THEN ? ELSE confirmed END WHERE id=?
-                    """, state, remoteId, attempts, retryAt, now, state, now, block.id());
+                    """, state, itemId, attempts, retryAt, now,
+                    "pending".equals(state) || "removing".equals(state) || "review".equals(state), state, state, now, block.id());
             if (block.eventId() != 0) {
                 update(db, "UPDATE web_honeypot_events SET action=? WHERE id=?", state, block.eventId());
             }
@@ -120,12 +154,6 @@ public final class WebHoneypotRepository {
         }
     }
 
-    public boolean hasManaged() throws SQLException {
-        try (var db = database.open()) {
-            return scalar(db, "SELECT EXISTS(SELECT 1 FROM web_honeypot_blocks WHERE state IN " + LIVE + ")") == 1;
-        }
-    }
-
     public List<Block> managed() throws SQLException {
         return blocks("WHERE state IN " + LIVE, "ORDER BY retry_at, created LIMIT 1000");
     }
@@ -143,18 +171,26 @@ public final class WebHoneypotRepository {
                         rows.getString("ruleset"), rows.getString("expression"), rows.getString("remote_id"),
                         rows.getString("source"), rows.getString("reason"), rows.getLong("event_id"),
                         rows.getLong("created"), rows.getLong("expires"), rows.getLong("changed"),
-                        rows.getString("state"), rows.getInt("attempts")));
+                        rows.getString("state"), rows.getInt("attempts"), rows.getString("account_id"),
+                        rows.getString("list_name"), rows.getString("list_id"), rows.getString("item_id"),
+                        rows.getString("operation_id"), rows.getLong("confirmed")));
             }
             return blocks;
         }
     }
 
-    public List<Block> ready(long now, boolean autoUnban, boolean includePending) throws SQLException {
+    public List<Block> ready(long now, boolean autoUnban, String accountId, String listName) throws SQLException {
         return blocks("""
-                WHERE retry_at<=? AND ((state='pending' AND ?) OR state='removing'
-                    OR (state='active' AND ? AND expires<>0 AND expires<=?))
-                """, "ORDER BY CASE state WHEN 'pending' THEN 1 ELSE 0 END,created LIMIT 4",
-                now, includePending, autoUnban, now);
+                WHERE id=(SELECT id FROM web_honeypot_blocks
+                    WHERE account_id=? AND list_name=? AND (state IN ('pending','removing')
+                        OR (state='active' AND ? AND expires<>0 AND expires<=?))
+                    ORDER BY (operation_id<>'' AND attempts=0) DESC, retry_at, created LIMIT 1)
+                    AND retry_at<=?
+                """, "", accountId, listName, autoUnban, now, now);
+    }
+
+    public List<Block> active(String accountId, String listName) throws SQLException {
+        return blocks("WHERE account_id=? AND list_name=? AND state='active'", "ORDER BY created", accountId, listName);
     }
 
     public List<Event> events(long from, long to, String ip, String rule, int limit, int offset) throws SQLException {

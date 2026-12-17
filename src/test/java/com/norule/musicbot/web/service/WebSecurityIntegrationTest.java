@@ -15,6 +15,8 @@ import com.norule.musicbot.web.ops.WebHoneypotOps;
 import com.norule.musicbot.web.session.WebSessionManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.ApplicationInfo;
 import net.dv8tion.jda.api.entities.User;
@@ -113,8 +115,9 @@ class WebSecurityIntegrationTest {
         }
     }
 
-    @Test
-    void securityCenterRequiresTheApplicationOwnerSessionAndPostCsrf(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void securityCenterRequiresTheApplicationOwnerSessionAndPostCsrf(boolean invalidProof, @TempDir Path directory) throws Exception {
         var appOwner = proxy(User.class, (self, method, args) -> "123");
         var application = proxy(ApplicationInfo.class, (self, method, args) ->
                 "getOwner".equals(method.getName()) ? appOwner : null);
@@ -130,7 +133,8 @@ class WebSecurityIntegrationTest {
         var jda = proxy(JDA.class, (self, method, args) -> "retrieveApplicationInfo".equals(method.getName()) ? action : null);
         var repository = new WebHoneypotRepository(new SqliteDatabase(directory.resolve("shared.db")));
         var web = newOwner();
-        try (var ops = new WebHoneypotOps(new HoneypotConfigFile(directory.resolve("honeypot.yml")), repository,
+        try (var ops = new WebHoneypotOps(new HoneypotConfigFile(directory.resolve("honeypot.yml"),
+                name -> invalidProof && "NORULE_HONEYPOT_EDGE_PROOF".equals(name) ? "invalid-proof" : null), repository,
                 new WebHoneypotDiscord(jda, () -> null, () -> "en"), () -> "https://dash.example.com")) {
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
             while ((!ops.health().storage() || !ops.owner("123")) && System.nanoTime() < deadline) Thread.sleep(10);
@@ -153,7 +157,15 @@ class WebSecurityIntegrationTest {
             controller.handle(ownerGet);
             assertEquals(200, ownerGet.responseCode());
             var summary = DataObject.fromJson(ownerGet.responseBodyUtf8());
-            assertEquals("monitor", summary.getObject("health").getString("configuredMode"));
+            var health = summary.getObject("health");
+            assertEquals("monitor", health.getString("configuredMode"));
+            assertEquals("monitor", health.getString("effectiveMode"));
+            assertEquals(invalidProof ? "EDGE_PROOF_INVALID" : "", health.getString("reason"));
+            assertEquals("TOKEN_MISSING", health.getString("cloudflare"));
+            var access = new TestHttpExchange("GET", path + "?view=access", null).header("Cookie", "norule_session=owner");
+            controller.handle(access);
+            assertEquals(200, access.responseCode());
+            assertTrue(DataObject.fromJson(access.responseBodyUtf8()).getBoolean("allowed"));
             assertEquals(1, summary.getArray("trend24h").length());
             var events = new TestHttpExchange("GET", path + "?view=events", null).header("Cookie", "norule_session=owner");
             controller.handle(events);

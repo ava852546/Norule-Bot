@@ -33,10 +33,12 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class HoneypotEnforcementTest {
-    private static final String ZONE = "a".repeat(32);
+    private static final String ACCOUNT = "a".repeat(32);
+    private static final String ZONE = "f".repeat(32);
     private static final String RULESET = "b".repeat(32);
     private static final String MANAGED_RULE = "c".repeat(32);
     private static final String FOREIGN_RULE = "d".repeat(32);
+    private static final String OPERATION = "e".repeat(32);
     private static final String IP = "9.9.9.9";
     private static final long NOW = 1_800_000_000L;
 
@@ -50,70 +52,235 @@ class HoneypotEnforcementTest {
     }
 
     @Test
-    void monitorScoresAndDeduplicatesWithoutCreatingCloudflareRules() throws Exception {
+    void monitorScoresAndNeverWritesEvenWithAutomaticListCreation() throws Exception {
         var transport = new FakeCloudflare();
+        transport.listExists = false;
         var worker = worker(transport);
-        Scoring scoring = new Scoring(30, 600, 1800);
-        var low = repository.record(NOW, IP, true, "GET", Rule.ADMIN, "/admin", "one", scoring, false, true, false);
+        var settings = settings(Mode.MONITOR, true);
+        var low = repository.record(NOW, IP, true, "GET", Rule.ADMIN, "/admin", "one", settings.scoring(),
+                false, true, false);
+        var repeat = repository.record(NOW + 1, IP, true, "GET", Rule.ADMIN, "/admin", "one", settings.scoring(),
+                false, true, false);
+        var high = repository.record(NOW + 2, IP, true, "GET", Rule.SENSITIVE, "/.env", "two", settings.scoring(),
+                false, true, false);
         assertEquals("recorded", low.action());
-        var repeat = repository.record(NOW + 1, IP, true, "GET", Rule.ADMIN, "/admin", "one", scoring, false, true, false);
         assertEquals(0, repeat.score());
-        var high = repository.record(NOW + 2, IP, true, "GET", Rule.SENSITIVE, "/.env", "two", scoring, false, true, false);
         assertEquals("would-block", high.action());
-        assertEquals(130, high.total());
-        worker.tick(settings(Mode.MONITOR), false, NOW + 2, true);
+        assertFalse(worker.reserve(settings, null, IP, "owner", 60, NOW));
+        worker.tick(settings, true, NOW, true);
+        assertEquals("LIST_NOT_FOUND", worker.health());
+        assertEquals(0, transport.listPosts);
         assertEquals(0, transport.posts);
         assertTrue(repository.managed().isEmpty());
     }
 
     @Test
-    void recoversAnAmbiguousCreateAfterRestartAndOnlyDeletesOwnExpiredRule() throws Exception {
+    void verifiesAsyncAddAndExpiryAndOnlyNotifiesAfterConfirmation() throws Exception {
         var transport = new FakeCloudflare();
         var worker = worker(transport);
         var settings = settings(Mode.ENFORCE);
         assertTrue(worker.reserve(settings, null, IP, "owner", 60, NOW));
-        assertFalse(worker.reserve(settings, null, IP, "owner", 60, NOW));
-        transport.loseCreateReply = true;
-        assertThrows(IllegalStateException.class, () -> worker.tick(settings, true, NOW, false));
-        assertEquals("pending", repository.managed().getFirst().state());
-
-        var restarted = worker(transport);
-        restarted.tick(settings, true, NOW + 16, false);
+        assertFalse(worker.reserve(settings, null, "::ffff:9.9.9.9", "owner", 60, NOW));
+        worker.tick(settings, true, NOW, false);
+        assertEquals("pending", state());
+        assertEquals(OPERATION, repository.managed().getFirst().operationId());
+        assertNull(repository.nextNotice(NOW));
+        worker.tick(settings, true, NOW + 2, false);
+        assertEquals("pending", state());
+        transport.complete();
+        worker(transport).tick(settings, true, NOW + 7, false);
+        assertEquals("active", state());
         var active = repository.managed().getFirst();
-        assertEquals("active", active.state());
-        assertEquals(MANAGED_RULE, active.remoteId());
+        assertEquals(MANAGED_RULE, active.itemId());
+        assertEquals(RULESET, active.listId());
+        assertEquals("", active.remoteId());
         assertEquals(1, transport.posts);
-        assertTrue(active.expression().contains("http.host in {\"dash.example.com\"}"));
-        assertNotNull(repository.nextNotice(NOW + 16));
+        var blocked = repository.nextNotice(NOW + 7);
+        assertEquals("blocked", blocked.kind());
+        repository.finishNotice(blocked, true, 0);
 
-        restarted.tick(settings(Mode.MONITOR), false, NOW + 61, false);
+        worker.tick(settings(Mode.MONITOR), true, NOW + 61, false);
+        assertTrue(transport.deleted.isEmpty());
+        assertEquals("active", state());
+        worker.tick(settings, true, NOW + 77, false);
         assertEquals(List.of(MANAGED_RULE), transport.deleted);
-        assertEquals("removed", repository.history(10, 0).getFirst().state());
-        assertTrue(transport.remote.stream().anyMatch(rule -> FOREIGN_RULE.equals(rule.getString("id"))));
+        assertEquals("removing", state());
+        assertNull(repository.nextNotice(NOW + 77));
+        transport.complete();
+        worker.tick(settings, true, NOW + 79, false);
+        assertEquals("removed", state());
+        assertEquals("unblocked", repository.nextNotice(NOW + 79).kind());
+        assertEquals(List.of(FOREIGN_RULE), transport.remote.stream().map(item -> item.getString("id")).toList());
     }
 
     @Test
-    void honorsRateLimitAndRefusesDeletionAfterAnExternalRuleEdit() throws Exception {
+    void recoversLostAddAndDeleteResponsesWithoutRepeatingWrites() throws Exception {
+        var transport = new FakeCloudflare();
+        var worker = worker(transport);
+        var settings = settings(Mode.ENFORCE);
+        assertTrue(worker.reserve(settings, null, IP, "owner", 120, NOW));
+        transport.loseReply = true;
+        worker.tick(settings, true, NOW, false);
+        assertEquals("pending", state());
+        assertNull(repository.nextNotice(NOW));
+        var restarted = worker(transport);
+        restarted.tick(settings, true, NOW + 15, false);
+        assertEquals("active", state());
+        assertEquals(1, transport.posts);
+        var block = repository.managed().getFirst();
+        assertTrue(restarted.requestRemoval(block.id(), NOW + 16));
+        transport.loseReply = true;
+        restarted.tick(settings, true, NOW + 16, false);
+        assertEquals("removing", state());
+        worker(transport).tick(settings, true, NOW + 32, false);
+        assertEquals("removed", state());
+        assertEquals(List.of(MANAGED_RULE), transport.deleted);
+    }
+
+    @Test
+    void honorsRetryAfterAndRetriesServerErrorsAfterReadingTheList() throws Exception {
+        var transport = new FakeCloudflare();
+        var worker = worker(transport);
+        var settings = settings(Mode.ENFORCE);
+        assertTrue(worker.reserve(settings, null, IP, "owner", 600, NOW));
+        transport.rejectNextWrite = 429;
+        worker.tick(settings, true, NOW, false);
+        assertEquals("CLOUDFLARE_RATE_LIMITED", worker.health());
+        worker.tick(settings, true, NOW + 119, false);
+        assertEquals(1, transport.posts);
+        transport.rejectNextWrite = 500;
+        worker.tick(settings, true, NOW + 120, false);
+        assertEquals("CLOUDFLARE_UNAVAILABLE", worker.health());
+        worker.tick(settings, true, NOW + 149, false);
+        assertEquals(2, transport.posts);
+        int reads = transport.fullReads;
+        worker.tick(settings, true, NOW + 150, false);
+        assertTrue(transport.fullReads > reads);
+        assertEquals(3, transport.posts);
+        assertEquals("pending", state());
+        transport.complete();
+        worker.tick(settings, true, NOW + 152, false);
+        assertEquals("active", state());
+    }
+
+    @Test
+    void existingIpOnLaterPageStaysExternal() throws Exception {
+        var transport = new FakeCloudflare();
+        transport.remote.add(DataObject.empty().put("id", MANAGED_RULE).put("ip", "9.9.9.0/24")
+                .put("comment", "another system"));
+        var worker = worker(transport);
+        assertTrue(worker.reserve(settings(Mode.ENFORCE), null, IP, "owner", 60, NOW));
+        worker.tick(settings(Mode.ENFORCE), true, NOW, false);
+        assertEquals("external", state());
+        assertEquals(0, transport.posts);
+        assertFalse(worker.requestRemoval(repository.history(1, 0).getFirst().id(), NOW + 1));
+        assertTrue(transport.deleted.isEmpty());
+        assertNull(repository.nextNotice(NOW));
+    }
+
+    @Test
+    void changedOwnershipPreventsDeletion() throws Exception {
         var transport = new FakeCloudflare();
         var worker = worker(transport);
         var settings = settings(Mode.ENFORCE);
         assertTrue(worker.reserve(settings, null, IP, "owner", 60, NOW));
-        transport.limitNext = true;
-        assertThrows(IllegalStateException.class, () -> worker.tick(settings, true, NOW, false));
-        worker.tick(settings, true, NOW + 119, false);
-        assertEquals(0, transport.posts);
-        worker.tick(settings, true, NOW + 120, false);
-        assertEquals("cancelled", repository.history(10, 0).getFirst().state());
-
-        worker.reserve(settings, null, IP, "owner", 120, NOW + 121);
-        worker.tick(settings, true, NOW + 121, false);
-        var managed = repository.managed().getFirst();
-        transport.remote.stream().filter(rule -> MANAGED_RULE.equals(rule.getString("id"))).findFirst()
-                .orElseThrow().put("expression", "http.host eq \"other.example.com\"");
-        assertTrue(worker.requestRemoval(managed.id(), NOW + 122));
-        assertThrows(IllegalStateException.class, () -> worker.tick(settings, false, NOW + 122, false));
+        worker.tick(settings, true, NOW, false);
+        transport.complete();
+        worker.tick(settings, true, NOW + 2, false);
+        assertEquals("active", state());
+        transport.remote.getLast().put("comment", "another system");
+        assertTrue(worker.requestRemoval(repository.managed().getFirst().id(), NOW + 3));
+        worker.tick(settings, true, NOW + 3, false);
+        assertEquals("ownership_lost", state());
         assertTrue(transport.deleted.isEmpty());
-        assertEquals("ownership_lost", repository.managed().getFirst().state());
+    }
+
+    @Test
+    void listReadinessAndWafVerificationGateWrites() throws Exception {
+        var transport = new FakeCloudflare();
+        var worker = worker(transport);
+        var settings = settings(Mode.ENFORCE, true);
+        transport.listExists = false;
+        worker.tick(settings, false, NOW, true);
+        assertEquals("LIST_NOT_FOUND", worker.health());
+        assertEquals(0, transport.listPosts);
+        transport.wafStatus = 403;
+        worker.tick(settings, true, NOW + 1, true);
+        assertEquals("LIST_READY", worker.listHealth());
+        assertEquals("WAF_RULE_UNVERIFIED", worker.health());
+        assertEquals(1, transport.listPosts);
+
+        assertTrue(worker.reserve(settings, null, IP, "owner", 120, NOW));
+        worker.tick(settings, true, NOW + 2, true);
+        assertEquals(0, transport.posts);
+        transport.wafStatus = 404;
+        worker.tick(settings, true, NOW + 3, true);
+        assertEquals("WAF_RULE_MISSING", worker.health());
+        transport.wafStatus = 200;
+        worker.tick(settings, true, NOW + 18, true);
+        assertEquals("READY", worker.health());
+        assertEquals(1, transport.posts);
+    }
+
+    @Test
+    void reportsMissingCredentialsAndListPermissionFailure() throws Exception {
+        var transport = new FakeCloudflare();
+        var worker = worker(transport);
+        assertEquals("CONFIG_INVALID", new Cloudflare(true, "account-ip-list", "mock", "bad",
+                "norule_honeypot", false, List.of("dash.example.com"), 5, 3).configurationStatus());
+        assertEquals("ACCOUNT_ID_MISSING", new Cloudflare(true, "account-ip-list", "mock", "",
+                "norule_honeypot", false, List.of("dash.example.com"), 5, 3).configurationStatus());
+        assertEquals("TOKEN_MISSING", new Cloudflare(true, "account-ip-list", "", ACCOUNT,
+                "norule_honeypot", false, List.of("dash.example.com"), 5, 3).configurationStatus());
+        transport.listStatus = 403;
+        worker.tick(settings(Mode.ENFORCE), true, NOW, true);
+        assertEquals("LIST_PERMISSION_DENIED", worker.health());
+        assertEquals(0, transport.posts);
+    }
+
+    @Test
+    void migratesLegacyRowsOnSharedDatabaseAndLeavesDiscordDataAndOutboxIntact() throws Exception {
+        var database = new SqliteDatabase(directory.resolve("legacy.db"));
+        var discord = new com.norule.musicbot.storage.sqlite.HoneypotSqliteRepository(database);
+        discord.appendTriggerEvent(123, 456, 789, "123", "recorded", 0, false, "", NOW * 1000);
+        try (var stream = getClass().getResourceAsStream("/db/honeypot-v1.sql")) {
+            database.initializeSchema(new String(stream.readAllBytes(), StandardCharsets.UTF_8).split(";"));
+        }
+        database.write("test", "seed-v1", SqliteDatabase.Priority.NORMAL, connection -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                        INSERT INTO web_honeypot_blocks(id,ip,zone,ruleset,expression,remote_id,source,reason,created,expires,changed,state)
+                        VALUES ('legacy','9.9.9.9','zone','ruleset','expr','old-rule','owner','manual',1,2,1,'active')
+                        """);
+                statement.executeUpdate("""
+                        INSERT INTO web_honeypot_notification_jobs(kind,ip,rule,path,score,expires,due,scope)
+                        VALUES ('blocked','9.9.9.9','manual','',0,2,1,'dash.example.com')
+                        """);
+            }
+            return null;
+        });
+        repository = new WebHoneypotRepository(database);
+        repository.initialize();
+        repository.initialize();
+        var transport = new FakeCloudflare();
+        var worker = worker(transport);
+        worker.tick(settings(Mode.ENFORCE), true, NOW, true);
+        assertFalse(worker.requestRemoval("legacy", NOW));
+        assertEquals("old-rule", repository.managed().getFirst().remoteId());
+        assertEquals("", repository.managed().getFirst().itemId());
+        assertEquals("blocked", repository.nextNotice(NOW).kind());
+        assertTrue(transport.deleted.isEmpty());
+        try (var connection = database.open(); var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT guild_id,user_id FROM honeypot_events")) {
+            assertTrue(rows.next());
+            assertEquals(123, rows.getLong("guild_id"));
+            assertEquals(456, rows.getLong("user_id"));
+            assertFalse(rows.next());
+        }
+    }
+
+    private String state() throws Exception {
+        return repository.history(1, 0).getFirst().state();
     }
 
     private HoneypotEnforcement worker(FakeCloudflare transport) {
@@ -121,44 +288,113 @@ class HoneypotEnforcementTest {
     }
 
     private static HoneypotSettings settings(Mode mode) {
+        return settings(mode, false);
+    }
+
+    private static HoneypotSettings settings(Mode mode, boolean autoCreate) {
         return new HoneypotSettings(mode, new Proxy(List.of(), "X-Forwarded-For", ""), EnumSet.allOf(Rule.class),
                 new Scoring(100, 600, 1800), new Enforcement(60, false, true, 5, 25),
-                new Cloudflare(true, "mock", ZONE, List.of("dash.example.com"), 5, 3),
+                new Cloudflare(true, "account-ip-list", "mock", ACCOUNT, "norule_honeypot", autoCreate,
+                        List.of("dash.example.com"), 5, 3),
                 new Notification(true, "123", false, true, true, true, 30), List.of(), 90, 365, true, true, false);
     }
 
     private static final class FakeCloudflare {
         final List<DataObject> remote = new ArrayList<>(List.of(DataObject.empty().put("id", FOREIGN_RULE)
-                .put("ref", "other-system").put("action", "block").put("expression", "ip.src eq 8.8.8.8")));
+                .put("ip", "8.8.8.8").put("comment", "other-system")));
         final List<String> deleted = new ArrayList<>();
         int posts;
-        boolean loseCreateReply;
-        boolean limitNext;
+        int listPosts;
+        int fullReads;
+        int rejectNextWrite;
+        int wafStatus = 200;
+        int listStatus = 200;
+        boolean loseReply;
+        boolean listExists = true;
+        Runnable outstanding;
+
+        void complete() {
+            outstanding.run();
+            outstanding = null;
+        }
 
         HttpResponse<byte[]> send(HttpRequest request) throws IOException, InterruptedException {
-            if (limitNext) {
-                limitNext = false;
-                return new Reply(request, 429, new byte[0], HttpHeaders.of(Map.of("Retry-After", List.of("120")), (k, v) -> true));
-            }
-            switch (request.method()) {
-                case "POST" -> {
-                    posts++;
-                    var body = DataObject.fromJson(readBody(request));
-                    remote.add(body.put("id", MANAGED_RULE));
-                    if (loseCreateReply) throw new IOException("response lost");
+            String path = request.uri().getPath();
+            String query = request.uri().getRawQuery();
+            String method = request.method();
+            Object result;
+            var envelope = DataObject.empty().put("success", true);
+            if (path.endsWith("/rules/lists")) {
+                if (listStatus != 200) return rejected(request, listStatus);
+                var list = DataObject.empty().put("id", RULESET).put("kind", "ip").put("name", "norule_honeypot");
+                if ("POST".equals(method)) {
+                    assertEquals("ip", DataObject.fromJson(readBody(request)).getString("kind"));
+                    listPosts++;
+                    listExists = true;
+                    result = list;
+                } else {
+                    assertTrue(path.contains("/accounts/" + ACCOUNT));
+                    result = listExists ? List.of(list.toMap()) : List.of();
                 }
-                case "DELETE" -> {
-                    String id = request.uri().getPath().substring(request.uri().getPath().lastIndexOf('/') + 1);
-                    deleted.add(id);
-                    remote.removeIf(rule -> rule.getString("id").equals(id));
+            } else if (path.endsWith("/zones")) {
+                assertTrue(query.contains("account.id=" + ACCOUNT));
+                result = List.of(Map.of("id", ZONE, "name", "example.com", "status", "active"));
+                envelope.put("result_info", Map.of("total_pages", 1));
+            } else if (path.endsWith("/entrypoint")) {
+                assertEquals("GET", method);
+                assertTrue(path.contains("/zones/" + ZONE + "/"));
+                if (wafStatus != 200) return rejected(request, wafStatus);
+                result = Map.of("kind", "zone", "phase", "http_request_firewall_custom", "rules",
+                        List.of(Map.of("action", "block",
+                                "expression", "(ip.src in $norule_honeypot and http.host eq \"dash.example.com\")")));
+            } else if (path.endsWith("/bulk_operations/" + OPERATION)) {
+                result = Map.of("id", OPERATION, "status", outstanding == null ? "completed" : "running");
+            } else {
+                assertTrue(path.endsWith("/rules/lists/" + RULESET + "/items"));
+                switch (method) {
+                    case "GET" -> {
+                        if (query.contains("per_page=500")) fullReads++;
+                        if (!query.contains("cursor=") && remote.size() > 1) {
+                            envelope.put("result_info", Map.of("cursors", Map.of("after", "next+/=")));
+                            result = List.of(remote.getFirst().toMap());
+                        } else {
+                            result = remote.stream().skip(query.contains("cursor=") ? 1 : 0).map(DataObject::toMap).toList();
+                        }
+                    }
+                    case "POST" -> {
+                        posts++;
+                        if (rejectNextWrite != 0) {
+                            int status = rejectNextWrite;
+                            rejectNextWrite = 0;
+                            return rejected(request, status);
+                        }
+                        var item = net.dv8tion.jda.api.utils.data.DataArray.fromJson(readBody(request)).getObject(0);
+                        assertTrue(item.getString("comment").startsWith("norule-honeypot-"));
+                        outstanding = () -> remote.add(item.put("id", MANAGED_RULE));
+                        result = Map.of("operation_id", OPERATION);
+                    }
+                    case "DELETE" -> {
+                        String id = DataObject.fromJson(readBody(request)).getArray("items").getObject(0).getString("id");
+                        deleted.add(id);
+                        outstanding = () -> remote.removeIf(item -> id.equals(item.getString("id")));
+                        result = Map.of("operation_id", OPERATION);
+                    }
+                    default -> throw new AssertionError(method);
                 }
-                default -> { }
+                if (loseReply && !"GET".equals(method)) {
+                    loseReply = false;
+                    complete();
+                    throw new java.net.http.HttpTimeoutException("response lost");
+                }
             }
-            DataObject result = DataObject.empty().put("kind", "zone").put("phase", "http_request_firewall_custom")
-                    .put("id", RULESET).put("rules", remote.stream().map(DataObject::toMap).toList());
-            byte[] body = DataObject.empty().put("success", true).put("result", result)
-                    .toString().getBytes(StandardCharsets.UTF_8);
-            return new Reply(request, 200, body, HttpHeaders.of(Map.of(), (k, v) -> true));
+            envelope.put("result", result);
+            return new Reply(request, 200, envelope.toString().getBytes(StandardCharsets.UTF_8),
+                    HttpHeaders.of(Map.of(), (k, v) -> true));
+        }
+
+        private static Reply rejected(HttpRequest request, int status) {
+            return new Reply(request, status, new byte[0],
+                    HttpHeaders.of(status == 429 ? Map.of("Retry-After", List.of("120")) : Map.of(), (k, v) -> true));
         }
 
         private static String readBody(HttpRequest request) throws IOException, InterruptedException {
