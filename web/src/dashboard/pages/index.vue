@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDashboardRefresh } from '../composables/useDashboardRefresh'
+import { dashboardApi } from '../composables/useDashboardApi'
 import type { DashboardTab } from '../types/dashboard'
 import { useDashboard } from '../composables/useDashboard'
 import GeneralSettings from '../components/tabs/GeneralSettings.vue'
@@ -14,9 +15,29 @@ import TicketSettings from '../components/tabs/TicketSettings.vue'
 import SelfRoleSettings from '../components/tabs/SelfRoleSettings.vue'
 import GuildActivity from '../components/tabs/GuildActivity.vue'
 import Leveling from '../components/tabs/Leveling.vue'
+import DashboardHoneypot from '../components/DashboardHoneypot.vue'
 
 const dashboard = useDashboard()
 const loginUrl = ref('/auth/login')
+const securityAvailable = ref(false)
+const securityOpen = ref(false)
+const securityOwner = computed(() => dashboard.state.authenticated ? dashboard.state.user?.id : undefined)
+watch(securityOwner, (id, _, onCleanup) => {
+  securityAvailable.value = false
+  securityOpen.value = false
+  if (!id) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  void dashboardApi<{ allowed: boolean }>('/api/security/honeypot?view=access', { signal: controller.signal })
+    .then((result) => { if (!controller.signal.aborted) securityAvailable.value = result.allowed })
+    .catch(() => {})
+})
+
+function openSecurity() {
+  if (!securityAvailable.value) return
+  securityOpen.value = true
+  dashboard.state.sidebarOpen = false
+}
 
 const components = {
   general: GeneralSettings,
@@ -153,11 +174,13 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-else>
-      <DashboardSidebar />
+      <DashboardSidebar :security-available="securityAvailable" :security-open="securityOpen"
+        @open-security="openSecurity" @close-security="securityOpen = false" />
       <div class="nr-workspace">
         <DashboardTopbar />
         <main class="nr-content">
-          <template v-if="dashboard.manageableGuilds.value.length && dashboard.state.selectedGuildId">
+          <DashboardHoneypot v-if="securityOpen && securityAvailable" />
+          <template v-else-if="dashboard.manageableGuilds.value.length && dashboard.state.selectedGuildId">
             <header class="nr-page-head">
               <span class="nr-page-code">{{ dashboard.state.atHome ? '00' : activeCode }}</span>
               <div><p class="nr-breadcrumb"><button type="button" :aria-current="dashboard.state.atHome ? 'page' : undefined" @click="dashboard.openHome">{{ dashboard.i18n.t('dashboard_breadcrumb', '控制台') }}</button><template v-if="!dashboard.state.atHome"> / <span>{{ activeMeta.title }}</span></template></p><h1>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_title', '控制台首頁') : activeMeta.title }}</h1><h2>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_description', '集中掌握伺服器狀態，快速前往常用管理功能。') : activeMeta.description }}</h2></div>

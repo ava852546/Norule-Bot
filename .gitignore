@@ -24,6 +24,9 @@ config.backup-*.yml
 
 # Local config/secrets
 config.yml
+/config/honeypot.yml
+/config/drop_v4.json
+/config/drop_v6.json
 !src/main/resources/defaults/config.yml
 
 # OS

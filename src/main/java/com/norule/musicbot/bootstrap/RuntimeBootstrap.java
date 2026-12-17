@@ -39,6 +39,10 @@ import com.norule.musicbot.service.leveling.LevelingService;
 import com.norule.musicbot.storage.sqlite.LevelingSqliteRepository;
 import com.norule.musicbot.discord.bot.service.leveling.DiscordLevelingEvents;
 import com.norule.musicbot.web.infra.WebControlServer;
+import com.norule.musicbot.config.HoneypotConfigFile;
+import com.norule.musicbot.discord.bot.service.honeypot.WebHoneypotDiscord;
+import com.norule.musicbot.storage.sqlite.WebHoneypotRepository;
+import com.norule.musicbot.web.ops.WebHoneypotOps;
 import com.norule.musicbot.web.infra.WebSettings;
 import com.norule.musicbot.shorturl.MySqlShortUrlRepository;
 import com.norule.musicbot.shorturl.ImageShareRepository;
@@ -143,6 +147,7 @@ public final class RuntimeBootstrap {
     private static final AtomicReference<BotConfig> RUNTIME_CONFIG = new AtomicReference<>();
     private static final AtomicReference<RuntimeConfigSnapshot> RUNTIME_SNAPSHOT = new AtomicReference<>();
     private static final AtomicReference<WebControlServer> WEB_SERVER = new AtomicReference<>();
+    private static final AtomicReference<WebHoneypotOps> WEB_HONEYPOT = new AtomicReference<>();
     private static final AtomicReference<ShortUrlGatewayServer> SHORT_URL_GATEWAY_SERVER = new AtomicReference<>();
     private static final AtomicReference<SessionFileLog> SESSION_FILE_LOG = new AtomicReference<>();
     private static final AtomicReference<LogAggregationFilter> LOG_AGGREGATION = new AtomicReference<>();
@@ -413,6 +418,7 @@ public final class RuntimeBootstrap {
 
         try {
             jda.awaitReady();
+            startWebHoneypot(baseDir, provisioningDatabase, jda);
             startActivityRotation(jda, config.getBotProfile());
             syncWebServer(jda, playerService, guildSettingsService, moderationService, TICKET_SERVICE.get(), SHORT_URL_SERVICE.get(), I18N_SERVICE.get(), musicCommandListener);
             syncShortUrlGateway();
@@ -867,6 +873,8 @@ public final class RuntimeBootstrap {
         if (webServer != null) {
             webServer.shutdown();
         }
+        WebHoneypotOps webHoneypot = WEB_HONEYPOT.getAndSet(null);
+        if (webHoneypot != null) webHoneypot.close();
         ShortUrlGatewayServer shortUrlGatewayServer = SHORT_URL_GATEWAY_SERVER.getAndSet(null);
         if (shortUrlGatewayServer != null) {
             shortUrlGatewayServer.shutdown();
@@ -901,6 +909,16 @@ public final class RuntimeBootstrap {
             }
         }
         jda.shutdownNow();
+    }
+
+    private static void startWebHoneypot(Path baseDir, SqliteDatabase database, JDA jda) {
+        try {
+            var discord = new WebHoneypotDiscord(jda, I18N_SERVICE::get, () -> RUNTIME_CONFIG.get().getDefaultLanguage());
+            WEB_HONEYPOT.set(new WebHoneypotOps(new HoneypotConfigFile(baseDir.resolve("config/honeypot.yml")),
+                    new WebHoneypotRepository(database), discord, () -> RUNTIME_CONFIG.get().getWeb().getPublicBaseUrl()));
+        } catch (RuntimeException unavailable) {
+            org.slf4j.LoggerFactory.getLogger(RuntimeBootstrap.class).warn("event=WEB_HONEYPOT_START_FAILED");
+        }
     }
 
     private static void syncWebServer(JDA jda,
@@ -961,6 +979,7 @@ public final class RuntimeBootstrap {
                     i18nService
             );
             server.setMusicPanelStatusResolver(musicCommandListener::musicPanelStatus);
+            server.setWebHoneypot(WEB_HONEYPOT.get());
             server.setSelfRoleOps(musicCommandListener.selfRoleOps());
             server.setLevelingService(LEVELING_SERVICE.get());
             MessageStatsListener statsListener = MESSAGE_STATS_LISTENER.get();

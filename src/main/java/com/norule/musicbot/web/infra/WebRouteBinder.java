@@ -5,7 +5,10 @@ import com.norule.musicbot.web.controller.MinecraftStatusController;
 import com.norule.musicbot.web.controller.ShortUrlController;
 import com.norule.musicbot.web.controller.WebAuthController;
 import com.norule.musicbot.web.controller.WebMetadataController;
+import com.norule.musicbot.web.controller.WebHoneypotController;
 import com.norule.musicbot.web.controller.WebStaticAssetController;
+import com.norule.musicbot.web.ops.WebHoneypotOps;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
 final class WebRouteBinder {
@@ -30,18 +33,27 @@ final class WebRouteBinder {
         this.staticAssetController = staticAssetController;
     }
 
-    void bind(HttpServer server) {
-        server.createContext("/auth/login", authController::handleAuthLogin);
-        server.createContext("/auth/callback", authController::handleAuthCallback);
-        server.createContext("/auth/logout", authController::handleAuthLogout);
-        server.createContext("/api/bot", metadataController::handleApiBot);
-        server.createContext("/api/me", authController::handleApiMe);
-        server.createContext("/api/guilds", metadataController::handleApiGuilds);
-        server.createContext("/api/web/i18n", metadataController::handleApiWebI18n);
-        server.createContext("/api/short", shortUrlController::handleCreateShortUrl);
-        server.createContext("/api/minecraft/status", minecraftStatusController::handleApiMinecraftStatus);
-        server.createContext("/api/guild/", guildSettingsController::handleApiGuildRoute);
-        server.createContext("/web/", staticAssetController::handleWebAsset);
-        server.createContext("/", staticAssetController::handleRoot);
+    void bind(HttpServer server, WebControlServer web, WebHoneypotOps honeypot) {
+        var filter = honeypot == null ? null : new WebHoneypotFilter(honeypot);
+        bind(server, "/auth/login", authController::handleAuthLogin, filter);
+        bind(server, "/auth/callback", authController::handleAuthCallback, filter);
+        bind(server, "/auth/logout", authController::handleAuthLogout, filter);
+        bind(server, "/api/bot", metadataController::handleApiBot, filter);
+        bind(server, "/api/me", authController::handleApiMe, filter);
+        bind(server, "/api/guilds", metadataController::handleApiGuilds, filter);
+        bind(server, "/api/web/i18n", metadataController::handleApiWebI18n, filter);
+        bind(server, "/api/short", shortUrlController::handleCreateShortUrl, filter);
+        bind(server, "/api/minecraft/status", minecraftStatusController::handleApiMinecraftStatus, filter);
+        bind(server, "/api/guild/", guildSettingsController::handleApiGuildRoute, filter);
+        bind(server, "/web/", staticAssetController::handleWebAsset, filter);
+        bind(server, "/", staticAssetController::handleRoot, filter);
+        if (honeypot != null) {
+            bind(server, WebHoneypotController.PATH, new WebHoneypotController(web, honeypot)::handle, filter);
+        }
+    }
+
+    private static void bind(HttpServer server, String path, HttpHandler handler, WebHoneypotFilter filter) {
+        var context = server.createContext(path, handler);
+        if (filter != null) context.getFilters().add(filter);
     }
 }

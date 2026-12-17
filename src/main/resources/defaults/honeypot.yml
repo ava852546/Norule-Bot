@@ -1,0 +1,65 @@
+version: 1
+honeypot:
+  enabled: true
+  mode: monitor
+  proxy:
+    require-trusted-proxy: true
+    trusted-proxies: []
+    client-ip-header: X-Forwarded-For
+    edge-proof: "${NORULE_HONEYPOT_EDGE_PROOF}"
+  detection:
+    wordpress: true
+    sensitive-files: true
+    php-scanning: true
+    path-traversal: true
+    sql-injection: true
+    xss: true
+    rce: true
+    webshell: true
+    admin-scanning: true
+    api-scanning: true
+    oauth-abuse: true
+    honeypot-hit: true
+    malformed-request: true
+  scoring:
+    threshold: 100
+    window-seconds: 600
+    reset-after-seconds: 1800
+  enforcement:
+    ban-duration-seconds: 86400
+    permanent-ban: false
+    auto-unban: true
+    max-blocks-per-minute: 20
+    max-active-blocks: 1000
+  cloudflare:
+    enabled: true
+    api-token: "${CF_API_TOKEN}"
+    zone-id: "${CF_ZONE_ID}"
+    scope: hostname
+    hostnames: []
+    timeout-seconds: 10
+    max-retries: 3
+  notification:
+    enabled: true
+    channel-id: ""
+    notify-on-detection: false
+    notify-on-block: true
+    notify-on-unblock: true
+    notify-on-error: true
+    cooldown-seconds: 60
+  whitelist:
+    ips: []
+    cidrs: []
+  retention:
+    events-days: 90
+    blocks-days: 365
+  logging:
+    enabled: true
+    log-request-body: false
+    log-query-values: false
+    log-sensitive-headers: false
+  dashboard:
+    enabled: true
+    owner-only: true
+  intelligence:
+    spamhaus-drop: false

@@ -25,6 +25,7 @@ import com.norule.musicbot.web.service.WebLanguageService;
 import com.norule.musicbot.web.service.WebSessionService;
 import com.norule.musicbot.web.service.WelcomePreviewService;
 import com.norule.musicbot.web.security.HttpRequestBodyReader;
+import com.norule.musicbot.web.ops.WebHoneypotOps;
 import com.norule.musicbot.web.session.WebSessionManager;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -94,6 +95,7 @@ import java.util.function.Supplier;
     private final String webAssetVersion = String.valueOf(System.currentTimeMillis());
 
     private volatile HttpServer server;
+    private WebHoneypotOps webHoneypot;
     private volatile GuildActivityService guildActivityService;
     private volatile LevelingService levelingService;
     private volatile int bindPort = -1;
@@ -193,6 +195,9 @@ import java.util.function.Supplier;
         stop();
         start(web);
     }
+    public synchronized void setWebHoneypot(WebHoneypotOps webHoneypot) {
+        this.webHoneypot = webHoneypot;
+    }
     public synchronized void stop() {
         HttpServer current = this.server;
         if (current != null) {
@@ -216,7 +221,7 @@ import java.util.function.Supplier;
 
         try {
             HttpServer created = createWebServer(web);
-            webRouteBinder.bind(created);
+            webRouteBinder.bind(created, this, webHoneypot);
             created.setExecutor(Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "NoRule-Web");
                 t.setDaemon(true);

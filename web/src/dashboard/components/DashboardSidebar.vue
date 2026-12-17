@@ -5,6 +5,8 @@ import { dashboardLogout } from '../composables/useDashboardApi'
 import { useDashboard } from '../composables/useDashboard'
 
 const dashboard = useDashboard()
+defineProps<{ securityAvailable?: boolean; securityOpen?: boolean }>()
+const emit = defineEmits<{ openSecurity: []; closeSecurity: [] }>()
 const logoutConfirmOpen = ref(false)
 
 const tabs = computed<DashboardTabDefinition[]>(() => [
@@ -30,13 +32,23 @@ function logout() {
   window.addEventListener('pagehide', dashboardLogout, { once: true })
   window.location.assign('/auth/logout')
 }
+
+function goHome() {
+  emit('closeSecurity')
+  dashboard.openHome()
+}
+
+function goToTab(id: DashboardTabDefinition['id']) {
+  emit('closeSecurity')
+  dashboard.switchTab(id)
+}
 </script>
 
 <template>
   <aside class="nr-sidebar" :class="{ 'is-open': dashboard.state.sidebarOpen }">
     <button type="button" class="nr-sidebar-scrim" :aria-label="dashboard.i18n.t('dashboard_close_menu', '關閉選單')" @click="dashboard.state.sidebarOpen = false" />
     <div class="nr-sidebar-panel">
-      <button type="button" class="nr-brand" :aria-label="dashboard.i18n.t('dashboard_return_home', '返回控制台首頁')" @click="dashboard.openHome">
+      <button type="button" class="nr-brand" :aria-label="dashboard.i18n.t('dashboard_return_home', '返回控制台首頁')" @click="goHome">
         <span class="nr-brand-mark"><img v-if="dashboard.state.bot?.avatarUrl" :src="dashboard.state.bot.avatarUrl" :alt="dashboard.state.bot.username" referrerpolicy="no-referrer"><template v-else>N</template><i /></span>
         <span><strong>{{ dashboard.state.bot?.username || 'NoRule' }}</strong><small>{{ dashboard.i18n.t('dashboard_brand_console', 'BOT 控制台') }}</small></span>
       </button>
@@ -48,12 +60,16 @@ function logout() {
           :key="tab.id"
           type="button"
           class="nr-nav-item"
-          :class="{ active: !dashboard.state.atHome && dashboard.state.currentTab === tab.id }"
-          @click="dashboard.switchTab(tab.id)"
+          :class="{ active: !securityOpen && !dashboard.state.atHome && dashboard.state.currentTab === tab.id }"
+          @click="goToTab(tab.id)"
         >
           <span class="nr-nav-icon">{{ tab.icon }}</span>
           <span><strong>{{ dashboard.i18n.t(tab.labelKey, tab.fallback) }}</strong><small>{{ tab.caption }}</small></span>
           <i v-if="dashboard.state.dirtySections.has(tab.id)" class="nr-dirty-dot" :title="dashboard.i18n.t('unsavedChangesBadge', '有未儲存的變更')" />
+        </button>
+        <button v-if="securityAvailable" class="nr-nav-item" :class="{ active: securityOpen }"
+          type="button" :aria-current="securityOpen ? 'page' : undefined" @click="emit('openSecurity')">
+          <span style="grid-column: 1 / -1"><strong>{{ dashboard.i18n.t('honeypot_title', 'Security center') }}</strong></span>
         </button>
       </nav>
 

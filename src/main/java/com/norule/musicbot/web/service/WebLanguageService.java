@@ -46,22 +46,18 @@ public final class WebLanguageService {
             }
         }
 
-        if (!bundles.containsKey("zh-TW")) {
-            Map<String, String> zh = readFlatYamlResource("defaults/lang/web/web-zh-TW.yml");
-            if (!zh.isEmpty()) {
-                bundles.put("zh-TW", zh);
-            }
-        }
-        if (!bundles.containsKey("zh-CN")) {
-            Map<String, String> zhCn = readFlatYamlResource("defaults/lang/web/web-zh-CN.yml");
-            if (!zhCn.isEmpty()) {
-                bundles.put("zh-CN", zhCn);
-            }
-        }
-        if (!bundles.containsKey("en")) {
-            Map<String, String> en = readFlatYamlResource("defaults/lang/web/web-en.yml");
-            if (!en.isEmpty()) {
-                bundles.put("en", en);
+        for (String language : java.util.List.of("zh-TW", "zh-CN", "en")) {
+            Map<String, String> defaults = readFlatYamlResource("defaults/lang/web/web-" + language + ".yml");
+            Map<String, String> local = bundles.get(language);
+            if (local == null && !defaults.isEmpty()) {
+                bundles.put(language, defaults);
+            } else if (local != null) {
+                var merged = new LinkedHashMap<String, String>();
+                defaults.forEach((key, value) -> {
+                    if (key.startsWith("honeypot_")) merged.put(key, value);
+                });
+                merged.putAll(local);
+                bundles.put(language, merged);
             }
         }
         if (bundles.isEmpty()) {

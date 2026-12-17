@@ -1,12 +1,32 @@
 package com.norule.musicbot.web.service;
 
 import com.norule.musicbot.ShortUrlService;
+import com.norule.musicbot.config.HoneypotConfigFile;
+import com.norule.musicbot.discord.bot.service.honeypot.WebHoneypotDiscord;
+import com.norule.musicbot.domain.honeypot.RequestDetection.Rule;
 import com.norule.musicbot.shorturl.ShortUrlRepository;
+import com.norule.musicbot.storage.sqlite.SqliteDatabase;
+import com.norule.musicbot.storage.sqlite.WebHoneypotRepository;
 import com.norule.musicbot.web.TestHttpExchange;
+import com.norule.musicbot.web.controller.WebHoneypotController;
 import com.norule.musicbot.web.infra.WebControlServer;
 import com.norule.musicbot.web.infra.WebSettings;
+import com.norule.musicbot.web.ops.WebHoneypotOps;
 import com.norule.musicbot.web.session.WebSessionManager;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.entities.ApplicationInfo;
+import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.requests.RestAction;
+import net.dv8tion.jda.api.utils.data.DataObject;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -91,6 +111,77 @@ class WebSecurityIntegrationTest {
         } finally {
             owner.shutdown();
         }
+    }
+
+    @Test
+    void securityCenterRequiresTheApplicationOwnerSessionAndPostCsrf(@TempDir Path directory) throws Exception {
+        var appOwner = proxy(User.class, (self, method, args) -> "123");
+        var application = proxy(ApplicationInfo.class, (self, method, args) ->
+                "getOwner".equals(method.getName()) ? appOwner : null);
+        var action = proxy(RestAction.class, (self, method, args) -> {
+            if ("timeout".equals(method.getName())) return self;
+            if ("queue".equals(method.getName())) {
+                @SuppressWarnings("unchecked")
+                Consumer<ApplicationInfo> success = (Consumer<ApplicationInfo>) args[0];
+                success.accept(application);
+            }
+            return null;
+        });
+        var jda = proxy(JDA.class, (self, method, args) -> "retrieveApplicationInfo".equals(method.getName()) ? action : null);
+        var repository = new WebHoneypotRepository(new SqliteDatabase(directory.resolve("shared.db")));
+        var web = newOwner();
+        try (var ops = new WebHoneypotOps(new HoneypotConfigFile(directory.resolve("honeypot.yml")), repository,
+                new WebHoneypotDiscord(jda, () -> null, () -> "en"), () -> "https://dash.example.com")) {
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while ((!ops.health().storage() || !ops.owner("123")) && System.nanoTime() < deadline) Thread.sleep(10);
+            assertTrue(ops.health().storage());
+            assertTrue(ops.owner("123"));
+            var controller = new WebHoneypotController(web, ops);
+            String path = WebHoneypotController.PATH;
+            putSession(web, "owner", "csrf");
+            web.sessionManager().sessions().put("other", new WebSessionManager.WebSession(
+                    "456", "nonowner", "", "", "csrf", System.currentTimeMillis() + 60_000L));
+            var anonymous = new TestHttpExchange("GET", path, null);
+            controller.handle(anonymous);
+            assertEquals(401, anonymous.responseCode());
+            var other = new TestHttpExchange("GET", path, null).header("Cookie", "norule_session=other");
+            controller.handle(other);
+            assertEquals(403, other.responseCode());
+            var ownerGet = new TestHttpExchange("GET", path, null).header("Cookie", "norule_session=owner");
+            repository.record(Instant.now().getEpochSecond(), "9.9.9.9", true, "GET", Rule.SENSITIVE, "/.env", "probe",
+                    ops.settings().scoring(), false, true, false);
+            controller.handle(ownerGet);
+            assertEquals(200, ownerGet.responseCode());
+            var summary = DataObject.fromJson(ownerGet.responseBodyUtf8());
+            assertEquals("monitor", summary.getObject("health").getString("configuredMode"));
+            assertEquals(1, summary.getArray("trend24h").length());
+            var events = new TestHttpExchange("GET", path + "?view=events", null).header("Cookie", "norule_session=owner");
+            controller.handle(events);
+            assertEquals("/.env", DataObject.fromJson(events.responseBodyUtf8()).getArray("items").getObject(0).getString("path"));
+            byte[] update = "{\"operation\":\"settings\",\"threshold\":150}".getBytes(StandardCharsets.UTF_8);
+            var withoutCsrf = new TestHttpExchange("POST", path, update).header("Cookie", "norule_session=owner");
+            controller.handle(withoutCsrf);
+            assertEquals(403, withoutCsrf.responseCode());
+            var withCsrf = new TestHttpExchange("POST", path, update).header("Cookie", "norule_session=owner")
+                    .header("X-CSRF-Token", "csrf").header("Content-Type", "application/json");
+            controller.handle(withCsrf);
+            assertEquals(202, withCsrf.responseCode());
+            String id = DataObject.fromJson(withCsrf.responseBodyUtf8()).getString("job");
+            while ("queued".equals(ops.job(id).status()) && System.nanoTime() < deadline) Thread.sleep(10);
+            assertEquals("done", ops.job(id).status());
+            assertEquals(150, ops.settings().scoring().threshold());
+            String whitelistJob = ops.submit("123", "whitelist-add", java.util.Map.of("network", "9.9.9.9"));
+            deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while ("queued".equals(ops.job(whitelistJob).status()) && System.nanoTime() < deadline) Thread.sleep(10);
+            assertEquals("done", ops.job(whitelistJob).status());
+            assertEquals(java.util.List.of("9.9.9.9/32"), repository.whitelist());
+        } finally {
+            web.shutdown();
+        }
+    }
+
+    private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
     }
 
     private WebControlServer newOwner() {
