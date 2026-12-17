@@ -52,6 +52,21 @@ class HoneypotConfigFileTest {
     }
 
     @Test
+    void permitsRealIpHeaderOnlyWithTheSameTrustedProxyBoundary() throws Exception {
+        Path yaml = directory.resolve("honeypot.yml");
+        var file = new HoneypotConfigFile(yaml, Map.of("NORULE_HONEYPOT_EDGE_PROOF", "ab".repeat(32))::get);
+        file.load();
+        String original = Files.readString(yaml);
+        Files.writeString(yaml, original
+                .replace("trusted-proxies: []", "trusted-proxies: [172.18.0.1/32]")
+                .replace("client-ip-header: X-Forwarded-For", "client-ip-header: X-Real-IP"));
+        var loaded = file.load();
+        assertEquals("X-Real-IP", loaded.proxy().header());
+        assertEquals("ab".repeat(32), loaded.proxy().edgeProof());
+        assertEquals(1, loaded.proxy().trusted().size());
+    }
+
+    @Test
     void usesOnlyFreshOptionalDropFeedForContext() throws Exception {
         Files.writeString(directory.resolve("drop_v4.json"), """
                 {"cidr":"9.9.9.0/24","sblid":"TEST"}

@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 
 public final class HoneypotConfigFile {
     private static final String DEFAULTS = "/defaults/honeypot.yml";
+    private static final Set<String> TRUSTED_CLIENT_IP_HEADERS = Set.of("X-Forwarded-For", "X-Real-IP");
     private static final int MAX_BYTES = 65_536;
     private static final Pattern ENV = Pattern.compile("\\$\\{([A-Z_][A-Z0-9_]{0,63})}");
     private static final Pattern HOST = Pattern.compile(
@@ -168,7 +169,8 @@ public final class HoneypotConfigFile {
         var proxy = section(root, "proxy");
         var trusted = networks(proxy, "trusted-proxies", 32);
         String header = string(proxy, "client-ip-header");
-        if (!bool(proxy, "require-trusted-proxy") || !"X-Forwarded-For".equalsIgnoreCase(header)
+        if (!bool(proxy, "require-trusted-proxy") || TRUSTED_CLIENT_IP_HEADERS.stream()
+                .noneMatch(allowed -> allowed.equalsIgnoreCase(header))
                 || trusted.stream().anyMatch(network -> !network.trustableProxyRange())) throw invalid();
 
         var detection = section(root, "detection");

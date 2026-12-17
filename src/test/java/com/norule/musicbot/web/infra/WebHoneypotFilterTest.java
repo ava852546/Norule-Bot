@@ -18,6 +18,7 @@ class WebHoneypotFilterTest {
     @Test
     void onlyAcceptsOnePublicIpFromTheConfiguredSocketAndHost() {
         var loopback = new InetSocketAddress(IpNetwork.literal("127.0.0.1"), 1234);
+        var dockerNat = new InetSocketAddress(IpNetwork.literal("172.18.0.1"), 1234);
         var direct = new InetSocketAddress(IpNetwork.literal("9.9.9.9"), 1234);
         var trusted = List.of(IpNetwork.parse("127.0.0.1/32"));
 
@@ -32,6 +33,13 @@ class WebHoneypotFilterTest {
         assertFalse(WebHoneypotFilter.source(loopback, List.of("192.168.0.2"), trusted, true).verified());
         assertFalse(WebHoneypotFilter.source(loopback, List.of("8.8.8.8"), trusted, false).verified());
         assertFalse(WebHoneypotFilter.source(loopback, List.of("2130706433"), trusted, true).verified());
+        String clientIp = "9.9.9.9";
+        assertFalse(WebHoneypotFilter.source(dockerNat, List.of(clientIp), trusted, true).verified());
+        assertTrue(WebHoneypotFilter.source(dockerNat, List.of(clientIp),
+                List.of(IpNetwork.parse("172.18.0.1/32")), true).verified());
+        assertEquals(clientIp, WebHoneypotFilter.source(dockerNat, List.of(clientIp),
+                List.of(IpNetwork.parse("172.18.0.1/32")), true).ip().getHostAddress());
+        assertTrue(WebHoneypotFilter.source(loopback, List.of("2001:4860:4860::8888"), trusted, true).verified());
         assertThrows(IllegalArgumentException.class, () -> IpNetwork.literal("999.9.9.9"));
         assertThrows(IllegalArgumentException.class, () -> IpNetwork.parse("::ffff:9.9.9.9/24"));
         assertEquals("9.9.9.0/24", IpNetwork.parse("::ffff:9.9.9.9/120").canonical());
