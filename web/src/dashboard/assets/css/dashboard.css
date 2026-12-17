@@ -111,6 +111,9 @@ button.nr-brand { width: 100%; padding: 1.15rem 1.25rem; border-bottom: 1px soli
 
 /* Page composition */
 .nr-content { width: min(100%, 86rem); margin: 0 auto; padding: clamp(2rem,4vw,4.25rem) clamp(1.5rem,4vw,4.5rem) 7rem; }
+.nr-security-content { width: min(100%, 94rem); margin: 0 auto; padding: clamp(1rem, 3vw, 2.5rem); padding-bottom: 4rem; }
+.nr-topbar--security { height: auto; min-height: var(--nr-topbar-height); padding-block: .5rem; flex-wrap: wrap; }
+.nr-topbar--security .nr-topbar-actions { flex-wrap: wrap; }
 .nr-page-head { display: grid; grid-template-columns: clamp(4rem,8vw,7rem) minmax(0,1fr) auto; align-items: end; gap: clamp(1rem,3vw,2.75rem); margin-bottom: clamp(2rem,5vw,4rem); padding-bottom: 1.5rem; border-bottom: 1px solid var(--nr-line-strong); }
 .nr-page-code { align-self: start; color: var(--nr-accent); font-family: var(--nr-display); font-size: clamp(3.5rem,7vw,7rem); font-weight: 650; line-height: .8; }
 .nr-breadcrumb { margin: 0 0 .65rem; color: var(--nr-muted); font-family: var(--nr-mono); font-size: .62rem; }

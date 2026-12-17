@@ -52,6 +52,8 @@ const blockIp = ref('')
 const blockDuration = ref(86400)
 const pendingRemoval = ref<Block>()
 const lifecycle = new AbortController()
+let blockRefreshTimer: number | undefined
+let blockRefreshes = 0
 
 const eventFilters = computed(() => {
   const query = new URLSearchParams()
@@ -88,7 +90,7 @@ function url(section: string, query = new URLSearchParams()) {
 }
 
 async function refreshSummary() {
-  const value = await dashboardApi<Summary>(url('summary'), { signal: lifecycle.signal })
+  const value = await dashboardApi<Summary>(url('summary'), { signal: lifecycle.signal, fresh: true })
   summary.value = value
   if (value.settings) form.value = { ...value.settings, rules: { ...value.settings.rules } }
 }
@@ -102,17 +104,39 @@ async function loadPage() {
     events.value = value.items
     hasMore.value = value.hasMore
   } else if (view.value === 'blocks') {
-    const value = await dashboardApi<Page<Block>>(url('blocks', query), { signal: lifecycle.signal })
+    const value = await dashboardApi<Page<Block>>(url('blocks', query), { signal: lifecycle.signal, fresh: true })
     blocks.value = value.items
     hasMore.value = value.hasMore
+    const removalId = pendingRemoval.value?.id
+    if (removalId && !value.items.some((block) => block.id === removalId && block.canRemove)) {
+      pendingRemoval.value = undefined
+    }
   }
 }
 
-async function run(action: () => Promise<void>) {
-  if (busy.value) return
+function scheduleBlockRefresh() {
+  if (lifecycle.signal.aborted || failed.value || view.value !== 'blocks' || blockRefreshes >= 60
+    || !blocks.value.some((block) => block.state === 'pending' || block.state === 'removing')) return
+
+  // The command job finishes when the change is queued. The block record tracks Cloudflare's result.
+  blockRefreshTimer = window.setTimeout(() => {
+    blockRefreshes++
+    void run(async () => {
+      await loadPage()
+      await refreshSummary()
+    }, true)
+  }, 5000)
+}
+
+async function run(action: () => Promise<void>, background = false) {
+  if (busy.value || lifecycle.signal.aborted) return
+  window.clearTimeout(blockRefreshTimer)
   busy.value = true
-  failed.value = false
-  feedback.value = ''
+  if (!background) {
+    blockRefreshes = 0
+    failed.value = false
+    feedback.value = ''
+  }
   try {
     await action()
   } catch (error) {
@@ -123,6 +147,7 @@ async function run(action: () => Promise<void>) {
     }
   } finally {
     busy.value = false
+    scheduleBlockRefresh()
   }
 }
 
@@ -132,7 +157,8 @@ function select(next: View) {
     offset.value = 0
     hasMore.value = false
     pendingRemoval.value = undefined
-    await loadPage()
+    if (next === 'overview') await refreshSummary()
+    else await loadPage()
   })
 }
 
@@ -151,23 +177,28 @@ function submit(operation: string, fields: Record<string, unknown> = {}) {
     })
     for (let attempt = 0; attempt < 30 && !lifecycle.signal.aborted; attempt++) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 1000))
+      if (lifecycle.signal.aborted) return
       const result = await dashboardApi<{ status: string; code: string }>(
         url('job', new URLSearchParams({ id: accepted.job })), { signal: lifecycle.signal, fresh: true },
       )
       if (result.status === 'failed') throw new Error(result.code)
       if (result.status === 'done') {
         feedback.value = operation === 'block' || operation === 'unblock'
-          ? t('block_queued', 'The Cloudflare operation was queued. Refresh to check its status.')
+          ? t('block_queued', 'The Cloudflare operation was queued.')
           : t('saved', 'Operation accepted.')
         pendingRemoval.value = undefined
         if (operation === 'whitelist-add') network.value = ''
         if (operation === 'block') blockIp.value = ''
-        await refreshSummary()
         await loadPage()
+        await refreshSummary()
         return
       }
     }
-    feedback.value = t('block_queued', 'The Cloudflare operation was queued. Refresh to check its status.')
+    if (!lifecycle.signal.aborted) {
+      await loadPage()
+      await refreshSummary()
+      feedback.value = t('job_pending', 'The operation is still queued or running.')
+    }
   })
 }
 
@@ -179,44 +210,51 @@ function refresh() {
 }
 
 onMounted(refresh)
-onBeforeUnmount(() => lifecycle.abort())
+onBeforeUnmount(() => {
+  lifecycle.abort()
+  window.clearTimeout(blockRefreshTimer)
+})
 </script>
 
 <template>
   <div class="nr-honeypot">
-    <header class="nr-page-head">
+    <header class="nr-honeypot-head">
       <div>
         <h1>{{ t('title', 'Security center') }}</h1>
-        <h2>{{ t('description', 'Dashboard request monitoring and IP blocks') }}</h2>
+        <p>{{ t('description', 'Dashboard request monitoring and IP blocks') }}</p>
       </div>
-      <button class="nr-button is-secondary" type="button" :disabled="busy" @click="refresh">{{ t('refresh', 'Refresh') }}</button>
+      <button class="nr-button is-secondary" type="button" :disabled="busy" @click="refresh">
+        <span aria-hidden="true">↻</span> {{ t('refresh', 'Refresh') }}
+      </button>
     </header>
 
     <nav class="nr-honeypot-nav" :aria-label="t('title', 'Security center')">
       <button v-for="item in views" :key="item" type="button" class="nr-button"
-        :class="item === view ? 'is-primary' : 'is-secondary'" :aria-current="item === view ? 'page' : undefined"
+        :aria-current="item === view ? 'page' : undefined"
         :disabled="busy" @click="select(item)">{{ t(item, labels[item]) }}</button>
     </nav>
 
-    <p v-if="feedback" :role="failed ? 'alert' : 'status'">{{ feedback }}</p>
-    <p v-if="busy" role="status">{{ t('working', 'Working…') }}</p>
+    <div v-if="feedback || busy" class="nr-honeypot-feedback" :class="{ 'is-error': failed }">
+      <p v-if="feedback" :role="failed ? 'alert' : 'status'">{{ feedback }}</p>
+      <p v-else role="status">{{ t('working', 'Working…') }}</p>
+    </div>
 
     <template v-if="view === 'overview' && summary">
+      <dl v-if="summary.todayEvents !== undefined" class="nr-honeypot-status nr-honeypot-counts">
+        <div><dt>{{ t('today_events', 'Events today (UTC)') }}</dt><dd>{{ summary.todayEvents }}</dd></div>
+        <div><dt>{{ t('today_blocks', 'IPs blocked today (UTC)') }}</dt><dd>{{ summary.todayBlocks }}</dd></div>
+        <div><dt>{{ t('active_blocks', 'Active blocks') }}</dt><dd>{{ summary.activeBlocks }}</dd></div>
+      </dl>
       <dl class="nr-honeypot-status">
         <div><dt>{{ t('configured', 'Configured mode') }}</dt><dd>{{ codeLabel(summary.health.configuredMode) }}</dd></div>
         <div><dt>{{ t('effective', 'Effective mode') }}</dt><dd>{{ codeLabel(summary.health.effectiveMode) }}</dd></div>
-        <div><dt>Cloudflare</dt><dd>{{ codeLabel(summary.health.cloudflare) }}<small v-if="summary.health.cloudflareList === 'LIST_READY' && summary.health.cloudflare !== 'READY'"> ? {{ codeLabel(summary.health.cloudflareList) }}</small></dd></div>
+        <div><dt>Cloudflare</dt><dd>{{ codeLabel(summary.health.cloudflare) }}<small v-if="summary.health.cloudflareList === 'LIST_READY' && summary.health.cloudflare !== 'READY'">{{ codeLabel(summary.health.cloudflareList) }}</small></dd></div>
         <div><dt>{{ t('proxy', 'Trusted proxy') }}</dt><dd>{{ summary.health.proxyVerified ? t('verified', 'Verified') : t('unverified', 'Unverified') }}</dd></div>
         <div><dt>Discord</dt><dd>{{ codeLabel(summary.health.discord) }}</dd></div>
         <div><dt>{{ t('storage', 'Storage') }}</dt><dd>{{ codeLabel(summary.health.storage ? 'OK' : 'STORAGE_UNAVAILABLE') }}</dd></div>
         <div v-if="summary.health.reason"><dt>{{ t('degraded', 'Current issue') }}</dt><dd>{{ codeLabel(summary.health.reason) }}</dd></div>
         <div v-if="summary.health.lastError"><dt>{{ t('last_error', 'Last error') }}</dt><dd>{{ codeLabel(summary.health.lastError) }}</dd></div>
         <div v-if="summary.health.dropped"><dt>{{ t('dropped', 'Dropped observations') }}</dt><dd>{{ summary.health.dropped }}</dd></div>
-      </dl>
-      <dl v-if="summary.todayEvents !== undefined" class="nr-honeypot-status nr-honeypot-counts">
-        <div><dt>{{ t('today_events', 'Events today (UTC)') }}</dt><dd>{{ summary.todayEvents }}</dd></div>
-        <div><dt>{{ t('today_blocks', 'IPs blocked today (UTC)') }}</dt><dd>{{ summary.todayBlocks }}</dd></div>
-        <div><dt>{{ t('active_blocks', 'Active blocks') }}</dt><dd>{{ summary.activeBlocks }}</dd></div>
       </dl>
       <section v-if="summary.health.storage" class="nr-honeypot-section">
         <header class="nr-honeypot-row">
@@ -282,18 +320,18 @@ onBeforeUnmount(() => lifecycle.abort())
         <button class="nr-button is-secondary" type="button" :disabled="busy" @click="submit('sync')">{{ t('sync', 'Sync Cloudflare') }}</button>
         <a class="nr-button is-secondary" :href="url('blocks-csv')">{{ t('export', 'Export CSV') }}</a>
       </form>
-      <form v-if="pendingRemoval" class="nr-honeypot-row"
+      <form v-if="pendingRemoval" class="nr-honeypot-row nr-honeypot-confirm"
         @submit.prevent="submit('unblock', { id: pendingRemoval.id })">
         <p>{{ t('confirm_unblock', 'Remove the managed block for') }} <code>{{ pendingRemoval.ip }}</code>?</p>
         <button class="nr-button is-primary" :disabled="busy">{{ t('unblock', 'Unblock') }}</button>
-        <button class="nr-button is-secondary" type="button" @click="pendingRemoval = undefined">{{ t('cancel', 'Cancel') }}</button>
+        <button class="nr-button is-secondary" type="button" :disabled="busy" @click="pendingRemoval = undefined">{{ t('cancel', 'Cancel') }}</button>
       </form>
       <div class="nr-honeypot-table">
         <table>
           <thead><tr><th>IP</th><th>{{ t('status', 'Status') }}</th><th>{{ t('source', 'Created by') }}</th><th>{{ t('rule', 'Rule') }}</th><th>{{ t('created', 'Created') }}</th><th>{{ t('expires', 'Expires') }}</th><th>Cloudflare</th><th>{{ t('actions', 'Actions') }}</th></tr></thead>
           <tbody>
             <tr v-for="block in blocks" :key="block.id">
-              <td><code>{{ block.ip }}</code></td><td>{{ codeLabel(block.state) }}</td><td>{{ codeLabel(block.source) }}</td>
+              <td><code>{{ block.ip }}</code></td><td><span class="nr-honeypot-block-state" :data-state="block.state">{{ codeLabel(block.state) }}</span></td><td>{{ codeLabel(block.source) }}</td>
               <td>{{ codeLabel(block.reason) }} <small v-if="block.eventId">#{{ block.eventId }}</small></td>
               <td>{{ formatTime(block.created) }}</td><td>{{ block.expires ? formatTime(block.expires) : t('permanent', 'Permanent') }}</td>
               <td><code>{{ block.remoteId || '—' }}</code></td>
@@ -350,33 +388,55 @@ onBeforeUnmount(() => lifecycle.abort())
 <style scoped>
 .nr-honeypot { display: grid; gap: 1.25rem; min-width: 0; }
 .nr-honeypot :is(h1, h2, dl, dd, p) { margin: 0; }
+.nr-honeypot-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .85rem; }
+.nr-honeypot-head h1 { font-size: clamp(1.55rem, 3vw, 2.2rem); line-height: 1.15; }
+.nr-honeypot-head p { margin-top: .35rem; color: var(--nr-muted); font-size: .875rem; line-height: 1.5; }
 .nr-honeypot-nav, .nr-honeypot-row { display: flex; gap: .65rem; align-items: end; flex-wrap: wrap; }
-.nr-honeypot-nav { padding-bottom: .9rem; border-bottom: 1px solid var(--nr-line, #30333b); }
-.nr-honeypot-status { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: .9rem 1.25rem; }
-.nr-honeypot-status dt, .nr-honeypot label, .nr-honeypot-axis, .nr-honeypot-table small { font-size: .83rem; }
-.nr-honeypot-status dd { font-weight: 650; margin-top: .2rem; }
-.nr-honeypot-counts { padding-block: 1rem; border-block: 1px solid var(--nr-line, #30333b); }
+.nr-honeypot-nav { gap: .15rem .5rem; border-bottom: 1px solid var(--nr-line-strong); }
+.nr-honeypot-nav .nr-button { border: 0; border-bottom: 2px solid transparent; color: var(--nr-muted); }
+.nr-honeypot-nav .nr-button[aria-current] { border-bottom-color: var(--nr-accent); color: var(--nr-ink); background: var(--nr-paper-raised); }
+.nr-honeypot-feedback, .nr-honeypot-confirm { padding: .7rem .9rem; border-left: 2px solid var(--nr-accent); background: var(--nr-paper-deep); }
+.nr-honeypot-feedback.is-error { border-color: var(--nr-red); }
+.nr-honeypot-confirm { align-items: center; }
+.nr-honeypot-status { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: 1px; border: 1px solid var(--nr-line); background: var(--nr-line); }
+.nr-honeypot-status > div { min-width: 0; padding: .8rem 1rem; background: var(--nr-paper-raised); overflow-wrap: anywhere; }
+.nr-honeypot-status dt, .nr-honeypot label, .nr-honeypot-axis, .nr-honeypot-table small { color: var(--nr-muted); font-size: .83rem; }
+.nr-honeypot-status dd { font-weight: 650; margin-top: .3rem; }
+.nr-honeypot-status small { display: block; color: var(--nr-muted); }
+.nr-honeypot-counts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .nr-honeypot-counts dd { font-size: 1.8rem; font-variant-numeric: tabular-nums; }
 .nr-honeypot h2 { font-size: 1rem; }
-.nr-honeypot-section { display: grid; gap: .85rem; min-width: 0; }
+.nr-honeypot-section { display: grid; gap: 1rem; min-width: 0; padding: clamp(.75rem, 2vw, 1.35rem); border: 1px solid var(--nr-line); background: var(--nr-paper-raised); }
 .nr-honeypot-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: 1.5rem; align-items: start; }
-.nr-honeypot-chart { padding: 0; margin: 0; list-style: none; height: 8rem; display: flex; gap: .2rem; align-items: stretch; border-bottom: 1px solid var(--nr-line, #30333b); }
+.nr-honeypot-chart { padding: 0; margin: 0; list-style: none; height: 8rem; display: flex; gap: .2rem; align-items: stretch; border-bottom: 1px solid var(--nr-line-strong); }
 .nr-honeypot-chart li { position: relative; flex: 1; display: flex; align-items: end; }
-.nr-honeypot-chart li > span:first-child { width: 100%; background: var(--nr-accent, #4f9c78); }
+.nr-honeypot-chart li > span:first-child { width: 100%; background: var(--nr-accent); }
 .nr-honeypot-axis { justify-content: space-between; }
 .nr-honeypot-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .nr-honeypot-list { margin: 0; padding: 0; list-style: none; }
-.nr-honeypot-list li { display: flex; gap: 1rem; justify-content: space-between; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--nr-line, #30333b); overflow-wrap: anywhere; }
+.nr-honeypot-list li { display: flex; gap: 1rem; justify-content: space-between; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--nr-line); overflow-wrap: anywhere; }
 .nr-honeypot form { display: grid; gap: 1rem; }
 .nr-honeypot form.nr-honeypot-row { display: flex; }
-.nr-honeypot label { display: grid; gap: .3rem; }
+.nr-honeypot label { display: grid; min-width: 0; max-width: 100%; gap: .3rem; }
 .nr-honeypot label.nr-honeypot-check { display: flex; align-items: center; }
-.nr-honeypot :is(input:not([type=checkbox]), select) { min-width: 0; padding: .55rem; color: inherit; font: inherit; background: var(--nr-surface, #202329); border: 1px solid var(--nr-line, #30333b); border-radius: .35rem; color-scheme: dark; }
-.nr-honeypot input[type=checkbox] { accent-color: var(--nr-accent, #4f9c78); }
-.nr-honeypot-rules { display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; border: 1px solid var(--nr-line, #30333b); }
-.nr-honeypot-table { overflow: auto; }
+.nr-honeypot :is(input:not([type=checkbox]), select) { min-width: 0; min-height: 2.75rem; padding: .55rem; color: var(--nr-ink); font: inherit; background: var(--nr-paper); border: 1px solid var(--nr-line-strong); }
+.nr-honeypot input[type=checkbox] { accent-color: var(--nr-accent); }
+.nr-honeypot-rules { display: flex; min-width: 0; flex-wrap: wrap; gap: .6rem 1.2rem; border: 1px solid var(--nr-line); }
+.nr-honeypot-table { overflow: auto; border: 1px solid var(--nr-line); background: var(--nr-paper); }
 .nr-honeypot-table table { width: 100%; border-collapse: collapse; white-space: nowrap; text-align: left; font-size: .88rem; }
-.nr-honeypot-table :is(th, td) { padding: .65rem; border-bottom: 1px solid var(--nr-line, #30333b); }
-.nr-honeypot-table small { display: block; opacity: .8; }
+.nr-honeypot-table :is(th, td) { padding: .65rem .85rem; border-bottom: 1px solid var(--nr-line); }
+.nr-honeypot-table th { background: var(--nr-paper-deep); color: var(--nr-muted); }
+.nr-honeypot-table tbody tr:last-child td { border-bottom: 0; }
+.nr-honeypot-table small { display: block; }
+.nr-honeypot-block-state { display: inline-flex; align-items: center; gap: .4rem; }
+.nr-honeypot-block-state::before { content: ''; width: .42rem; height: .42rem; border-radius: 50%; background: var(--nr-muted); }
+.nr-honeypot-block-state[data-state="active"]::before { background: var(--nr-red); }
+.nr-honeypot-block-state[data-state="pending"]::before,
+.nr-honeypot-block-state[data-state="removing"]::before { background: var(--nr-blue); }
+.nr-honeypot-block-state[data-state="removed"]::before { background: var(--nr-green); }
 .nr-honeypot-pagination { justify-content: flex-end; }
+@media (max-width: 36rem) {
+  .nr-honeypot-head { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .nr-honeypot-counts > div { padding: .65rem .5rem; }
+}
 </style>

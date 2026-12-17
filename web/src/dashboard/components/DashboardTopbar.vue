@@ -3,12 +3,19 @@ import { useDashboard } from '../composables/useDashboard'
 import FontSizeSelector from '../../shared/components/FontSizeSelector.vue'
 
 const dashboard = useDashboard()
+defineProps<{ security?: boolean }>()
+defineEmits<{ closeSecurity: [] }>()
 </script>
 
 <template>
-  <header class="nr-topbar">
-    <button type="button" class="nr-mobile-menu" :aria-label="dashboard.i18n.t('dashboard_open_menu', '開啟功能選單')" @click="dashboard.state.sidebarOpen = true">☰</button>
-    <DashboardGuildSelect />
+  <header class="nr-topbar" :class="{ 'nr-topbar--security': security }">
+    <button v-if="security" type="button" class="nr-button is-secondary" @click="$emit('closeSecurity')">
+      <span aria-hidden="true">←</span> {{ dashboard.i18n.t('dashboard_breadcrumb', 'Dashboard') }}
+    </button>
+    <template v-else>
+      <button type="button" class="nr-mobile-menu" :aria-label="dashboard.i18n.t('dashboard_open_menu', '開啟功能選單')" @click="dashboard.state.sidebarOpen = true">☰</button>
+      <DashboardGuildSelect />
+    </template>
 
     <div class="nr-topbar-actions">
       <FontSizeSelector
@@ -26,8 +33,10 @@ const dashboard = useDashboard()
           @click="dashboard.i18n.setLanguage(language.code)"
         >{{ language.code === 'zh-TW' ? '繁' : language.code === 'zh-CN' ? '简' : 'EN' }}</button>
       </div>
-      <button type="button" class="nr-icon-button nr-directory-button" :aria-label="dashboard.i18n.t('dashboard_guild_list', '伺服器清單')" @click="dashboard.state.guildDirectoryOpen = true">◇</button>
-      <a class="nr-discord-button" href="https://discord.com/app" target="_blank" rel="noopener">{{ dashboard.i18n.t('dashboard_open_discord', '開啟 Discord') }} ↗</a>
+      <template v-if="!security">
+        <button type="button" class="nr-icon-button nr-directory-button" :aria-label="dashboard.i18n.t('dashboard_guild_list', '伺服器清單')" @click="dashboard.state.guildDirectoryOpen = true">◇</button>
+        <a class="nr-discord-button" href="https://discord.com/app" target="_blank" rel="noopener">{{ dashboard.i18n.t('dashboard_open_discord', '開啟 Discord') }} ↗</a>
+      </template>
     </div>
   </header>
 </template>

@@ -173,14 +173,19 @@ onBeforeUnmount(() => {
       </main>
     </template>
 
+    <template v-else-if="securityOpen && securityAvailable">
+      <DashboardTopbar security @close-security="securityOpen = false" />
+      <main class="nr-security-content">
+        <DashboardHoneypot />
+      </main>
+    </template>
+
     <template v-else>
-      <DashboardSidebar :security-available="securityAvailable" :security-open="securityOpen"
-        @open-security="openSecurity" @close-security="securityOpen = false" />
+      <DashboardSidebar :security-available="securityAvailable" @open-security="openSecurity" />
       <div class="nr-workspace">
         <DashboardTopbar />
         <main class="nr-content">
-          <DashboardHoneypot v-if="securityOpen && securityAvailable" />
-          <template v-else-if="dashboard.manageableGuilds.value.length && dashboard.state.selectedGuildId">
+          <template v-if="dashboard.manageableGuilds.value.length && dashboard.state.selectedGuildId">
             <header class="nr-page-head">
               <span class="nr-page-code">{{ dashboard.state.atHome ? '00' : activeCode }}</span>
               <div><p class="nr-breadcrumb"><button type="button" :aria-current="dashboard.state.atHome ? 'page' : undefined" @click="dashboard.openHome">{{ dashboard.i18n.t('dashboard_breadcrumb', '控制台') }}</button><template v-if="!dashboard.state.atHome"> / <span>{{ activeMeta.title }}</span></template></p><h1>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_title', '控制台首頁') : activeMeta.title }}</h1><h2>{{ dashboard.state.atHome ? dashboard.i18n.t('dashboard_home_description', '集中掌握伺服器狀態，快速前往常用管理功能。') : activeMeta.description }}</h2></div>
