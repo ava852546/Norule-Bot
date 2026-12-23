@@ -41,7 +41,7 @@ public class NumberChainService {
     }
 
     public void onMessageReceived(MessageReceivedEvent event) {
-        if (!event.isFromGuild() || event.getAuthor().isBot()) {
+        if (!event.isFromGuild() || event.isFromThread() || event.getAuthor().isBot()) {
             return;
         }
 
