@@ -4,9 +4,13 @@ import com.norule.musicbot.i18n.I18nService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MusicPlaybackTextCompanionTest {
     @TempDir
@@ -40,6 +44,32 @@ class MusicPlaybackTextCompanionTest {
                 "This video cannot be played right now. Please contact an administrator.",
                 text.companionPlaybackSkipped("en")
         );
+    }
+
+    @Test
+    void oldLanguageFilesUseCurrentPlaybackGuidanceWithoutReplacingCustomText() throws IOException {
+        for (String lang : new String[]{"zh-TW", "zh-CN", "en"}) {
+            Files.writeString(languageDir.resolve(lang + ".yml"), """
+                    music:
+                      youtube_companion_unavailable: Invidious Companion is currently unavailable.
+                      youtube_companion_timeout: Invidious Companion timed out while preparing this track.
+                      youtube_companion_stream_unavailable: Invidious Companion could not provide a playable audio stream for this track.
+                    """);
+        }
+        var i18n = I18nService.load(languageDir, "en");
+        var text = new MusicPlaybackText(() -> i18n);
+        for (String lang : new String[]{"zh-TW", "zh-CN", "en"}) {
+            for (String error : new String[]{"YOUTUBE_COMPANION_UNAVAILABLE", "YOUTUBE_COMPANION_TIMEOUT",
+                    "YOUTUBE_COMPANION_STREAM_UNAVAILABLE"}) {
+                String message = text.mapMusicLoadError(lang, error);
+                assertFalse(message.contains("Companion"));
+                assertTrue(message.contains("/report"));
+            }
+        }
+
+        Files.writeString(languageDir.resolve("en.yml"), "music:\n  youtube_companion_stream_unavailable: Try again soon.\n");
+        var reloaded = I18nService.load(languageDir, "en");
+        assertEquals("Try again soon.", reloaded.t("en", "music.youtube_companion_stream_unavailable"));
     }
 
     @Test
