@@ -15,6 +15,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -26,7 +27,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     public static final long DEBOUNCE_MILLIS = 750L;
     public static final long MIN_UPDATE_INTERVAL_MILLIS = 1_000L;
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelRefreshCoordinator.class);
-    private static final long QUIET_PERIOD = TimeUnit.SECONDS.toNanos(30);
+    private static final long IDLE_RESET = TimeUnit.MINUTES.toNanos(5);
+    private static final int MAX_PROGRESS_LEVEL = 4;
     private static final String MESSAGE_EDIT_ROUTE = "/channels/{id}/messages/{id}";
     private final Map<Long, RefreshState> states = new ConcurrentHashMap<>();
     private final Map<String, Patch> activePatches = new ConcurrentHashMap<>();
@@ -68,10 +70,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 if (coalesced) state.coalescedCount++;
                 if (reason.highPriority()) {
                     state.pending.removeIf(pending -> !pending.highPriority());
-                    if (state.backgroundTask && state.task != null) {
-                        state.task.cancel(false);
-                        state.task = null;
-                    }
+                    cancelProgressTask(state);
                 } else if (state.pending.stream().anyMatch(RefreshReason::highPriority)) {
                     return;
                 }
@@ -108,11 +107,20 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 }
                 ManualWork work = new ManualWork(prepareManual, new CompletableFuture<>(), nanoTime.getAsLong());
                 state.manual.add(work);
+                cancelProgressTask(state);
                 schedule(guildId, state);
                 return work.result();
             }
         }
         return CompletableFuture.failedFuture(new IllegalStateException("Music panel scheduler is closed."));
+    }
+
+    private static void cancelProgressTask(RefreshState state) {
+        if (state.backgroundTask && state.task != null) {
+            state.task.cancel(false);
+            state.task = null;
+            state.taskVersion++;
+        }
     }
 
     private void schedule(long guildId, RefreshState state) {
@@ -121,10 +129,10 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             try {
                 long now = nanoTime.getAsLong();
                 long remaining = state.submitted ? Math.max(0, state.nextSubmission - now) : 0;
-                long cooldown = cooldownRemaining(state, now);
                 // Stable per-guild staggering; foreground events retain the short debounce.
                 state.backgroundTask = state.manual.isEmpty()
                         && state.pending.stream().noneMatch(RefreshReason::highPriority);
+                long cooldown = cooldownRemaining(state, now, state.backgroundTask);
                 long debounce = DEBOUNCE_MILLIS + (state.backgroundTask
                         ? Math.floorMod(Long.hashCode(guildId), 251) : 0);
                 long ordinaryDelay = Math.max(TimeUnit.MILLISECONDS.toNanos(debounce), remaining);
@@ -151,7 +159,7 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 return;
             }
             state.task = null;
-            if (cooldownRemaining(state, nanoTime.getAsLong()) > 0) {
+            if (cooldownRemaining(state, nanoTime.getAsLong(), state.backgroundTask) > 0) {
                 schedule(guildId, state);
                 return;
             }
@@ -217,17 +225,17 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     private void finish(long guildId, RefreshState state, long generation, Update update, Throwable failure) {
         synchronized (state) {
             long now = nanoTime.getAsLong();
-            Patch patch = detachPatch(state);
-            if (patch != null && generation == state.generation) {
-                Feedback feedback = patch.feedback.get();
-                state.rateLimitedCount += feedback.count();
-                state.cooldown = feedback.cooldown();
-            }
             state.lastTotalMs = TimeUnit.NANOSECONDS.toMillis(now - state.activeRequestedAt);
             state.lastRestMs = state.admitted ? TimeUnit.NANOSECONDS.toMillis(now - state.admittedAt) : 0;
             Throwable cause = failure;
             while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
                 cause = cause.getCause();
+            }
+            Patch patch = detachPatch(state);
+            if (patch != null && generation == state.generation && !closed) {
+                Feedback feedback = patch.feedback.get();
+                state.rateLimitedCount += feedback.count();
+                state.cooldown = patch.completedCooldown(feedback, now, cause);
             }
             String result;
             if (closed || generation != state.generation || cause instanceof java.util.concurrent.CancellationException) {
@@ -409,6 +417,9 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         if (state == null) return "pendingRefresh=false inFlight=false scheduledCount=0 coalescedCount=0";
         synchronized (state) {
             var completion = metrics(guildId);
+            Feedback feedback = state.patch == null ? null : state.patch.feedback.get();
+            Cooldown cooldown = feedback != null && feedback.observed() != null ? feedback.observed() : state.cooldown;
+            long now = nanoTime.getAsLong();
             return "pendingRefresh=" + (!state.pending.isEmpty() || !state.manual.isEmpty())
                     + " inFlight=" + state.inFlight + " coalescedCount=" + state.coalescedCount
                     + " scheduledCount=" + state.scheduledCount
@@ -416,9 +427,11 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                             + completion.cancelled() + completion.skipped())
                     + " sentCount=" + state.sentCount + " unchangedCount=" + state.unchangedCount
                     + " preparedCount=" + state.preparedCount
-                    + " route429Count=" + state.rateLimitedCount + " reasons=" + state.activeReasons
+                    + " route429Count=" + (state.rateLimitedCount + (feedback == null ? 0 : feedback.count()))
+                    + " reasons=" + state.activeReasons
                     + " cooldownDeferredCount=" + state.cooldownDeferredCount
-                    + " cooldownMs=" + TimeUnit.NANOSECONDS.toMillis(cooldownRemaining(state, nanoTime.getAsLong()))
+                    + " cooldownMs=" + (cooldown == null ? 0 : TimeUnit.NANOSECONDS.toMillis(cooldown.remaining(now, false)))
+                    + " progressCooldownMs=" + (cooldown == null ? 0 : TimeUnit.NANOSECONDS.toMillis(cooldown.remaining(now, true)))
                     + " scheduleWaitMs=" + state.lastScheduleWaitMs + " admissionWaitMs=" + state.lastAdmissionWaitMs
                     + " restMs=" + state.lastRestMs + " totalMs=" + state.lastTotalMs
                     + " p95LatencyMs=" + completion.p95Ms() + " p99LatencyMs=" + completion.p99Ms()
@@ -497,8 +510,8 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
                 || !Long.toUnsignedString(patch.channelId).equals(limit.channelId())
                 || !Long.toUnsignedString(patch.messageId).equals(limit.messageId())) return null;
         patch.feedback.updateAndGet(previous -> new Feedback(previous.count() + 1,
-                limit.global() || limit.retryAfterMs() < 0 ? previous.cooldown()
-                        : Cooldown.observe(patch, previous.cooldown(), limit)));
+                limit.global() ? previous.observed() : Cooldown.observe(patch,
+                        previous.observed() == null ? patch.baseline : previous.observed(), limit)));
         return patch.guildId;
     }
 
@@ -514,35 +527,51 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
     void expireCooldowns() {
         long now = nanoTime.getAsLong();
         states.values().forEach(state -> {
-            synchronized (state) { cooldownRemaining(state, now); }
+            synchronized (state) { cooldownRemaining(state, now, true); }
         });
     }
 
-    private static long cooldownRemaining(RefreshState state, long now) {
+    private static long cooldownRemaining(RefreshState state, long now, boolean progress) {
         Cooldown cooldown = state.cooldown;
         if (cooldown == null) return 0;
-        long remaining = Math.max(0, cooldown.until() - now);
-        if (remaining == 0 && now - cooldown.observedAt() >= QUIET_PERIOD
-                && !state.inFlight && state.pending.isEmpty() && state.manual.isEmpty()) state.cooldown = null;
-        return remaining;
+        if (!state.inFlight && cooldown.remaining(now, true) == 0 && now - cooldown.progressUntil() >= IDLE_RESET) {
+            state.cooldown = null;
+            return 0;
+        }
+        return cooldown.remaining(now, progress);
     }
 
     private record RateLimitKey(String route, String bucketHash, String majorResourceId, String scope) {}
 
-    private record Cooldown(long channelId, long messageId, RateLimitKey key, long observedAt, long until, int strikes) {
+    private record Cooldown(long channelId, long messageId, RateLimitKey key, long until, long progressUntil, int strikes) {
+        // Foreground changes respect the resource deadline but can preempt optional progress updates.
+        long remaining(long now, boolean progress) {
+            return Math.max(Math.max(0, until - now), progress ? progressUntil - now : 0);
+        }
+
+        private static long progressDeadline(long now, int strikes) {
+            int seconds = switch (strikes) {
+                case 1 -> 15;
+                case 2 -> 30;
+                case 3 -> 60;
+                default -> 120;
+            };
+            return now + TimeUnit.SECONDS.toNanos(seconds);
+        }
+
         static Cooldown observe(Patch patch, Cooldown previous, RateLimit limit) {
             var key = new RateLimitKey(limit.route(), limit.bucketHash(), limit.majorResourceId(), limit.scope());
             long now = limit.observedAtNanos();
-            int strikes = 1;
-            if (previous != null && Objects.equals(previous.key(), key)) {
-                long quiet = Math.max(0, now - previous.observedAt());
-                strikes = Math.min(5, Math.max(0, previous.strikes() - (int) Math.min(5, quiet / QUIET_PERIOD)) + 1);
-            }
-            long interval = strikes == 1 ? limit.retryAfterMs() : Math.max(limit.retryAfterMs(), strikes * 1_000L);
+            int strikes = previous != null && (previous.key() == null || Objects.equals(previous.key(), key))
+                    ? Math.min(5, previous.strikes() + 1) : 1;
+            long interval = Math.max(limit.retryAfterMs(), strikes * 1_000L);
             long until = now + Math.min(Long.MAX_VALUE / 2, TimeUnit.MILLISECONDS.toNanos(interval));
             if (previous != null && previous.until() - until > 0) until = previous.until();
-            long latestObservation = previous != null && previous.observedAt() - now > 0 ? previous.observedAt() : now;
-            return new Cooldown(patch.channelId, patch.messageId, key, latestObservation, until, strikes);
+            return new Cooldown(patch.channelId, patch.messageId, key, until, progressDeadline(now, strikes), strikes);
+        }
+
+        Cooldown restartProgressDelay(long now, int level) {
+            return level == 0 ? null : new Cooldown(channelId, messageId, key, until, progressDeadline(now, level), level);
         }
 
         boolean matches(long channelId, long messageId) {
@@ -550,13 +579,14 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
         }
     }
 
-    private record Feedback(long count, Cooldown cooldown) {}
+    private record Feedback(long count, Cooldown observed) {}
 
     private static final class Patch {
         final long guildId;
         final long channelId;
         final long messageId;
         final String requestId;
+        final Cooldown baseline;
         final AtomicReference<Feedback> feedback;
 
         Patch(long guildId, long channelId, long messageId, String requestId, Cooldown cooldown) {
@@ -564,7 +594,27 @@ public final class MusicPanelRefreshCoordinator implements AutoCloseable {
             this.channelId = channelId;
             this.messageId = messageId;
             this.requestId = requestId;
-            this.feedback = new AtomicReference<>(new Feedback(0, cooldown));
+            this.baseline = cooldown;
+            this.feedback = new AtomicReference<>(new Feedback(0, null));
+        }
+
+        Cooldown completedCooldown(Feedback feedback, long now, Throwable failure) {
+            Cooldown observed = feedback.observed();
+            if (observed != null) {
+                // JDA may have spent the whole interval retrying. Start progress backoff at completion.
+                return observed.restartProgressDelay(now, Math.min(MAX_PROGRESS_LEVEL, observed.strikes()));
+            }
+            if (feedback.count() != 0) return baseline; // Global limits belong to JDA and background admission.
+            if (failure instanceof TimeoutException) {
+                int level = baseline == null ? 1 : Math.min(MAX_PROGRESS_LEVEL, baseline.strikes() + 1);
+                return new Cooldown(channelId, messageId, baseline == null ? null : baseline.key(),
+                        now, Cooldown.progressDeadline(now, level), level);
+            }
+            // Require a clean PATCH after the full interval before speeding up again.
+            if (failure == null && baseline != null && baseline.remaining(now, true) == 0) {
+                return baseline.restartProgressDelay(now, baseline.strikes() - 1);
+            }
+            return baseline;
         }
 
         boolean matches(long channelId, long messageId) {

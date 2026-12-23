@@ -8,6 +8,7 @@ import net.dv8tion.jda.api.requests.ErrorResponse;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
 final class PanelRefreshFailurePolicy {
@@ -39,6 +40,9 @@ final class PanelRefreshFailurePolicy {
     }
 
     PanelFailure classify(Throwable failure) {
+        if (failure instanceof TimeoutException) {
+            return new PanelFailure(FailureDisposition.KEEP_STATE, "PANEL_UPDATE_TIMEOUT", null);
+        }
         if (failure instanceof InsufficientPermissionException insufficientPermission) {
             return new PanelFailure(
                     FailureDisposition.KEEP_STATE,

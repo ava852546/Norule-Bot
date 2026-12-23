@@ -134,6 +134,7 @@ music:
   panel_text_channel_only: "音乐面板只能创建在文字频道。"
   panel_ready: "音乐控制面板已在 {channel} 创建或更新。"
   panel_update_failed: "更新音乐面板失败：{error}"
+  panel_update_timeout: "Discord 响应超时"
   panel_permission_MANAGE_CHANNEL: "管理频道"
   panel_permission_MESSAGE_HISTORY: "读取消息历史"
   panel_provision_missing_permission: "无法创建音乐控制频道。请在服务器设置 → 身份组为 NoRule Bot 启用「{permission}」，再运行 /music-panel，或在 /settings 选择现有频道。"

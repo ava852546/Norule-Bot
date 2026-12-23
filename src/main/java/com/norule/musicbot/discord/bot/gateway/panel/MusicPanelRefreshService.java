@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,6 +36,8 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class MusicPanelRefreshService {
     public MusicPanelRefreshCoordinator.RuntimeMetrics runtimeMetrics() { return coordinator.runtimeMetrics(); }
     private static final Logger LOGGER = LoggerFactory.getLogger(MusicPanelRefreshService.class);
+    private static final int PROGRESS_TIMEOUT_SECONDS = 10;
+    private static final int FOREGROUND_TIMEOUT_SECONDS = 15;
 
     private final MusicCommandService owner;
     private final MusicPanelStateStore stateStore;
@@ -1064,7 +1068,8 @@ public final class MusicPanelRefreshService {
                                     .replace("pendingRefresh=", "candidatePendingRefresh=")
                                     .replace("inFlight=", "candidateInFlight=")
                                     .replace("coalescedCount=", "candidateCoalescedCount="));
-            // Measure after payload creation, at REST admission (not background queue insertion).
+            // JDA checks the deadline before dispatch/retry. Only its terminal callback releases the flight.
+            action.timeout(background ? PROGRESS_TIMEOUT_SECONDS : FOREGROUND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             DiscordRateLimitInterceptor.identifyPanelEdit(action, operation.requestId());
             coordinator.patchSubmitted(guildId, ref.channelId, ref.messageId, operation.requestId());
             action.queue(success -> {
@@ -1100,7 +1105,9 @@ public final class MusicPanelRefreshService {
                             return;
                         }
                         handlePanelFailure(guildId, ref.channelId, ref.messageId, failure, true);
-                        result.completeExceptionally(failure);
+                        result.completeExceptionally(failure instanceof TimeoutException
+                                ? new TimeoutException(owner.musicText(owner.lang(guildId), "panel_update_timeout"))
+                                : failure);
                     });
         } catch (RuntimeException failure) {
             handlePanelFailure(guildId, ref.channelId, ref.messageId, failure, true);

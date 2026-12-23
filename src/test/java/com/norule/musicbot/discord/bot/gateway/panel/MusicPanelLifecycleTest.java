@@ -628,6 +628,47 @@ class MusicPanelLifecycleTest {
     }
 
     @Test
+    void progressDeadlineWaitsForJdaThenSendsOnlyTheLatestForegroundChange() {
+        seed(10, 100);
+        progressQueue = new com.norule.musicbot.discord.bot.gateway.DiscordBackgroundRestQueue(scheduler, scheduler::nanos);
+        simulatedProgress = true;
+        discord.connected = true;
+        discord.delayEdits = true;
+        panels.refreshPanelPeriodic(1);
+        drain();
+        scheduler.advance(1_000);
+        assertEquals(List.of(10L), discord.editTimeouts);
+        panels.requestRefresh(1, RefreshReason.TRACK_START);
+        panels.requestRefresh(1, RefreshReason.VOLUME_CHANGED);
+        scheduler.advance(12_000);
+        assertEquals(1, discord.editResults.size(), "Only a terminal JDA callback releases the barrier");
+        discord.editResults.getFirst().completeExceptionally(new java.util.concurrent.TimeoutException());
+        assertTrue(store.isActivePanel(1, 10, 100));
+        assertEquals(0, store.getLastRefreshAt(1));
+        drain();
+        assertEquals(List.of(10L, 15L), discord.editTimeouts);
+        discord.editResults.getLast().complete(discord.messages.get(100L));
+        assertTrue(store.getLastRefreshAt(1) > 0);
+        assertTrue(discord.deletes.isEmpty());
+        assertTrue(discord.creates.isEmpty());
+    }
+
+    @Test
+    void timedOutPlayPatchKeepsTheBindingAndReportsLocalizedFailureOnce() {
+        seed(10, 100);
+        discord.delayEdits = true;
+        var errors = new ArrayList<String>();
+        panels.playQueued(discord.guild, 20L, modes.resolve(discord.guild), "/play", errors::add);
+        drain();
+        discord.editResults.getFirst().completeExceptionally(new java.util.concurrent.TimeoutException("RestAction has timed out"));
+        drain();
+        assertEquals(List.of("Discord took too long to respond"), errors);
+        assertEquals(List.of(15L), discord.editTimeouts);
+        assertTrue(store.isActivePanel(1, 10, 100));
+        assertEquals(0, store.getLastRefreshAt(1));
+    }
+
+    @Test
     void delayedPatchFailureAfterSuccessfulPlaybackNotifiesSeparatelyOnce() {
         seed(10, 100);
         discord.delayEdits = true;
@@ -1589,6 +1630,7 @@ class MusicPanelLifecycleTest {
         final List<CompletableFuture<Message>> createResults = new ArrayList<>();
         final List<Message> createdMessages = new ArrayList<>();
         final List<CompletableFuture<Message>> editResults = new ArrayList<>();
+        final List<Long> editTimeouts = new ArrayList<>();
         boolean delayCreates;
         boolean delayEdits;
         boolean connected;
@@ -1718,6 +1760,10 @@ class MusicPanelLifecycleTest {
         Object action(Class<?> type, java.util.function.Supplier<CompletableFuture<?>> work) {
             return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (o, m, a) -> switch (m.getName()) {
                 case "setComponents" -> o;
+                case "timeout" -> {
+                    editTimeouts.add(((java.util.concurrent.TimeUnit) a[1]).toSeconds((long) a[0]));
+                    yield o;
+                }
                 case "submit" -> work.get();
                 case "queue" -> {
                     work.get().whenComplete((value, failure) -> {

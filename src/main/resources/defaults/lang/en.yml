@@ -134,6 +134,7 @@ music:
   panel_text_channel_only: "The music panel requires a text channel."
   panel_ready: "The music panel is ready in {channel}."
   panel_update_failed: "Failed to update the music panel: {error}"
+  panel_update_timeout: "Discord took too long to respond"
   panel_permission_MANAGE_CHANNEL: "Manage Channels"
   panel_permission_MESSAGE_HISTORY: "Read Message History"
   panel_provision_missing_permission: "Could not create the music control channel. In Server Settings → Roles, grant NoRule Bot {permission}, then run /music-panel again. You can also select an existing channel in /settings."

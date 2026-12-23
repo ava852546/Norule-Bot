@@ -16,6 +16,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -148,6 +149,116 @@ class MusicPanelRefreshCoordinatorTest {
         assertEquals(List.of("1:volume 30", "2:skip", "1:latest after stop"), sent);
         assertTrue(coordinator.diagnostics(1).contains("route429Count=2"));
         assertTrue(coordinator.diagnostics(1).contains("cooldownDeferredCount=1"));
+    }
+
+    @Test
+    void repeatedLimitsBackOffProgressFromCompletionAndCleanPatchesRestoreNormalCadence() {
+        requestAndDrain(1);
+        int[] intervals = {15_000, 30_000, 60_000, 120_000, 120_000};
+        for (int attempt = 0; attempt < intervals.length; attempt++) {
+            String id = "limited-" + attempt;
+            coordinator.patchSubmitted(1, 10, 100, id);
+            coordinator.observeRateLimit(sharedLimit(id, 5_000));
+            scheduler.advance(6_000);
+            flights.getLast().completeExceptionally(new TimeoutException());
+            assertEquals(0, scheduler.pending(), "A timeout must not enqueue a retry");
+            assertNextProgressAfter(intervals[attempt]);
+        }
+        for (int interval : new int[]{60_000, 30_000, 15_000, 8_000}) {
+            coordinator.patchSubmitted(1, 10, 100, "success-" + interval);
+            flights.getLast().complete(null);
+            if (interval == 8_000) {
+                assertTrue(coordinator.diagnostics(1).contains("progressCooldownMs=0"));
+                // The ordinary 8-second gate belongs to the service.
+                scheduler.advance(interval);
+                assertNextProgressAfter(751);
+            } else {
+                assertNextProgressAfter(interval);
+            }
+        }
+    }
+
+    private void assertNextProgressAfter(int millis) {
+        int before = sent.size();
+        content = "progress-" + before;
+        coordinator.requestRefresh(1, RefreshReason.PERIODIC_REFRESH);
+        scheduler.advance(millis - 1);
+        assertEquals(before, sent.size());
+        scheduler.advance(1);
+        assertEquals(before + 1, sent.size());
+    }
+
+    @Test
+    void successfulJdaRetryStillSlowsProgressAndIdlePanelDropsItsHistory() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "retried");
+        coordinator.observeRateLimit(sharedLimit("retried", 5_000));
+        scheduler.advance(5_000);
+        flights.getFirst().complete(null);
+        assertTrue(coordinator.diagnostics(1).contains("progressCooldownMs=15000"));
+        scheduler.advance(315_000);
+        coordinator.expireCooldowns();
+        content = "fresh session";
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "later");
+        coordinator.observeRateLimit(sharedLimit("later", 5_000));
+        scheduler.advance(5_000);
+        flights.getLast().complete(null);
+        assertNextProgressAfter(15_000);
+    }
+
+    @Test
+    void activeRetriesAreVisibleAndForegroundSupersedesBackoffWithoutBypassingRetryAfter() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "slow");
+        coordinator.observeRateLimit(sharedLimit("slow", 5_000));
+        scheduler.advance(5_000);
+        coordinator.observeRateLimit(sharedLimit("slow", 6_000));
+        assertTrue(coordinator.diagnostics(1).contains("route429Count=2"));
+        assertTrue(coordinator.diagnostics(1).contains("progressCooldownMs=30000"));
+        flights.getFirst().completeExceptionally(new TimeoutException());
+        coordinator.requestRefresh(1, RefreshReason.PERIODIC_REFRESH);
+        scheduler.advance(1_000);
+        coordinator.requestRefresh(1, RefreshReason.TRACK_START);
+        content = "new track";
+        scheduler.advance(4_999);
+        assertEquals(1, sent.size());
+        scheduler.advance(1);
+        assertEquals(List.of("1:volume 30", "1:new track"), sent);
+        assertEquals(Set.of(RefreshReason.TRACK_START), renderedReasons);
+        assertEquals(0, scheduler.pending());
+    }
+
+    @Test
+    void timeoutWithout429DefersOnlyProgressAndManualWorkCanStillRun() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "timeout");
+        flights.getFirst().completeExceptionally(new TimeoutException());
+        coordinator.requestRefresh(1, RefreshReason.PERIODIC_REFRESH);
+        var manual = coordinator.submit(1, () -> CompletableFuture.completedFuture(null));
+        scheduler.advance(1_000);
+        assertTrue(manual.isDone());
+        assertTrue(coordinator.diagnostics(1).contains("progressCooldownMs=14000"));
+        assertTrue(coordinator.diagnostics(1).contains("route429Count=0"));
+        content = "fresh";
+        scheduler.advance(14_000);
+        assertEquals("1:fresh", sent.getLast());
+    }
+
+    @Test
+    void globalLimitDoesNotRaisePanelBackoffAndLongResourceLimitIsNeverCapped() {
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "global");
+        coordinator.observeRateLimit(new RateLimit("PATCH", "/channels/{id}/messages/{id}", "10", null, "10", "100",
+                30_000, -1, "global", true, 1, "global", "MUSIC_PANEL_REFRESH", true, scheduler.nanos()));
+        flights.getFirst().completeExceptionally(new TimeoutException());
+        assertTrue(coordinator.diagnostics(1).contains("progressCooldownMs=0"));
+        content = "local";
+        requestAndDrain(1);
+        coordinator.patchSubmitted(1, 10, 100, "local");
+        coordinator.observeRateLimit(sharedLimit("local", 180_000));
+        flights.getLast().completeExceptionally(new TimeoutException());
+        assertNextProgressAfter(180_000);
     }
 
     @Test
