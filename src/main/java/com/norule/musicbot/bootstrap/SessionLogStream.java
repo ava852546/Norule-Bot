@@ -8,8 +8,10 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -168,21 +170,33 @@ final class SessionLogStream extends OutputStream {
         try {
             if (!directory.equals(directory.toRealPath())) return;
             var history = new ArrayList<History>();
-            long total = 0;
             try (var entries = Files.newDirectoryStream(directory, "console-*.log*")) {
                 for (Path path : entries) {
                     if (path.equals(active.path()) || compressing.contains(path) || !recognized(path)) continue;
-                    var attrs = attributes(path);
+                    BasicFileAttributes attrs;
+                    try {
+                        attrs = attributes(path);
+                    } catch (NoSuchFileException removed) {
+                        // Another session cleaned this entry after the directory was enumerated.
+                        continue;
+                    } catch (AccessDeniedException denied) {
+                        // Windows can deny access while another session finishes deleting a file.
+                        LOG.warn("event=SESSION_LOG_ENTRY_SKIPPED reason={}", denied.getClass().getSimpleName());
+                        continue;
+                    }
                     if (!attrs.isRegularFile() || inUse(path)) continue;
                     history.add(new History(path, attrs.lastModifiedTime(), attrs.size(), attrs.fileKey()));
-                    total += attrs.size();
                 }
             }
             var cutoff = clock.instant().minus(limits.retention());
-            history.sort(Comparator.comparing(History::modified).thenComparing(History::path));
+            // Budget newest first so a concurrent deletion of an older file cannot evict a newer one.
+            history.sort(Comparator.comparing(History::modified).thenComparing(History::path).reversed());
+            long total = 0;
             for (var entry : history) {
-                if (!entry.modified().toInstant().isBefore(cutoff) && total <= limits.historyBytes()) break;
-                if (remove(entry)) total -= entry.size();
+                total += entry.size();
+                if (entry.modified().toInstant().isBefore(cutoff) || total > limits.historyBytes()) {
+                    remove(entry);
+                }
             }
         } catch (IOException | RuntimeException failure) {
             LOG.warn("event=SESSION_LOG_CLEANUP_FAILED reason={}", failure.getClass().getSimpleName());
@@ -199,24 +213,22 @@ final class SessionLogStream extends OutputStream {
         }
     }
 
-    private boolean remove(History entry) {
+    private void remove(History entry) {
         Path path = entry.path();
         try {
-            if (path.equals(active.path()) || !directory.equals(directory.toRealPath())) return false;
+            if (path.equals(active.path()) || !directory.equals(directory.toRealPath())) return;
             try (var channel = FileChannel.open(path, WRITE, NOFOLLOW_LINKS);
                  var lock = channel.tryLock(LOCK_POSITION, 1, false)) {
-                if (lock == null) return false;
+                if (lock == null) return;
                 var current = attributes(path);
                 if (!current.isRegularFile() || !java.util.Objects.equals(entry.fileKey(), current.fileKey())
-                        || entry.size() != current.size() || !entry.modified().equals(current.lastModifiedTime())) return false;
+                        || entry.size() != current.size() || !entry.modified().equals(current.lastModifiedTime())) return;
                 Files.delete(path);
-                return true;
             }
-        } catch (OverlappingFileLockException | java.nio.file.NoSuchFileException inUse) {
-            return false;
+        } catch (OverlappingFileLockException | NoSuchFileException unavailable) {
+            // Another session locked or removed the file after it was scanned.
         } catch (IOException | SecurityException failure) {
             LOG.warn("event=SESSION_LOG_DELETE_FAILED reason={}", failure.getClass().getSimpleName());
-            return false;
         }
     }
 
