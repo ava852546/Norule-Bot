@@ -172,10 +172,70 @@ class PlaylistLoadCoordinatorTest {
         }
     }
 
+    @Test
+    void cooldownKeepsPendingEntriesUntilRecovery() {
+        ManualLoadTimer timer = new ManualLoadTimer();
+        var ready = new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<Integer> started = new ArrayList<>();
+        try (var coordinator = new PlaylistLoadCoordinator(timer.clock, timer)) {
+            var tracks = tasks(2, index -> {
+                started.add(index);
+                return CompletableFuture.completedFuture(new PlaylistLoadCoordinator.TrackResult(1, 1, false, false));
+            });
+            var submission = coordinator.submit(1, 5L, "Example", tracks, "", index -> ready.get(), index -> true);
+            timer.runReady();
+            assertTrue(started.isEmpty());
+            assertFalse(submission.completion().toCompletableFuture().isDone());
+            ready.set(true);
+            timer.advance(60_000);
+            assertEquals(List.of(0, 1), started);
+            assertEquals(0, submission.completion().toCompletableFuture().join().skipped());
+        }
+    }
+
+    @Test
+    void cooldownRetryIsBounded() {
+        ManualLoadTimer timer = new ManualLoadTimer();
+        try (var coordinator = new PlaylistLoadCoordinator(timer.clock, timer)) {
+            var tracks = tasks(2, index -> CompletableFuture
+                    .completedFuture(new PlaylistLoadCoordinator.TrackResult(1, 1, false, false)));
+            var submission = coordinator.submit(1, 5L, "Example", tracks, "", index -> false, index -> true);
+            timer.runReady();
+            assertFalse(submission.completion().toCompletableFuture().isDone());
+            timer.advance(60_000);
+            timer.advance(60_000);
+            timer.advance(60_000);
+            assertEquals(2, submission.completion().toCompletableFuture().join().skipped());
+        }
+    }
+
+    @Test
+    void cancellationDuringCooldownDoesNotRestartWork() {
+        ManualLoadTimer timer = new ManualLoadTimer();
+        var ready = new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<Integer> started = new ArrayList<>();
+        try (var coordinator = new PlaylistLoadCoordinator(timer.clock, timer)) {
+            var tracks = tasks(2, index -> {
+                started.add(index);
+                return CompletableFuture.completedFuture(new PlaylistLoadCoordinator.TrackResult(1, 1, false, false));
+            });
+            var submission = coordinator.submit(1, 5L, "Example", tracks, "", index -> ready.get(), index -> true);
+            timer.runReady();
+            coordinator.cancelGuild(1);
+            ready.set(true);
+            timer.advance(60_000);
+            assertTrue(started.isEmpty());
+            assertEquals(2, submission.completion().toCompletableFuture().join().cancelled());
+        }
+    }
+
     private static List<Function<PlaylistLoadCoordinator.EntryContext, CompletionStage<PlaylistLoadCoordinator.TrackResult>>> tasks(
             int count, Function<Integer, CompletionStage<PlaylistLoadCoordinator.TrackResult>> task) {
         List<Function<PlaylistLoadCoordinator.EntryContext, CompletionStage<PlaylistLoadCoordinator.TrackResult>>> result = new ArrayList<>();
-        for (int i = 0; i < count; i++) { int index = i; result.add(ignored -> task.apply(index)); }
+        for (int i = 0; i < count; i++) {
+            int index = i;
+            result.add(ignored -> task.apply(index));
+        }
         return result;
     }
 }

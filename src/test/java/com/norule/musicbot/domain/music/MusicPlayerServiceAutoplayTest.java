@@ -73,7 +73,8 @@ class MusicPlayerServiceAutoplayTest {
     private boolean detached;
     private boolean connected = true;
     private boolean autoplay = true;
-    private boolean youtubeAvailable = true;
+    private volatile boolean youtubeAvailable = true;
+    private volatile java.util.concurrent.CountDownLatch availabilityChecked;
     private final List<String> searches = new ArrayList<>();
     private final List<AudioLoadResultHandler> loads = new ArrayList<>();
     private final java.util.concurrent.BlockingQueue<AudioLoadResultHandler> submittedLoads = new java.util.concurrent.LinkedBlockingQueue<>();
@@ -84,7 +85,7 @@ class MusicPlayerServiceAutoplayTest {
         CipherPolicy policy = new CipherPolicy(false);
         YouTubePlaybackTrackFactory tracks = new YouTubePlaybackTrackFactory() {
             @Override public AudioTrack prepare(String id, AudioTrack track) { return track; }
-            @Override public boolean available(long guildId) { return youtubeAvailable; }
+            @Override public boolean available(long guildId) { var checked = availabilityChecked; if (checked != null) checked.countDown(); return youtubeAvailable; }
         };
         service = new MusicPlayerService(tempDir, ignored -> 100, ignored -> 365, ignored -> 100,
                 config, tempDir.resolve("music.db"), SpotifyPlaylistInspector.noOp(), tracks,
@@ -350,16 +351,18 @@ class MusicPlayerServiceAutoplayTest {
         assertEquals(1, result.loaded()); assertEquals(1, result.queued()); assertEquals(2, result.failed());
     }
 
-    @Test void cooldownSkipsEntireYoutubePlaylistBeforeLavaPlayerSubmission() throws Exception {
+    @Test void cooldownKeepsYoutubePlaylistPendingUntilCancelled() throws Exception {
         saveYoutubePlaylist(false);
         youtubeAvailable = false;
+        availabilityChecked = new java.util.concurrent.CountDownLatch(1);
         var batch = service.loadPlaylistAsync(guild, "Batch", 1L, "fixture", null);
-        var result = batch.completion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
-        assertEquals(100, result.skipped());
-        assertEquals(0, result.submitted());
-        assertEquals(0, result.pending());
-        assertEquals("SOURCE_UNAVAILABLE", result.state().name());
+        assertTrue(availabilityChecked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.TimeoutException.class, () -> batch.completion().toCompletableFuture().get(200, java.util.concurrent.TimeUnit.MILLISECONDS));
         assertTrue(submittedLoads.isEmpty());
+        service.cancelLoads(GUILD_ID);
+        var result = batch.completion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(100, result.cancelled());
+        assertEquals(0, result.submitted());
         youtubeAvailable = true;
         var next = service.loadPlaylistAsync(guild, "Batch", 1L, "fixture", null);
         assertEquals("ACCEPTED", next.status().name());

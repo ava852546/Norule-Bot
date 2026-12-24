@@ -2401,7 +2401,7 @@ public class MusicPlayerService {
                     String key = progress.queued == 0 && message != null && message.startsWith("LOAD_FAILED:")
                             ? message.substring("LOAD_FAILED:".length()) : null;
                     boolean skipped = "YOUTUBE_SOURCE_COOLDOWN".equals(key);
-                    if (skipped || "YOUTUBE_HTTP_RATE_LIMITED".equals(key) || "YOUTUBE_BOT_DETECTED".equals(key)
+                    if ("YOUTUBE_HTTP_RATE_LIMITED".equals(key) || "YOUTUBE_BOT_DETECTED".equals(key)
                             || "YOUTUBE_COMPANION_AUTH_FAILED".equals(key)) youtubeStopped.set(true);
                     completed.complete(new PlaylistLoadCoordinator.TrackResult(progress.loaded, progress.queued,
                             progress.queued == 0 && !skipped, skipped, key));
@@ -2415,12 +2415,8 @@ public class MusicPlayerService {
         // Slash and prefix loads append to the same queue. A translated label is not an operation.
         String operation = "append:" + requesterId;
         var submission = playlistLoads.submit(guildId, requesterId, playlistName, tasks, operation,
-                index -> {
-                    if (!youtubeEntries.get(index)) return true;
-                    if (youtubeStopped.get()) return false;
-                    if (!youtubePlaybackAvailable(guildId)) youtubeStopped.set(true);
-                    return !youtubeStopped.get();
-                });
+            index -> !youtubeEntries.get(index) || (!youtubeStopped.get() && youtubePlaybackAvailable(guildId)),
+            index -> youtubeEntries.get(index) && !youtubeStopped.get());
         if (submission.status() == PlaylistLoadCoordinator.Status.ACCEPTED) {
             resumeIfPaused(manager.getPlayer(), guildId);
             submission.completion().thenAccept(result -> {

@@ -69,10 +69,11 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
                              List<Function<EntryContext, CompletionStage<TrackResult>>> tracks) {
         return submit(guildId, userId, playlist, tracks, "", index -> true);
     }
+    public Submission submit(long guildId, Long userId, String playlist, List<Function<EntryContext, CompletionStage<TrackResult>>> tracks, String operation, IntPredicate available) { return submit(guildId, userId, playlist, tracks, operation, available, index -> false); }
 
     public Submission submit(long guildId, Long userId, String playlist,
                              List<Function<EntryContext, CompletionStage<TrackResult>>> tracks,
-                             String operation, IntPredicate available) {
+                             String operation, IntPredicate available, IntPredicate retryable) {
         Key key = new Key(guildId, playlist == null ? "" : playlist.trim().toLowerCase(Locale.ROOT), operation);
         Job job;
         synchronized (this) {
@@ -88,7 +89,7 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
             if (jobs.keySet().stream().filter(k -> k.guildId == guildId).count() >= GUILD_BATCH_LIMIT
                     || closed || pending + tracks.size() > GLOBAL_LIMIT || guildPending + tracks.size() > GUILD_LIMIT)
                 return new Submission(Status.FULL, null, CompletableFuture.completedFuture(null));
-            job = new Job(key, userId, tracks, clock.millis(), available);
+            job = new Job(key, userId, tracks, clock.millis(), available, retryable);
             jobs.put(key, job);
             pending += tracks.size();
             job.timeout = executor.schedule(() -> {
@@ -111,6 +112,7 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
             while (job.finished < job.tracks.size()) {
                 try {
                     if (job.available.test(job.finished)) break;
+                    if (job.retryable.test(job.finished) && job.recoveryAttempts++ < 3) { executor.schedule(() -> next(job), 60, TimeUnit.SECONDS); return; }
                     job.skipped++;
                     if (job.errorKey == null) job.errorKey = "YOUTUBE_SOURCE_COOLDOWN";
                 } catch (RuntimeException failure) {
@@ -234,6 +236,8 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
         volatile int finished;
         String errorKey;
         final IntPredicate available;
+        final IntPredicate retryable;
+        int recoveryAttempts;
         int loaded;
         int queued;
         int entryLoaded;
@@ -241,10 +245,11 @@ public final class PlaylistLoadCoordinator implements AutoCloseable {
         int failed;
         int skipped;
         int cancelled;
-        Job(Key key, Long userId, List<Function<EntryContext, CompletionStage<TrackResult>>> tracks, long started, IntPredicate available) {
+        Job(Key key, Long userId, List<Function<EntryContext, CompletionStage<TrackResult>>> tracks, long started, IntPredicate available, IntPredicate retryable) {
             this.key = key; this.userId = userId; this.tracks = List.copyOf(tracks);
             this.started = started;
             this.available = available;
+            this.retryable = retryable;
             this.playlistId = UUID.nameUUIDFromBytes(key.playlist.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         }
     }
