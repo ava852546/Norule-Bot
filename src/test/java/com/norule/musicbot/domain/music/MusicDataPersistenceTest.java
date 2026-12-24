@@ -245,6 +245,39 @@ class MusicDataPersistenceTest {
         assertEquals(200, restored.getStats(1).todayPlaybackMillis());
     }
 
+    @Test
+    void batchPlaylistAddRespectsOwnerDuplicatesAndHundredTrackLimit() throws Exception {
+        Path path = directory.resolve("batch.db");
+        var service = new MusicDataService(directory, null, null, ignored -> 200, path);
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS,
+                service.savePlaylist(1, "saved", List.of(entry("first")), 7L, "listener").status());
+        var inputs = new ArrayList<MusicDataService.PlaybackEntry>();
+        inputs.add(entry("first"));
+        for (int i = 1; i <= 104; i++)
+            inputs.add(entry("song-" + i));
+        assertEquals(MusicDataService.PlaylistMutationStatus.NOT_OWNER,
+                service.addPlaylistTracks(1, "saved", inputs, 8L).status());
+        assertEquals(1, service.getPlaylistTracks(1, "saved").size());
+        var result = service.addPlaylistTracks(1, "saved", inputs, 7L);
+        assertEquals(99, result.batchAdded());
+        assertEquals(1, result.batchSkipped());
+        assertEquals(100, result.trackCount());
+        var titles = service.getPlaylistTracks(1, "saved").stream().map(MusicDataService.PlaybackEntry::title).toList();
+        assertTrue(titles.contains("song-99"));
+        assertFalse(titles.contains("song-100"));
+        var full = service.addPlaylistTracks(1, "saved", inputs, 7L);
+        assertEquals(0, full.batchAdded());
+        assertEquals(100, full.batchSkipped());
+        assertEquals(MusicDataService.PlaylistMutationStatus.EMPTY,
+                service.addPlaylistTracks(1, "saved", List.of(), 7L).status());
+        assertTrue(service.stopPersistence(Duration.ofSeconds(10)));
+        var restored = new MusicDataService(directory, null, null, ignored -> 200, path);
+        assertEquals(titles,
+                restored.getPlaylistTracks(1, "saved").stream().map(MusicDataService.PlaybackEntry::title).toList());
+        assertTrue(restored.stopPersistence(Duration.ofSeconds(10)));
+    }
+
+
     private static MusicDataService.PlaybackEntry entry(String title) {
         return new MusicDataService.PlaybackEntry(System.currentTimeMillis(), title, "artist", "fixture",
                 "", "", 60_000, 7L, "listener");

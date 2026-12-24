@@ -491,6 +491,12 @@ public final class PlaylistCommandHandler implements AutoCloseable {
     }
 
     private String formatAddResult(String lang, String playlistName, MusicDataService.PlaylistTrackAddResult added) {
+        if (added.status() == MusicDataService.PlaylistMutationStatus.SUCCESS && added.batchAdded() >= 0) {
+            return owner.musicText(lang, "playlist_add_batch_success",
+                    Map.of("name", added.playlistName(), "added", String.valueOf(added.batchAdded()), "skipped",
+                            String.valueOf(added.batchSkipped()), "count", String.valueOf(added.trackCount())));
+        }
+
         return switch (added.status()) {
             case SUCCESS -> owner.musicText(lang, "playlist_add_success", Map.of(
                     "name", added.playlistName(),

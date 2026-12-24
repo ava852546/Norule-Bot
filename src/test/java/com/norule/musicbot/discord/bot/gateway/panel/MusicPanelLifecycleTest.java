@@ -1960,4 +1960,6 @@ class MusicPanelLifecycleTest {
     static <T> T proxy(Class<T> type, InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
     }
+    @org.junit.jupiter.api.Test void batchSuccessMessageFormatsPlaceholders() { var p = java.util.Map.of("name", "Test", "added", "99", "skipped", "1", "count", "100"); org.junit.jupiter.api.Assertions.assertEquals("\u6B4C\u55AE Test: \u524D 100 \u9996\u65B0\u589E 99\uFF0C\u7565\u904E 1\uFF0C\u5171 100 \u9996\u3002", owner.musicUx("zh-TW", "playlist_add_batch_success", p)); org.junit.jupiter.api.Assertions.assertEquals("Playlist Test: added 99 from the first 100; skipped 1; total 100.", owner.musicUx("en", "playlist_add_batch_success", p)); }
+    
 }

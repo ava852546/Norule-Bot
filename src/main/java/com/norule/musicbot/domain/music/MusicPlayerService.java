@@ -433,7 +433,7 @@ public class MusicPlayerService {
                 Set.copyOf(this.audioConfig.getDirectHttp().getAllowedHosts()),
                 AudioUrlSafetyValidator.systemResolver()
         );
-        this.playlistTrackLimit = Math.max(1, config.getPlaylistTrackLimit());
+        this.playlistTrackLimit = Math.min(100, Math.max(1, config.getPlaylistTrackLimit()));
         this.spotifyPlaylistMaxTracks = Math.max(1, this.spotifyConfig.getPlaylistMaxTracks());
         this.spotifyPlaylistLoadCooldownMs = Math.max(0L, this.spotifyConfig.getPlaylistLoadCooldownSeconds()) * 1000L;
     }
@@ -2282,6 +2282,16 @@ public class MusicPlayerService {
 
             @Override
             public void playlistLoaded(AudioPlaylist playlist) {
+                if (playlist != null && isYouTubePlaylistUrl(identifier) && !playlist.isSearchResult()) {
+                    List<MusicDataService.PlaybackEntry> entries = playlist.getTracks().stream().limit(100).map(t -> {
+                        applyTrackMetadata(t, resolvedInput.sourceLabel, requesterId, requesterName);
+                        return snapshotTrack(t);
+                    }).toList();
+                    onSuccess.accept(
+                            musicDataService.addPlaylistTracks(guild.getIdLong(), playlistName, entries, requesterId));
+                    return;
+                }
+                
                 AudioTrack track = playlist == null ? null
                         : (playlist.getSelectedTrack() != null ? playlist.getSelectedTrack()
                         : (playlist.getTracks().isEmpty() ? null : playlist.getTracks().get(0)));

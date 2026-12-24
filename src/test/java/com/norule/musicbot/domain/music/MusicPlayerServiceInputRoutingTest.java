@@ -233,4 +233,68 @@ class MusicPlayerServiceInputRoutingTest {
         }
         assertTrue(identifiers.isEmpty());
     }
+
+    @Test
+    void youtubePlaylistImportAndSearchRouting() throws Exception {
+        var dataField = MusicPlayerService.class.getDeclaredField("musicDataService");
+        dataField.setAccessible(true);
+        var data = (MusicDataService) dataField.get(service);
+        var seed = new MusicDataService.PlaybackEntry(0L, "seed", "artist", "youtube",
+                "https://www.youtube.com/watch?v=AAAAAAAAAAA", null, 1000L, 1L, "fixture");
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS,
+                data.savePlaylist(123L, "batch", List.of(seed), 1L, "fixture").status());
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS,
+                data.savePlaylist(123L, "search", List.of(seed), 1L, "fixture").status());
+        var source = (dev.lavalink.youtube.YoutubeAudioSourceManager) realManager.getSourceManagers().stream()
+                .filter(value -> "youtube".equals(value.getSourceName())).findFirst().orElseThrow();
+        var fixtureTracks = new ArrayList<com.sedmelluq.discord.lavaplayer.track.AudioTrack>();
+        for (int i = 0; i < 102; i++) {
+            String id = String.format("%011d", i);
+            fixtureTracks
+                    .add(source.buildAudioTrack(new com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo("song-" + i,
+                            "artist", 180000L, id, false, "https://www.youtube.com/watch?v=" + id)));
+        }
+        var response = new java.util.concurrent.atomic.AtomicReference<com.sedmelluq.discord.lavaplayer.track.AudioPlaylist>(
+                new com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist("fixture", fixtureTracks, null, false));
+        var managerField = MusicPlayerService.class.getDeclaredField("playerManager");
+        managerField.setAccessible(true);
+        var fake = (AudioPlayerManager) Proxy.newProxyInstance(AudioPlayerManager.class.getClassLoader(),
+                new Class<?>[] { AudioPlayerManager.class }, (proxy, method, args) -> {
+                    if (method.getName().equals("loadItem") || method.getName().equals("loadItemOrdered")) {
+                        ((com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler) args[args.length - 1])
+                                .playlistLoaded(response.get());
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return method.invoke(realManager, args);
+                });
+        managerField.set(service, fake);
+        var batchFuture = new CompletableFuture<MusicDataService.PlaylistTrackAddResult>();
+        service.addTrackToPlaylistByInput(guild, "batch",
+                "https://music.youtube.com/playlist?list=PL12345678901234567890123456789012", 1L, "fixture",
+                batchFuture::complete, error -> batchFuture.completeExceptionally(new AssertionError(error)));
+        var batch = batchFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS, batch.status());
+        assertEquals(99, batch.batchAdded());
+        assertEquals(100, batch.trackCount());
+        response.set(
+                new com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist("search", fixtureTracks, null, true));
+        var searchFuture = new CompletableFuture<MusicDataService.PlaylistTrackAddResult>();
+        service.addTrackToPlaylistByInput(guild, "search", "J-pop", 1L, "fixture", searchFuture::complete,
+                error -> searchFuture.completeExceptionally(new AssertionError(error)));
+        var search = searchFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(MusicDataService.PlaylistMutationStatus.SUCCESS, search.status());
+        assertEquals(2, search.trackCount());
+
+    }
+@Test
+void playlistQueueLimitCapsAtHundred() throws Exception {
+    var config = new MusicConfig(false, 5, false, null, null, 100, 365, 200, null, null, null, null, null);
+    var apply = MusicPlayerService.class.getDeclaredMethod("applyGlobalMusicConfig", MusicConfig.class);
+    apply.setAccessible(true);
+    apply.invoke(service, config);
+    var field = MusicPlayerService.class.getDeclaredField("playlistTrackLimit");
+    field.setAccessible(true);
+    assertEquals(100, field.getInt(service));
+    
+}
 }

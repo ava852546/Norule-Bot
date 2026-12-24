@@ -128,14 +128,12 @@ public class MusicDataService {
     ) {
     }
 
-    public record PlaylistTrackAddResult(
-            PlaylistMutationStatus status,
-            String playlistName,
-            String addedTitle,
-            int trackCount,
-            Long ownerId,
-            String ownerName
-    ) {
+        public record PlaylistTrackAddResult(PlaylistMutationStatus status, String playlistName, String addedTitle,
+            int trackCount, Long ownerId, String ownerName, int batchAdded, int batchSkipped) {
+        public PlaylistTrackAddResult(PlaylistMutationStatus status, String playlistName, String addedTitle,
+                int trackCount, Long ownerId, String ownerName) {
+            this(status, playlistName, addedTitle, trackCount, ownerId, ownerName, -1, 0);
+        }
     }
 
     public record PlaylistShareCode(
@@ -648,6 +646,45 @@ public class MusicDataService {
         });
     }
 
+    public PlaylistTrackAddResult addPlaylistTracks(long guildId, String name, List<PlaybackEntry> tracks,
+            Long requesterId) {
+        String normalized = normalizePlaylistName(name);
+        if (normalized.isBlank())
+            return new PlaylistTrackAddResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), "", 0,
+                    null, "");
+        if (tracks == null || tracks.isEmpty())
+            return new PlaylistTrackAddResult(PlaylistMutationStatus.EMPTY, safePlaylistDisplayName(name), "", 0, null,
+                    "");
+        return updatePlaylist(guildId, data -> {
+            PlaylistData existing = data.playlists.get(normalized);
+            if (existing == null)
+                return new PlaylistTrackAddResult(PlaylistMutationStatus.NOT_FOUND, safePlaylistDisplayName(name), "",
+                        0, null, "");
+            if (existing.ownerId != null && !existing.ownerId.equals(requesterId))
+                return new PlaylistTrackAddResult(PlaylistMutationStatus.NOT_OWNER, existing.name, "",
+                        existing.tracks == null ? 0 : existing.tracks.size(), existing.ownerId,
+                        safePlaylistOwnerName(existing.ownerName));
+            if (existing.tracks == null)
+                existing.tracks = new ArrayList<>();
+            int considered = Math.min(100, tracks.size());
+            int added = 0;
+            for (int i = 0; i < considered; i++) {
+                PlaybackEntry track = tracks.get(i);
+                if (track != null && existing.tracks.size() < getPlaylistTrackLimit(guildId)
+                        && !containsPlaylistTrack(existing.tracks, track)) {
+                    existing.tracks.add(track);
+                    added++;
+                }
+            }
+            if (added > 0) {
+                existing.updatedAtEpochMillis = Instant.now().toEpochMilli();
+                save(guildId, data);
+            }
+            return new PlaylistTrackAddResult(PlaylistMutationStatus.SUCCESS, existing.name, "", existing.tracks.size(),
+                    existing.ownerId, safePlaylistOwnerName(existing.ownerName), added, considered - added);
+        });
+    }
+    
     public PlaylistTrackAddResult addPlaylistTrack(long guildId, String name, PlaybackEntry track, Long requesterId) {
         String normalized = normalizePlaylistName(name);
         if (normalized.isBlank()) {
@@ -1396,7 +1433,7 @@ public class MusicDataService {
 
     private int getPlaylistTrackLimit(long guildId) {
         try {
-            return Math.max(1, playlistTrackLimitProvider.applyAsInt(guildId));
+            return Math.min(100, Math.max(1, playlistTrackLimitProvider.applyAsInt(guildId)));
         } catch (Exception ignored) {
             return 100;
         }
